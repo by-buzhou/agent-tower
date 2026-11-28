@@ -71,13 +71,22 @@ html[data-theme="light"] {
   --sw-error: var(--error, #cb3d3d);
   --sw-think: #6d43d6;
 
+  /* 亮色主题单独加深，保证白底 / 浅灰底及 12% 着色底上 ≥ 4.5:1 */
+  --eng-kimi: #08695d;
+  --eng-codex: #4b4fc4;
+  --eng-claude: #9a431f;
+  --eng-host: #1d5fc0;
+  --eng-ext: #6a3fd1;
+  --set-thumb: #ffffff;
+
   --shadow-float: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
 }
 
 /* v0.1.1 主题根治：data-theme-mode="light|dark" 为用户手动固定的主题，核心色板全部为纯字面值，
    严禁引用宿主 --background / --foreground / --card / --border 等变量——即使宿主在 <html style>
    内联注入暗色变量，手动切亮色依然 100% 生效；仅 data-theme-mode="auto"（默认）时由上方规则桥接宿主变量。
-   （与 html[data-theme] 同优先级，必须写在其后） */
+   同时用 :root[data-theme][data-theme-mode] 提权至 (0,3,0)，彻底压过 html[data-theme] (0,1,1)。 */
+:root[data-theme][data-theme-mode="light"],
 html[data-theme-mode="light"] {
   color-scheme: light;
   --sw-bg: #f5f7fa;
@@ -102,6 +111,7 @@ html[data-theme-mode="light"] {
   --sw-think: #6a3fd3;
   --shadow-float: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
 }
+:root[data-theme][data-theme-mode="dark"],
 html[data-theme-mode="dark"] {
   color-scheme: dark;
   --sw-bg: #0f1115;
@@ -1549,15 +1559,6 @@ button {
   --set-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
   --set-thumb: color-mix(in srgb, var(--sw-fg) 16%, var(--sw-card));
   --set-focus: var(--sw-primary);
-}
-html[data-theme="light"] {
-  /* 亮色主题单独加深，保证白底 / 浅灰底及 12% 着色底上 ≥ 4.5:1 */
-  --eng-kimi: #08695d;
-  --eng-codex: #4b4fc4;
-  --eng-claude: #9a431f;
-  --eng-host: #1d5fc0;
-  --eng-ext: #6a3fd1;
-  --set-thumb: #ffffff;
 }
 
 /* 进入配置页时收起底部聊天栏（节点保留，切回其它视图无缝恢复） */
