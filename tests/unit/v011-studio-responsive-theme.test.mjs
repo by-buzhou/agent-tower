@@ -367,13 +367,12 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
       const dark = await until(async () => { const s = await themeState(); return s.bg === "rgb(17, 17, 17)" && s.theme === "dark" && s; }, "auto 模式跟随宿主暗色变量");
       assert.deepEqual([dark.theme, dark.mode, dark.stored, dark.icon], ["dark", "auto", null, "🌙"]);
       await inFrame("wide", "d.querySelector('#btn-theme-toggle').click();");
-      const light = await themeState();
-      assert.ok(lum(light.bg) > 0.9, `点击一次即变亮，实际 ${JSON.stringify(light)}`);
+      const light = await until(async () => { const s = await themeState(); return lum(s.bg) > 0.9 && s; }, "点击一次即变亮");
       assert.deepEqual([light.theme, light.mode, light.stored, light.icon], ["light", "light", "light", "☀️"]);
-      assert.ok(lum(await inFrame("wide", "return w.getComputedStyle(d.querySelector('.sw-tab')).color;")) < 0.5, "亮色下文字为深色（高对比度）");
+      const tabColor = await until(async () => { const c = await inFrame("wide", "return w.getComputedStyle(d.querySelector('.sw-tab')).color;"); return lum(c) < 0.5 && c; }, "亮色下文字为深色（高对比度）");
+      assert.ok(lum(tabColor) < 0.5, "亮色下文字为深色（高对比度）");
       await inFrame("wide", "d.querySelector('#btn-theme-toggle').click();");
-      const back = await themeState();
-      assert.ok(lum(back.bg) < 0.1, `再次点击切回暗色，实际 ${JSON.stringify(back)}`);
+      const back = await until(async () => { const s = await themeState(); return lum(s.bg) < 0.1 && s; }, "再次点击切回暗色");
       assert.deepEqual([back.theme, back.stored], ["dark", "dark"]);
       // 配置页「跟随宿主」改回 auto；偏好持久化到 localStorage，重新加载后仍生效（界面外观主题位于 全局配置 → 默认与外观）
       await inFrame("wide", "d.querySelector('[role=tab][data-view=global]').click(); d.querySelector('[data-settings-pane=general]').click(); d.querySelector('#theme-mode-seg [data-theme-mode=light]').click();");

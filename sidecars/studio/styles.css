@@ -148,13 +148,6 @@ html[data-theme-mode="dark"] body {
   background-color: #0f1115;
   color: #eceef2;
 }
-/* 触发 Blink 全子树失效（规避 Chromium 158 根节点 data-theme-mode 切换时的增量自定义属性缓存快径缺陷） */
-html[data-theme-mode="light"] * {
-  --at-theme-gen: 1;
-}
-html[data-theme-mode="dark"] * {
-  --at-theme-gen: 2;
-}
 
 *,
 *::before,
