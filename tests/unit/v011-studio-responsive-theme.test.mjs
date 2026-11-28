@@ -310,7 +310,9 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
       await clickWhen("narrow", "[data-mode-goto-roster=complex]");
       await until(() => inFrame("narrow", "return d.querySelector('#view-settings:not([hidden]) [data-mode-scope=complex][aria-checked=true]') && d.querySelectorAll('.pool-columns[data-scope=complex] > .pool-group').length === 3;"), "配置阵容直达复杂阵容");
 
-      /* 1440x900：宽屏多栏 */
+      /* 1440x900：宽屏多栏（先卸载窄栏并扩容顶层视口，避免宽屏 iframe 落在视口外被渲染节流） */
+      await evaluate("document.getElementById('narrow')?.remove();");
+      await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 960, deviceScaleFactor: 1, mobile: false });
       await frame("wide", 1440, 900);
       await booted("wide");
       await settle();
@@ -352,16 +354,6 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
           assert.deepEqual(await overflow("wide"), { doc: 0, main: 0, header: 0 }, `1440px ${pane} 横向溢出`);
         }
       }
-      await send("Emulation.setEmulatedMedia", { features: [{ name: "forced-colors", value: "active" }] });
-      assert.equal(await inFrame("wide", `return w.matchMedia('(forced-colors: active)').matches;`), true);
-      for (const tabs of ["#main-view-tabs", "#global-settings-subnav"]) {
-        const indicators = await inFrame("wide", `return [...d.querySelectorAll('${tabs} button')].filter(b => {
-          const line = w.getComputedStyle(b, '::after');
-          return line.content !== 'none' && line.borderBlockEndStyle === 'solid' && parseFloat(line.borderBlockEndWidth) > 0;
-        }).map(b => b.getAttribute('aria-selected') ?? b.getAttribute('aria-pressed'));`);
-        assert.deepEqual(indicators, ["true"], `${tabs} 强制颜色下只有选中项显示实线`);
-      }
-      await send("Emulation.setEmulatedMedia", { features: [] });
       await inFrame("wide", "d.querySelector('[role=tab][data-view=members]').click();");
       await settle();
       assert.ok(await inFrame("wide", "return w.getComputedStyle(d.querySelector('#members-roster-list')).gridTemplateColumns.split(' ').length >= 3;"), "成员视图多列卡片网格");
@@ -372,16 +364,16 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
       const themeState = () => inFrame("wide", `return { bg: w.getComputedStyle(d.body).backgroundColor, theme: d.documentElement.dataset.theme, mode: d.documentElement.dataset.themeMode,
         stored: w.localStorage.getItem('at-theme-mode'), icon: d.querySelector('#theme-toggle-icon').textContent };`);
       await inFrame("wide", "w.localStorage.removeItem('at-theme-mode'); d.documentElement.style.cssText = '--background:#111111; --foreground:#eeeeee';");
-      const dark = await until(async () => { const s = await themeState(); return s.bg === "rgb(17, 17, 17)" && s; }, "auto 模式跟随宿主暗色变量");
+      const dark = await until(async () => { const s = await themeState(); return s.bg === "rgb(17, 17, 17)" && s.theme === "dark" && s; }, "auto 模式跟随宿主暗色变量");
       assert.deepEqual([dark.theme, dark.mode, dark.stored, dark.icon], ["dark", "auto", null, "🌙"]);
       await inFrame("wide", "d.querySelector('#btn-theme-toggle').click();");
       const light = await themeState();
-      assert.ok(lum(light.bg) > 0.9, `点击一次即变亮，实际背景 ${light.bg}`);
+      assert.ok(lum(light.bg) > 0.9, `点击一次即变亮，实际 ${JSON.stringify(light)}`);
       assert.deepEqual([light.theme, light.mode, light.stored, light.icon], ["light", "light", "light", "☀️"]);
       assert.ok(lum(await inFrame("wide", "return w.getComputedStyle(d.querySelector('.sw-tab')).color;")) < 0.5, "亮色下文字为深色（高对比度）");
       await inFrame("wide", "d.querySelector('#btn-theme-toggle').click();");
       const back = await themeState();
-      assert.ok(lum(back.bg) < 0.1, `再次点击切回暗色，实际背景 ${back.bg}`);
+      assert.ok(lum(back.bg) < 0.1, `再次点击切回暗色，实际 ${JSON.stringify(back)}`);
       assert.deepEqual([back.theme, back.stored], ["dark", "dark"]);
       // 配置页「跟随宿主」改回 auto；偏好持久化到 localStorage，重新加载后仍生效（界面外观主题位于 全局配置 → 默认与外观）
       await inFrame("wide", "d.querySelector('[role=tab][data-view=global]').click(); d.querySelector('[data-settings-pane=general]').click(); d.querySelector('#theme-mode-seg [data-theme-mode=light]').click();");
@@ -394,6 +386,20 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
       await clickWhen("wide", "#theme-mode-seg [data-theme-mode=auto]");
       const auto = await themeState();
       assert.deepEqual([auto.mode, auto.stored], ["auto", "auto"], "「跟随宿主」改回 auto");
+
+      /* 强制颜色无障碍指示条放在末尾测完显式归零，杜绝子帧媒体模拟残留污染色彩计算 */
+      await send("Emulation.setEmulatedMedia", { features: [{ name: "forced-colors", value: "active" }] });
+      assert.equal(await inFrame("wide", `return w.matchMedia('(forced-colors: active)').matches;`), true);
+      for (const tabs of ["#main-view-tabs", "#global-settings-subnav"]) {
+        const indicators = await inFrame("wide", `return [...d.querySelectorAll('${tabs} button')].filter(b => {
+          const line = w.getComputedStyle(b, '::after');
+          return line.content !== 'none' && line.borderBlockEndStyle === 'solid' && parseFloat(line.borderBlockEndWidth) > 0;
+        }).map(b => b.getAttribute('aria-selected') ?? b.getAttribute('aria-pressed'));`);
+        assert.deepEqual(indicators, ["true"], `${tabs} 强制颜色下只有选中项显示实线`);
+      }
+      await send("Emulation.setEmulatedMedia", { features: [{ name: "forced-colors", value: "none" }] });
+      await send("Emulation.setEmulatedMedia", { features: [] });
+      await send("Emulation.clearDeviceMetricsOverride", {});
     });
   } finally {
     server.close();

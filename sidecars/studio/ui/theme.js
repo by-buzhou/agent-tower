@@ -74,8 +74,15 @@ export function applyStudioTheme() {
   const root = document.documentElement;
   const mode = normalizeThemeMode(state.themeMode);
   const theme = mode === 'auto' ? detectHostTheme() : mode;
-  if (root.dataset.themeMode !== mode) root.dataset.themeMode = mode;
-  if (root.dataset.theme !== theme) root.dataset.theme = theme;
+  const prevMode = root.dataset.themeMode;
+  const prevTheme = root.dataset.theme;
+  if (prevMode !== mode) root.dataset.themeMode = mode;
+  if (prevTheme !== theme) root.dataset.theme = theme;
+  if ((prevMode !== mode || prevTheme !== theme) && typeof document.body?.style?.setProperty === 'function') {
+    document.body.style.setProperty('--at-theme-sync', `${mode}-${theme}`);
+    document.body.style.removeProperty('--at-theme-sync');
+    void document.body.offsetHeight;
+  }
   setText('theme-toggle-icon', theme === 'dark' ? '🌙' : '☀️');
   // 配置页「界面外观主题」三选一与偏好同步（不依赖配置页是否已渲染）
   document.querySelectorAll('#theme-mode-seg [data-theme-mode]').forEach((seg) => {
