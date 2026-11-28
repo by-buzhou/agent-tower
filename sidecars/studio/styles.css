@@ -89,6 +89,8 @@ html[data-theme="light"] {
 :root[data-theme][data-theme-mode="light"],
 html[data-theme-mode="light"] {
   color-scheme: light;
+  background-color: #f5f7fa;
+  color: #181b20;
   --sw-bg: #f5f7fa;
   --sw-card: #ffffff;
   --sw-bg-elevated: #ffffff;
@@ -114,6 +116,8 @@ html[data-theme-mode="light"] {
 :root[data-theme][data-theme-mode="dark"],
 html[data-theme-mode="dark"] {
   color-scheme: dark;
+  background-color: #0f1115;
+  color: #eceef2;
   --sw-bg: #0f1115;
   --sw-card: #161920;
   --sw-bg-elevated: #1b1f27;
@@ -136,6 +140,21 @@ html[data-theme-mode="dark"] {
   --sw-think: #9d7af6;
   --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.24);
 }
+html[data-theme-mode="light"] body {
+  background-color: #f5f7fa;
+  color: #181b20;
+}
+html[data-theme-mode="dark"] body {
+  background-color: #0f1115;
+  color: #eceef2;
+}
+/* 触发 Blink 全子树失效（规避 Chromium 158 根节点 data-theme-mode 切换时的增量自定义属性缓存快径缺陷） */
+html[data-theme-mode="light"] * {
+  --at-theme-gen: 1;
+}
+html[data-theme-mode="dark"] * {
+  --at-theme-gen: 2;
+}
 
 *,
 *::before,
@@ -150,7 +169,7 @@ body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--sw-bg);
+  background-color: var(--sw-bg);
   color: var(--sw-fg);
   font-family: var(--sw-font);
   font-size: var(--text-base);

@@ -110,7 +110,10 @@ async function until(read, title) {
   assert.fail(title);
 }
 
-const assertGone = pid => assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+const assertGone = pid => until(() => {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return error.code === "ESRCH"; }
+}, `process ${pid} exited`);
 
 test("Codex and Kimi consume initialized spares once and bind the real workspace", () => withProjectSandbox("v034-warm", async dir => {
   const cli = fixture(dir);
@@ -141,10 +144,10 @@ test("Codex and Kimi consume initialized spares once and bind the real workspace
       assert.equal(consumed.filter(row => row.method === "initialize").length, 1);
       if (engine === "codex") assert.equal(consumed.filter(row => row.method === "initialized").length, 1);
       assert.deepEqual(consumed.filter(row => row.method === sessionMethod).map(row => row.params.cwd), [cwd]);
-      assertGone(spawn.pid);
+      await assertGone(spawn.pid);
     }
     await manager.shutdownAll();
-    for (const row of cli.calls().filter(row => row.method === "spawn")) assertGone(row.pid);
+    for (const row of cli.calls().filter(row => row.method === "spawn")) await assertGone(row.pid);
   } finally { await manager.shutdownAll(); }
 }));
 
@@ -165,7 +168,7 @@ test("warm pool test opt-in, idle expiry, and drain during initialize", () => wi
       if (scenario === "hang-init") {
         await until(() => cli.calls().some(row => row.pid === spawn.pid && row.method === "initialize"), "pending initialize");
         await within(manager.drainWarmPool(), 6000, "drain pending initialize");
-        assertGone(spawn.pid);
+        await assertGone(spawn.pid);
       } else {
         await until(() => {
           try { process.kill(spawn.pid, 0); return false; }
@@ -200,7 +203,7 @@ test("warm capacity counts pending initializations and keeps one spare per key",
     }, "two warm slots initialized");
     assert.deepEqual(spares.map(row => row.engine).sort(), ["codex", "kimi"]);
     await manager.drainWarmPool();
-    spares.forEach(row => assertGone(row.pid));
+    for (const row of spares) await assertGone(row.pid);
   } finally { await manager.shutdownAll(); }
 }));
 
@@ -255,7 +258,7 @@ test("result settles while ACP close hangs and thread/path fences wait for exit"
     await manager.waitForThreadClosed("fenced");
     await manager.waitForPathClosed(cwd);
     await handle.closed;
-    assertGone(cli.calls().find(row => row.method === "spawn").pid);
+    await assertGone(cli.calls().find(row => row.method === "spawn").pid);
     fs.rmdirSync(cwd);
     const ephemeral = manager.runTurn({ provider: "qwen", cwd: dir, ephemeral: true, providerConfig: cli.config("qwen", "slow-delete") });
     assert.equal((await ephemeral.result).status, "completed");

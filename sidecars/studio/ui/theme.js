@@ -78,16 +78,8 @@ export function applyStudioTheme() {
   const prevTheme = root.dataset.theme;
   if (prevMode !== mode) root.dataset.themeMode = mode;
   if (prevTheme !== theme) root.dataset.theme = theme;
-  if (prevMode !== mode || prevTheme !== theme) {
-    if (typeof root?.style?.setProperty === 'function') {
-      root.style.setProperty('--at-theme-sync', `${mode}-${theme}`);
-      root.style.removeProperty('--at-theme-sync');
-    }
-    if (typeof document.body?.style?.setProperty === 'function') {
-      document.body.style.setProperty('--at-theme-sync', `${mode}-${theme}`);
-      document.body.style.removeProperty('--at-theme-sync');
-      void document.body.offsetHeight;
-    }
+  if ((prevMode !== mode || prevTheme !== theme) && document.body) {
+    void document.body.offsetHeight;
   }
   setText('theme-toggle-icon', theme === 'dark' ? '🌙' : '☀️');
   // 配置页「界面外观主题」三选一与偏好同步（不依赖配置页是否已渲染）
