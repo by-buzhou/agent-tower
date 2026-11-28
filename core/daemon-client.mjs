@@ -8,7 +8,7 @@
 import {
   closeSync,
   existsSync,
-  mkdirSync,
+  constants,
   openSync,
   readFileSync,
   statSync,
@@ -19,7 +19,8 @@ import http from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnNoWindow, safeEngineError } from './engines/proc-utils.mjs';
+import { child as storageChild, privateDirectory, storageRoot } from './storage-paths.mjs';
+import { appendNodeRuntimePath, resolveStandaloneNodeRuntime, spawnNoWindow, safeEngineError } from './engines/proc-utils.mjs';
 import { hasUpdateProbation, parseUpdateVersion, readUpdateRecord, updatePath, validateUpdateTarget } from './updater.mjs';
 import { recoverInterruptedUpdate } from './update-worker.mjs';
 
@@ -238,10 +239,11 @@ export function isPidAlive(pid) {
 }
 
 export function readDaemonLease(dataDir) {
-  const leasePath = join(dataDir, LEASE_FILENAME);
+  let fd;
   try {
-    if (!existsSync(leasePath)) return null;
-    const raw = JSON.parse(readFileSync(leasePath, 'utf8'));
+    const leasePath = storageChild(storageRoot(dataDir), LEASE_FILENAME);
+    fd = openSync(leasePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const raw = JSON.parse(readFileSync(fd, 'utf8'));
     if (
       !raw ||
       typeof raw !== 'object' ||
@@ -271,7 +273,7 @@ export function readDaemonLease(dataDir) {
     return Object.defineProperty(lease, 'token', { value: raw.token });
   } catch {
     return null;
-  }
+  } finally { if (fd !== undefined) closeSync(fd); }
 }
 
 function httpJsonRequest({ host = '127.0.0.1', port, path, method = 'GET', token = '', body, timeoutMs = 0, expected = PLUGIN_VERSION }) {
@@ -364,30 +366,11 @@ export async function verifyDaemonLeaseOwner(lease, timeoutMs) {
 }
 
 function resolveCleanNodeExecutable() {
-  if (!process.versions?.electron) {
-    return { execPath: process.execPath, extraEnv: {} };
-  }
-  const pathDirs = String(process.env.PATH || process.env.Path || '').split(
-    process.platform === 'win32' ? ';' : ':'
-  );
-  const binName = process.platform === 'win32' ? 'node.exe' : 'node';
-  for (const dir of pathDirs) {
-    const clean = dir.trim();
-    if (!clean) continue;
-    const candidate = join(clean, binName);
-    try {
-      if (existsSync(candidate) && statSync(candidate).isFile()) {
-        return { execPath: candidate, extraEnv: {} };
-      }
-    } catch {}
-  }
-  return {
-    execPath: process.execPath,
-    extraEnv: { ELECTRON_RUN_AS_NODE: '1' },
-  };
+  const runtime = resolveStandaloneNodeRuntime();
+  return { execPath: runtime.command, extraEnv: runtime.extraEnv };
 }
 
-function buildSanitizedSpawnEnv(dataDir, extraEnv = {}) {
+function buildSanitizedSpawnEnv(dataDir, extraEnv, nodeExec) {
   const hostAppDataDir = resolveHostAppDataDir(process.env);
   const env = {
     ...process.env,
@@ -402,11 +385,11 @@ function buildSanitizedSpawnEnv(dataDir, extraEnv = {}) {
     if (cleaned) env.NODE_OPTIONS = cleaned;
     else delete env.NODE_OPTIONS;
   }
-  return env;
+  return appendNodeRuntimePath(env, nodeExec);
 }
 
 function writeSpawnLock(lockPath, data, flags) {
-  const fd = openSync(lockPath, flags);
+  const fd = openSync(storageChild(dirname(lockPath), basename(lockPath)), flags, 0o600);
   try { writeFileSync(fd, JSON.stringify(data), 'utf8'); }
   finally { closeSync(fd); }
 }
@@ -535,7 +518,7 @@ export async function shutdownWhenIdle(dataDir, timeoutMs = 600000) {
 
 /** Serialize new daemon startup without terminating a PID from a stale lease. */
 export async function ensureDaemon({ dataDir, timeoutMs = 15_000 } = {}) {
-  const resolvedDir = dataDir ? resolve(dataDir) : resolveSharedDataDir();
+  const resolvedDir = storageRoot(dataDir ? resolve(dataDir) : resolveSharedDataDir());
   const applyPath = updatePath(resolvedDir, 'apply.lock');
   const applyOwner = () => readUpdateRecord(resolvedDir, 'apply.lock');
   const applyLockActive = () => isPidAlive(applyOwner()?.pid);
@@ -547,7 +530,7 @@ export async function ensureDaemon({ dataDir, timeoutMs = 15_000 } = {}) {
   if (inFlightEnsures.has(resolvedDir)) return inFlightEnsures.get(resolvedDir);
 
   const task = (async () => {
-    mkdirSync(resolvedDir, { recursive: true });
+    privateDirectory(resolvedDir);
     const original = readDaemonLease(resolvedDir);
     const originalHealth = await inspectDaemonHealth(original);
     if (!requiresRecovery() && supportsStudioProtocol(originalHealth.data, resolvedDir) &&
@@ -594,7 +577,7 @@ export async function ensureDaemon({ dataDir, timeoutMs = 15_000 } = {}) {
       if (preserveRunningState) args.push('--preserve-running-state');
       if (preferredPort) args.push(`--prefer-port=${preferredPort}`);
       child = spawnNoWindow(execPath, args, {
-        cwd: dirname(entry), env: buildSanitizedSpawnEnv(resolvedDir, extraEnv),
+        cwd: dirname(entry), env: buildSanitizedSpawnEnv(resolvedDir, extraEnv, execPath),
         detached: true, stdio: 'ignore',
       });
       let spawnFailed = false;

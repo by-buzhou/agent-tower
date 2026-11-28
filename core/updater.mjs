@@ -5,7 +5,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { crc32, inflateRawSync } from "node:zlib";
-import { atomicJson, child, inside } from "./storage-paths.mjs";
+import { assertUnlinkedTree, atomicJson, canonicalFsPath, child, fsPathKey, inside, inTestSandbox, isOsMetadataJunk, storageRoot } from "./storage-paths.mjs";
+import { isPidAlive } from "./daemon-client.mjs";
+import { resolveStandaloneNodeRuntime } from "./engines/proc-utils.mjs";
 
 const OFFICIAL_FEED = "https://api.github.com/repos/by-buzhou/agent-tower/releases?per_page=10";
 const CHECK_INTERVAL = 12 * 60 * 60 * 1000;
@@ -26,8 +28,10 @@ export const RUNTIME_WHITELIST = [
   "hooks.json", "plugin.json", "mcp_config.json", "README.md", "LICENSE",
   "assets", "core", "sidecars", "skills", "rules",
 ];
-export const RUNTIME_JUNK =
-  /(?:\.bak.*|\.tmp)$|^archive-legacy$|^\.env|^config\.json$|^auth\.json$|lease.*\.json$|\.sqlite|\.db$/i;
+const PRIVATE_RUNTIME_JUNK = /(?:\.bak.*|\.tmp)$|^archive-legacy$|^\.env|^config\.json$|^auth\.json$|lease.*\.json$|\.sqlite|\.db$/i;
+export const RUNTIME_JUNK = {
+  test: name => isOsMetadataJunk(name) || PRIVATE_RUNTIME_JUNK.test(name),
+};
 export const UPDATE_INTERNAL = Symbol("Internal update RPC");
 
 export function updateError(code, message) {
@@ -51,8 +55,10 @@ export function compareVersions(a, b) {
 }
 
 export function updatePath(dataDir, ...parts) {
-  const resolved = path.resolve(dataDir);
-  return child(path.parse(resolved).root, resolved, "updates", ...parts);
+  const root = storageRoot(dataDir);
+  if (process.env.AGENT_TOWER_TEST_ROOT && !inTestSandbox(root)) throw integrity();
+  const updates = child(root, "updates");
+  return parts.length ? child(updates, ...parts) : updates;
 }
 
 export function hasUpdateProbation(dataDir) {
@@ -71,6 +77,41 @@ export function readUpdateRecord(dataDir, ...parts) {
     return null;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+export function reclaimPublishingLock(dataDir) {
+  const name = "apply.lock";
+  const guardName = "apply.lock.reclaim";
+  const observed = readUpdateRecord(dataDir, name);
+  const abandoned = lock => lock?.phase === "publishing" && lock.id && Number.isInteger(lock.pid) &&
+    lock.pid > 0 && !isPidAlive(lock.pid);
+  if (!abandoned(observed)) return false;
+  const guardPath = updatePath(dataDir, guardName);
+  const guard = { id: randomUUID(), pid: process.pid };
+  const claim = () => fs.writeFileSync(guardPath, JSON.stringify(guard), { flag: "wx", mode: 0o600 });
+  try { claim(); }
+  catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    const stale = readUpdateRecord(dataDir, guardName);
+    if (!stale?.id || !Number.isInteger(stale.pid) || stale.pid <= 0 || isPidAlive(stale.pid) ||
+        readUpdateRecord(dataDir, guardName)?.id !== stale.id) return false;
+    try {
+      fs.unlinkSync(guardPath);
+      claim();
+    } catch (retry) {
+      if (["ENOENT", "EEXIST"].includes(retry.code)) return false;
+      throw retry;
+    }
+  }
+  try {
+    const current = readUpdateRecord(dataDir, name);
+    if (current?.id !== observed.id || !abandoned(current) ||
+        readUpdateRecord(dataDir, guardName)?.id !== guard.id) return false;
+    fs.unlinkSync(updatePath(dataDir, name));
+    return true;
+  } finally {
+    if (readUpdateRecord(dataDir, guardName)?.id === guard.id) fs.unlinkSync(guardPath);
   }
 }
 
@@ -104,18 +145,24 @@ function runtimeFiles(root, { allowEmpty = false } = {}) {
   function visit(relative) {
     const file = child(root, relative);
     const stat = fs.lstatSync(file);
+    const leaf = path.basename(relative);
+    if (isOsMetadataJunk(leaf) && (stat.isFile() || stat.isDirectory())) return;
+    if (allowEmpty && stat.isFile() && MIRROR_TEMP.test(leaf)) {
+      fs.unlinkSync(file);
+      return;
+    }
+    if (leaf.startsWith(".") || RUNTIME_JUNK.test(leaf)) throw integrity();
     if (stat.isDirectory()) {
       directories.add(relative);
       for (const name of fs.readdirSync(file)) visit(path.join(relative, name));
-    } else if (allowEmpty && stat.isFile() && MIRROR_TEMP.test(path.basename(relative))) {
-      fs.unlinkSync(file);
-    } else if (stat.isFile() && !RUNTIME_JUNK.test(path.basename(relative))) {
+    } else if (stat.isFile()) {
       files.set(relative, digest(readRegularFile(file)));
     } else throw integrity();
   }
+  if (fs.lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) throw integrity();
   if (allowEmpty && !fs.existsSync(root)) return { files, directories };
   for (const name of fs.readdirSync(root)) {
-    if (!RUNTIME_WHITELIST.includes(name) && !(allowEmpty && MIRROR_TEMP.test(name))) throw integrity();
+    if (!RUNTIME_WHITELIST.includes(name) && !isOsMetadataJunk(name) && !(allowEmpty && MIRROR_TEMP.test(name))) throw integrity();
     visit(name);
   }
   if (!allowEmpty && RUNTIME_WHITELIST.some(name => !directories.has(name) && !files.has(name))) throw integrity();
@@ -136,7 +183,15 @@ export function replaceRuntime(source, target, version, hash) {
     if (!files.has(name)) fs.unlinkSync(child(target, name));
   }
   for (const name of [...previous.directories].reverse()) {
-    if (!directories.has(name)) fs.rmdirSync(child(target, name));
+    if (directories.has(name)) continue;
+    const dir = child(target, name);
+    for (const entry of fs.readdirSync(dir)) {
+      if (!isOsMetadataJunk(entry)) throw integrity();
+      const file = child(dir, entry);
+      assertUnlinkedTree(file);
+      fs.rmSync(file, { recursive: true });
+    }
+    fs.rmdirSync(dir);
   }
   fs.mkdirSync(target, { recursive: true });
   for (const name of directories) fs.mkdirSync(child(target, name), { recursive: true });
@@ -155,13 +210,13 @@ export function replaceRuntime(source, target, version, hash) {
 
 export function validateUpdateTarget(dataDir, targetDir) {
   if (typeof targetDir !== "string" || !path.isAbsolute(targetDir)) throw integrity();
-  const resolved = path.resolve(targetDir);
+  const resolved = storageRoot(targetDir);
+  const control = storageRoot(dataDir);
   const testRoot = process.env.AGENT_TOWER_TEST_ROOT;
   const mounted = path.join(homedir(), ".gemini", "config", "plugins", "agent-tower");
-  if ((testRoot ? !inside(testRoot, resolved) || !inside(testRoot, dataDir) : path.relative(mounted, resolved) !== "") ||
-      !inside(path.parse(resolved).root, resolved) || path.relative(path.resolve(dataDir), resolved) === "" ||
-      inside(dataDir, resolved) || inside(resolved, dataDir)) throw integrity();
-  return child(path.parse(resolved).root, resolved);
+  if ((testRoot ? !inTestSandbox(resolved) || !inTestSandbox(control) : fsPathKey(storageRoot(mounted)) !== fsPathKey(resolved)) ||
+      fsPathKey(control) === fsPathKey(resolved) || inside(control, resolved) || inside(resolved, control)) throw integrity();
+  return resolved;
 }
 
 export function installedRuntime(dataDir, currentVersion, fallbackTarget = path.dirname(import.meta.dirname)) {
@@ -358,7 +413,7 @@ function unpackRuntime(zip, manifest, runtime) {
     if (listed?.size !== size || digest(data) !== listed.sha256) throw integrity();
     seenFiles.add(name);
     if (!RUNTIME_WHITELIST.includes(parts[0])) continue;
-    if (parts.some(part => RUNTIME_JUNK.test(part))) throw integrity();
+    if (parts.some(part => part.startsWith(".") || RUNTIME_JUNK.test(part))) throw integrity();
     const file = child(runtime, ...parts);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, data, { flag: "wx" });
@@ -376,6 +431,9 @@ function unpackRuntime(zip, manifest, runtime) {
 const SYNTAX_CHECK = `
   import fs from "node:fs";
   import vm from "node:vm";
+  if (!process.permission || process.permission.has("child") || process.permission.has("fs.write", process.execPath)) {
+    throw new Error("Node permission sandbox is required for release preflight");
+  }
   for (const file of JSON.parse(fs.readFileSync("syntax-files.json", "utf8"))) {
     const code = fs.readFileSync(file, "utf8");
     if (file.endsWith(".mjs")) new vm.SourceTextModule(code, { identifier: file });
@@ -389,18 +447,30 @@ const SYNTAX_CHECK = `
 async function preflight(stage, runtime, files, signal) {
   const sandbox = child(stage, "self-test");
   fs.mkdirSync(sandbox);
-  const env = { ...process.env, HOME: sandbox, USERPROFILE: sandbox, APPDATA: sandbox,
+  const nodeRuntime = resolveStandaloneNodeRuntime();
+  const nodeExec = nodeRuntime.command || process.execPath;
+  const realNode = canonicalFsPath(nodeExec);
+  const env = { ...process.env, ...nodeRuntime.extraEnv, HOME: sandbox, USERPROFILE: sandbox, APPDATA: sandbox,
     LOCALAPPDATA: sandbox, TMPDIR: sandbox, TEMP: sandbox, TMP: sandbox,
     AGENT_TOWER_DATA_DIR: child(sandbox, "control"), AGENT_TOWER_DEFAULT_ROOT: sandbox,
     ANTIGRAVITY_APP_DATA_DIR: sandbox, AGENT_TOWER_DISABLE_UPDATE_CHECK: "1" };
   delete env.NODE_OPTIONS;
   const opts = { cwd: sandbox, env, timeout: 15_000, signal, windowsHide: true };
-  const permissions = ["--permission", `--allow-fs-read=${runtime}`, `--allow-fs-read=${sandbox}`, `--allow-fs-write=${sandbox}`];
+  const pathForms = dir => [dir, canonicalFsPath(dir)];
+  const readable = new Set([
+    ...pathForms(runtime), ...pathForms(sandbox),
+    path.dirname(nodeExec), path.dirname(realNode),
+    ...(/[\\/](?:Cellar|versions[\\/]node)[\\/]/i.test(realNode) ? [path.resolve(path.dirname(realNode), "..")] : []),
+  ]);
+  const writable = new Set(pathForms(sandbox));
+  const permissions = ["--permission",
+    ...Array.from(readable, dir => "--allow-fs-read=" + dir),
+    ...Array.from(writable, dir => "--allow-fs-write=" + dir)];
   try {
     const scripts = [...files.keys()].filter(name => /\.m?js$/.test(name)).map(name => child(runtime, name));
     fs.writeFileSync(child(sandbox, "syntax-files.json"), JSON.stringify(scripts));
-    await runNode(process.execPath, [...permissions, "--experimental-vm-modules", "--no-warnings", "--input-type=module", "-e", SYNTAX_CHECK], opts);
-    await runNode(process.execPath, [...permissions, child(runtime, "core", "daemon.mjs"), "--self-test"], opts);
+    await runNode(nodeExec, [...permissions, "--experimental-vm-modules", "--no-warnings", "--input-type=module", "-e", SYNTAX_CHECK], opts);
+    await runNode(nodeExec, [...permissions, child(runtime, "core", "daemon.mjs"), "--self-test"], opts);
   } catch {
     signal.throwIfAborted();
     throw updateError("UPDATE_PREFLIGHT_FAILED", "Release failed the isolated daemon self-test");
@@ -569,7 +639,6 @@ export function createUpdater({
 
     const controller = new AbortController();
     operation = { controller, progress: { phase: lock.phase } };
-    const staging = updatePath(dataDir, "staging");
     let worker;
     let handedOff = false;
     try {
@@ -617,10 +686,15 @@ export function createUpdater({
     } finally {
       if (!handedOff) {
         worker?.kill();
-        fs.rmSync(staging, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
-        fs.rmSync(lockPath, { force: true });
-        operation = undefined;
-        refresh();
+        try {
+          const staging = updatePath(dataDir, "staging");
+          assertUnlinkedTree(staging);
+          fs.rmSync(staging, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+        } finally {
+          operation = undefined;
+          fs.rmSync(lockPath, { force: true });
+          refresh();
+        }
       }
     }
     return status();

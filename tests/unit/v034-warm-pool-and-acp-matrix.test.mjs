@@ -103,7 +103,7 @@ function fixture(dir) {
 async function until(read, title) {
   const until = Date.now() + 4000;
   do {
-    const value = read();
+    const value = await read();
     if (value) return value;
     await delay(15);
   } while (Date.now() < until);
@@ -127,13 +127,16 @@ test("Codex and Kimi consume initialized spares once and bind the real workspace
       await cold.closed;
       const spawn = await until(() => cli.calls().find(row => row.engine === engine && row.cwd === neutral), "warm child spawned");
       await until(() => cli.calls().some(row => row.pid === spawn.pid && row.method === "initialize"), "warm child initialized");
-      const warm = run();
-      const result = await warm.result;
-      assert.equal(result.status, "completed");
-      assert.equal(result.warmHit, true);
+      // The child logs initialize before the pool receives its reply. A turn in that gap may start cold.
+      const result = await until(async () => {
+        const handle = run();
+        const turn = await handle.result;
+        await handle.closed;
+        assert.equal(turn.status, "completed");
+        return turn.warmHit && turn;
+      }, "initialized spare acquired");
       assert.equal(typeof result.initHandshakeMs, "number");
       assert.ok(events.some(event => event.type === "session_bound" && event.warmHit && event.initHandshakeMs === result.initHandshakeMs));
-      await warm.closed;
       const consumed = cli.calls().filter(row => row.pid === spawn.pid);
       assert.equal(consumed.filter(row => row.method === "initialize").length, 1);
       if (engine === "codex") assert.equal(consumed.filter(row => row.method === "initialized").length, 1);

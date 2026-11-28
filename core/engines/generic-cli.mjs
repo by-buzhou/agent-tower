@@ -125,6 +125,7 @@ export async function probeCliProvider({
       proc = spawnNoWindow(resolved.command, resolved.args, {
         cwd,
         stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
 
         env: buildCleanChildEnv({ ...resolved.env, ...env }, extensionEnvOptions(id, { envPolicy, credentialEnvKeys })),
       });
@@ -136,7 +137,7 @@ export async function probeCliProvider({
     const timer = setTimeout(async () => {
       if (settled) return;
       settled = true;
-      await forceKillProcessTree(proc);
+      await forceKillProcessTree(proc, { processGroup: process.platform !== "win32" });
       resolve({
         ok: false,
         protocol: "cli",
@@ -256,6 +257,7 @@ export function runGenericCliTurn({
       proc = spawnNoWindow(resolved.command, resolved.args, {
         cwd,
         stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
 
         env: buildCleanChildEnv({
           ...resolved.env,
@@ -370,7 +372,7 @@ export function runGenericCliTurn({
       };
     } catch (err) {
       settled = true;
-      await forceKillProcessTree(proc);
+      await forceKillProcessTree(proc, { processGroup: process.platform !== "win32" });
       if (cancelRequested) {
         return {
           status: "interrupted",
@@ -403,12 +405,12 @@ export function runGenericCliTurn({
     async cancel() {
       cancelRequested = true;
       if (!settled) {
-        await forceKillProcessTree(proc);
+        await forceKillProcessTree(proc, { processGroup: process.platform !== "win32" });
       }
     },
     async forceKill() {
       cancelRequested = true;
-      await forceKillProcessTree(proc);
+      await forceKillProcessTree(proc, { processGroup: process.platform !== "win32" });
     },
     async steer() {
       return { supported: false };

@@ -3,10 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { check } from "../../scripts/check.mjs";
-import { buildReleaseBundle } from "../../scripts/build-release.mjs";
+import { buildReleaseBundle, extractReleaseZip, verifyReleaseBundle } from "../../scripts/build-release.mjs";
 import { RUNTIME_WHITELIST, compareSemver, cutover, stage } from "../../scripts/publish-plugin.mjs";
 import { shutdownWhenIdle } from "../../core/daemon-client.mjs";
 import { project } from "../helpers/fixtures.mjs";
@@ -39,9 +39,15 @@ test("v0.3.3 .gitattributes 与 GitHub Actions CI/Release 工作流契约完整"
 
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   assert.equal(pkg.scripts["build:release"], "node scripts/build-release.mjs");
+  assert.equal(pkg.scripts["test:browser"], "node scripts/test.mjs v011-studio-responsive-theme v036-studio-browser-posix");
+  assert.deepEqual(pkg.dependencies || {}, {});
 
   const ci = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
-  assert.match(ci, /runs-on:\s*windows-latest/);
+  assert.match(ci, /os:\s*\[windows-latest, macos-latest, ubuntu-latest\]/);
+  assert.match(ci, /AGENT_TOWER_REQUIRE_BROWSER:\s*['"]?1['"]?/);
+  assert.match(ci, /npm run test:browser/);
+  assert.match(ci, /fonts-noto-cjk/);
+  assert.match(ci, /determinism:/);
   assert.match(ci, /node-version:\s*['"]?24['"]?/);
   assert.match(ci, /AGENT_TOWER_DISABLE_UPDATE_CHECK:\s*['"]?1['"]?/);
   assert.match(ci, /concurrency:/);
@@ -62,6 +68,9 @@ test("v0.3.3 .gitattributes 与 GitHub Actions CI/Release 工作流契约完整"
   assert.match(rel, /release-manifest\.json/);
   assert.match(rel, /SHA256SUMS/);
   assert.match(rel, /gh release/);
+  assert.match(rel, /--extract/);
+  assert.match(rel, /release-notes/);
+  assert.doesNotMatch(rel, /tar\s+-xf|--generate-notes/);
 });
 
 test("v0.3.3 buildReleaseBundle 产出确定性 ZIP、完整 manifest 与 SHA256SUMS，且无 .git 解压可过 check", () => withProjectSandbox("v033-release", (dir) => {
@@ -91,13 +100,11 @@ test("v0.3.3 buildReleaseBundle 产出确定性 ZIP、完整 manifest 与 SHA256
   assert.equal(sums[0], `${r1.manifest.asset.sha256}  agent-tower-v${VERSION}.zip`);
   assert.equal(sums[1], `${sha256File(r1.manifestPath)}  release-manifest.json`);
 
+  assert.equal(verifyReleaseBundle(out1).mode, "zip");
   const extracted = path.join(dir, "extracted");
-  fs.mkdirSync(extracted, { recursive: true });
-  execFileSync("tar", ["-xf", path.relative(dir, r1.zipPath), "-C", path.relative(dir, extracted)], {
-    cwd: dir,
-    windowsHide: true,
-    timeout: 15_000,
-  });
+  const unpacked = extractReleaseZip(r1.zipPath, extracted);
+  assert.equal(unpacked.fileCount, r1.fileCount);
+  assert.equal(verifyReleaseBundle(extracted).mode, "extracted");
   assert.equal(fs.existsSync(path.join(extracted, ".git")), false);
   assert.equal(fs.existsSync(path.join(extracted, ".agent-tower")), false);
   const ps1 = fs.readFileSync(path.join(extracted, "scripts", "stage-files.ps1"), "utf8");

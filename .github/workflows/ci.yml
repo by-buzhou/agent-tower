@@ -17,8 +17,12 @@ env:
 
 jobs:
   verify:
-    runs-on: windows-latest
-    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,40 +31,76 @@ jobs:
       - name: Syntax and architecture check
         run: npm run check
       - name: Repository pre-mount stage check
-        shell: pwsh
-        run: |
-          $env:AGENT_TOWER_VALIDATE_STAGE_IN_REPO = '1'
-          node scripts/publish-plugin.mjs --stage-only
+        env:
+          AGENT_TOWER_VALIDATE_STAGE_IN_REPO: '1'
+        run: node scripts/publish-plugin.mjs --stage-only
       - name: Fast unit test suite
         run: npm run test:fast
-      - name: Release bundle smoke build
+      - name: Build deterministic release bundle
         run: npm run build:release -- --out-dir "${{ runner.temp }}/at-release-smoke"
+      - name: Verify deterministic release bundle
+        run: node scripts/build-release.mjs --verify "${{ runner.temp }}/at-release-smoke"
+      - name: Upload manifest for cross-platform determinism check
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest-${{ runner.os }}
+          path: ${{ runner.temp }}/at-release-smoke/release-manifest.json
+          if-no-files-found: error
+          retention-days: 1
+
+  determinism:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-manifest-*
+          path: manifests
+      - name: Compare Windows macOS and Linux tree hashes
+        run: |
+          node -e "const fs=require('node:fs'); const names=['Windows','macOS','Linux']; const rows=names.map(name=>[name,JSON.parse(fs.readFileSync('manifests/release-manifest-'+name+'/release-manifest.json','utf8'))]); const baseline=rows[0][1].treeHash; for(const [name,manifest] of rows){if(manifest.treeHash!==baseline) throw new Error(name+' treeHash mismatch: '+manifest.treeHash+' != '+baseline); console.log(name+' '+baseline);}"
 
   unicode-space-path:
-    runs-on: windows-latest
-    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Verify check, stage-only and fast tests in Unicode + space path
-        shell: pwsh
+      - name: Link checkout through Unicode and space path
+        id: unicode
         run: |
-          $dest = Join-Path "${{ runner.temp }}" "AgentTower 中文 路径\repo"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          Get-ChildItem -Force -LiteralPath (Get-Location).Path | Where-Object { $_.Name -ne '.git' } | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $_.Name) -Recurse -Force
-          }
-          Push-Location -LiteralPath $dest
-          try {
-            npm run check
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $env:AGENT_TOWER_VALIDATE_STAGE_IN_REPO = '1'
-            node scripts/publish-plugin.mjs --stage-only
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            npm run test:fast
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
+          node -e "const fs=require('node:fs'),path=require('node:path'); const parent=path.join(process.platform==='win32'?process.env.RUNNER_TEMP:'/tmp','AgentTower 中文 路径'); const src=process.cwd(),copy=path.resolve(src,'..','work-'+path.basename(parent)); fs.cpSync(src,copy,{recursive:true,filter:p=>path.basename(p)!=='.git'}); fs.mkdirSync(parent,{recursive:true}); const dest=path.join(parent,'repo'); fs.symlinkSync(copy,dest,process.platform==='win32'?'junction':'dir'); fs.appendFileSync(process.env.GITHUB_OUTPUT,'repo='+dest+'\n');"
+      - name: Syntax and architecture check in Unicode and space path
+        run: node "${{ steps.unicode.outputs.repo }}/scripts/check.mjs"
+      - name: Fast unit test suite in Unicode and space path
+        working-directory: ${{ steps.unicode.outputs.repo }}
+        run: npm run test:fast
+
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      AGENT_TOWER_REQUIRE_BROWSER: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install CJK fonts for browser assertions
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+      - name: Real headless browser contract tests
+        run: npm run test:browser

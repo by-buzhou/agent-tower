@@ -110,6 +110,12 @@ test('storage-paths 放行普通 C 盘项目，精准拦截敏感目录，显式
       'C:\\Users\\alice\\AppData\\Local\\Temp\\x', 'C:\\Users\\alice\\.gemini\\config\\plugins\\agent-tower',
       'C:\\Users\\alice\\.gemini\\antigravity\\plugin_data\\agent-tower'])
       assert.equal(restricted(bad), true, bad);
+  } else {
+    for (const bad of ['/private/tmp/child', '/private/var/tmp/child', '/private/etc/child',
+      '/System/Library', '/Library/Application Support', '/Applications/demo', '/Volumes', '/etc/child',
+      '/usr/local', '/bin/child', '/sbin/child', '/dev/child', '/proc/child', '/sys/child', '/root/child', '/var/root/child'])
+      assert.equal(restricted(bad), true, bad);
+    assert.equal(restricted('/Volumes/SSD/repo'), false);
   }
   for (const envDir of [process.env.TEMP, process.env.TMP].filter(Boolean)) assert.equal(restricted(path.join(envDir, 'x')), true);
   const file = path.join(dir, 'plain.txt');

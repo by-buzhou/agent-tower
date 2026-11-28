@@ -13,11 +13,13 @@ env:
   AGENT_TOWER_DISABLE_UPDATE_CHECK: '1'
 
 jobs:
-  release:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -25,68 +27,82 @@ jobs:
           node-version: '24'
       - name: Verify version consistency
         id: version
-        shell: pwsh
         run: |
-          $pluginVer = (Get-Content -Raw plugin.json | ConvertFrom-Json).version
-          $pkgVer = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          if ($pluginVer -ne $pkgVer) {
-            throw "Version mismatch: plugin.json=$pluginVer package.json=$pkgVer"
-          }
-          if ($env:GITHUB_REF_TYPE -eq "tag") {
-            $tag = $env:GITHUB_REF_NAME
-            $tagVer = $tag -replace '^v', ''
-            if ($tagVer -ne $pluginVer) {
-              throw "Tag version mismatch: tag=$tag plugin.json=$pluginVer"
-            }
-          } else {
-            $tag = "v$pluginVer"
-          }
-          "version=$pluginVer" >> $env:GITHUB_OUTPUT
-          "tag=$tag" >> $env:GITHUB_OUTPUT
+          node -e "const fs=require('node:fs'); const plugin=JSON.parse(fs.readFileSync('plugin.json','utf8')).version,pkg=JSON.parse(fs.readFileSync('package.json','utf8')).version; if(plugin!==pkg) throw new Error('Version mismatch: '+plugin+' != '+pkg); if(process.env.GITHUB_REF_TYPE==='tag'&&process.env.GITHUB_REF_NAME.replace(/^v/,'')!==plugin) throw new Error('Tag version mismatch'); const tag=process.env.GITHUB_REF_TYPE==='tag'?process.env.GITHUB_REF_NAME:'v'+plugin; fs.appendFileSync(process.env.GITHUB_OUTPUT,'version='+plugin+'\ntag='+tag+'\n');"
       - name: Syntax and architecture check
         run: npm run check
       - name: Fast unit test suite
         run: npm run test:fast
       - name: Build deterministic release bundle
-        shell: pwsh
         run: node scripts/build-release.mjs --out-dir dist-release --tag "${{ steps.version.outputs.tag }}"
-      - name: Verify extracted ZIP without .git
-        shell: pwsh
-        run: |
-          $ver = "${{ steps.version.outputs.version }}"
-          $verifyDir = Join-Path "${{ runner.temp }}" "at-release-verify"
-          if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
-          tar -xf "dist-release/agent-tower-v$ver.zip" -C $verifyDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (Test-Path -LiteralPath (Join-Path $verifyDir ".git")) {
-            throw "Unexpected .git directory inside release archive"
-          }
-          Push-Location -LiteralPath $verifyDir
-          try {
-            npm run check
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $env:AGENT_TOWER_VALIDATE_STAGE_IN_REPO = '1'
-            node scripts/publish-plugin.mjs --stage-only
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
-      - name: Publish GitHub Release assets
-        if: github.ref_type == 'tag'
-        shell: pwsh
+      - name: Verify built release bundle
+        run: node scripts/build-release.mjs --verify dist-release
+      - name: Extract and verify ZIP with pure Node
+        run: node scripts/build-release.mjs --extract "dist-release/agent-tower-v${{ steps.version.outputs.version }}.zip" --out-dir "${{ runner.temp }}/at-release-verify"
+      - name: Verify extracted files against the manifest
+        run: node scripts/build-release.mjs --verify "${{ runner.temp }}/at-release-verify"
+      - name: Reject Git metadata in extracted release
+        run: node -e "const fs=require('node:fs'); if(fs.existsSync(process.argv[1]+'/.git')) throw new Error('Unexpected .git directory');" "${{ runner.temp }}/at-release-verify"
+      - name: Check extracted release without Git metadata
+        working-directory: ${{ runner.temp }}/at-release-verify
+        run: npm run check
+      - name: Stage extracted release without Git metadata
+        working-directory: ${{ runner.temp }}/at-release-verify
+        env:
+          AGENT_TOWER_VALIDATE_STAGE_IN_REPO: '1'
+        run: node scripts/publish-plugin.mjs --stage-only
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ runner.os }}
+          path: |
+            dist-release/*.zip
+            dist-release/release-manifest.json
+            dist-release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: downloaded
+      - name: Verify cross-platform tree hashes
+        run: node -e "const fs=require('node:fs'); const rows=['Windows','macOS','Linux'].map(name=>[name,JSON.parse(fs.readFileSync('downloaded/release-'+name+'/release-manifest.json','utf8'))]); const hash=rows[0][1].treeHash; for(const [name,manifest] of rows){if(manifest.treeHash!==hash) throw new Error(name+' treeHash mismatch');} const version=JSON.parse(fs.readFileSync('plugin.json','utf8')).version; if(process.env.GITHUB_REF_NAME!=='v'+version) throw new Error('Tag version mismatch');"
+      - name: Validate Chinese release notes
+        id: notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ver = "${{ steps.version.outputs.version }}"
-          $tag = "${{ steps.version.outputs.tag }}"
-          $zip = "dist-release/agent-tower-v$ver.zip"
-          $manifest = "dist-release/release-manifest.json"
-          $sums = "dist-release/SHA256SUMS"
-          gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $zip $manifest $sums --clobber
-          } else {
-            gh release create $tag $zip $manifest $sums --title $tag --generate-notes
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          notes_file=".github/release-notes/${GITHUB_REF_NAME}.md"
+          if [ -f "$notes_file" ]; then
+            node -e "const fs=require('node:fs'); const text=fs.readFileSync(process.argv[1],'utf8'); if(!text.trim()||!text.includes('•')||!/\p{Script=Han}/u.test(text)) throw new Error('中文更新说明必须非空并包含 • 分点');" "$notes_file"
+          else
+            gh release view "$GITHUB_REF_NAME" --json body --jq .body > "$RUNNER_TEMP/release-notes.md" || true
+            node -e "const fs=require('node:fs'); const text=fs.readFileSync(process.argv[1],'utf8'); if(!text.trim()||!text.includes('•')||!/\p{Script=Han}/u.test(text)) throw new Error('请提供 .github/release-notes/${GITHUB_REF_NAME}.md，或预建含中文 • 分点说明的 Release');" "$RUNNER_TEMP/release-notes.md"
+            notes_file="$RUNNER_TEMP/release-notes.md"
+          fi
+          echo "notes_file=$notes_file" >> "$GITHUB_OUTPUT"
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOTES_FILE: ${{ steps.notes.outputs.notes_file }}
+        run: |
+          version=$(node -p "JSON.parse(require('node:fs').readFileSync('plugin.json','utf8')).version")
+          zip="downloaded/release-Linux/agent-tower-v$version.zip"
+          manifest="downloaded/release-Linux/release-manifest.json"
+          sums="downloaded/release-Linux/SHA256SUMS"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$NOTES_FILE"
+            gh release upload "$GITHUB_REF_NAME" "$zip" "$manifest" "$sums" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$zip" "$manifest" "$sums" --title "$GITHUB_REF_NAME" --notes-file "$NOTES_FILE"
+          fi

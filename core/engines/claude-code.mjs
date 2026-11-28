@@ -126,7 +126,7 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
   // Partial-message bookkeeping: messageId -> [{ type, text, consumed }]
   const streamedByMessage = new Map();
   const currentStream = new Map(); // parent_tool_use_id key -> { messageId, blocks: Map<index, entry> }
-  let cancelRequested = false, bound = false, exited = false, stdinClosed = false, sessionId = nativeSessionId;
+  let cancelRequested = false, bound = false, exited = false, closed = false, stdinClosed = false, sessionId = nativeSessionId;
   let effectiveModel, finalEvent, spawnError, stderr = "", lastHeartbeatAt = Date.now(), syntheticSeq = 0;
   let assistantText = "", reasoningText = "", stopPromise, drainTimer;
 
@@ -368,6 +368,7 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
     drainTimer.unref?.();
   });
   const result = new Promise(resolve => proc.once("close", code => {
+    closed = true;
     clearTimeout(drainTimer);
     exited = true;
     pendingRequests.clear();
@@ -395,26 +396,28 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
   writeFrame(userFrame(resolveSessionPrompt(prompt, freshSessionPrompt, Boolean(nativeSessionId))));
 
   const forceKill = async () => {
-    if (exited || finalEvent) return result.then(() => {});
-    cancelRequested = true;
+    if (closed || (exited && !processGroup)) return result.then(() => {});
+    if (!finalEvent && !exited) cancelRequested = true;
     denyAllPending("Turn cancelled", true);
     closeStdin();
     await forceKillProcessTree(proc, { processGroup });
     await result;
   };
   const cancel = () => stopPromise ??= (async () => {
-    if (exited || finalEvent) return result.then(() => {});
-    cancelRequested = true;
-    denyAllPending("Turn cancelled", true);
-    writeFrame({ type: "control_request", request_id: `interrupt_${crypto.randomUUID().slice(0, 8)}`, request: { subtype: "interrupt" } });
-    closeStdin();
+    if (closed) return;
+    if (!exited && !finalEvent) {
+      cancelRequested = true;
+      denyAllPending("Turn cancelled", true);
+      writeFrame({ type: "control_request", request_id: `interrupt_${crypto.randomUUID().slice(0, 8)}`, request: { subtype: "interrupt" } });
+      closeStdin();
+    }
     let timer;
     try {
       const settledInTime = await Promise.race([
         result.then(() => true),
         new Promise(resolve => { timer = setTimeout(() => resolve(false), GRACEFUL_CANCEL_MS); timer.unref?.(); }),
       ]);
-      if (!settledInTime) await forceKillProcessTree(proc, { processGroup });
+      if (!settledInTime || processGroup) await forceKillProcessTree(proc, { processGroup });
     } finally { clearTimeout(timer); }
     await result;
   })();

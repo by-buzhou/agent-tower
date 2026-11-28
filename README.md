@@ -1,4 +1,4 @@
-# AgentTower v0.3.5
+# AgentTower v0.3.6
 
 专为 **Antigravity** 打造的多 Agent 协作编程插件 —— 充分发挥 **Gemini 4** 语言理解与表达优势，在 **AgentTower** 本地面板一站式完成多路派单、军师会审与代码审改。
 
@@ -96,7 +96,15 @@
 
 ## 快速上手
 
-需要 **Node.js >= 24.0.0**、**Git** 以及支持插件侧栏的 **Antigravity** 环境。
+需要支持插件侧栏的 **Antigravity** 环境，并满足以下基线：
+
+| 项目 | 支持范围 |
+| --- | --- |
+| 操作系统 | Windows 10/11、macOS 14+（Apple Silicon 主力验证，兼容 x64 路径探测）、Ubuntu 22.04/24.04+ |
+| Node.js | >= 24.0.0（零第三方 npm 运行依赖） |
+| Git | >= 2.31 |
+
+macOS 从 Dock 启动时无需配置登录 Shell：插件会静态探测 Homebrew、NVM、Volta、mise、asdf、fnm 中的 Node 24+ 并补全子进程 `PATH`，NVM 软链与无后缀 Node CLI 软链均可直接识别。
 
 ### 方式一：一句话让 AI 自动安装并扫描配齐本机 Agent（推荐）
 

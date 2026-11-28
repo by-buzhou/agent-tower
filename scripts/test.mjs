@@ -71,14 +71,18 @@ await withProjectSandbox("runner", async (dir) => {
   fs.mkdirSync(temp);
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) =>
-      /^(systemroot|windir|comspec|pathext|path|systemdrive|number_of_processors|agent_tower_edge_path)$/i.test(
+      /^(systemroot|windir|comspec|pathext|path|systemdrive|number_of_processors|lang|lc_\w+|tz|user|logname|agent_tower_edge_path|agent_tower_browser_path|agent_tower_require_browser)$/i.test(
         key,
       ),
     ),
   );
+  const rawTestRoot = path.join(repoRoot, ".agent-tower", "test-runs");
+  fs.mkdirSync(rawTestRoot, { recursive: true });
+  let canonicalTestRoot = path.resolve(rawTestRoot);
+  try { canonicalTestRoot = fs.realpathSync.native(rawTestRoot); } catch {}
   Object.assign(env, {
     AGENT_TOWER_DISABLE_UPDATE_CHECK: "1",
-    AGENT_TOWER_TEST_ROOT: path.join(repoRoot, ".agent-tower", "test-runs"),
+    AGENT_TOWER_TEST_ROOT: canonicalTestRoot,
     HOME: dir,
     USERPROFILE: dir,
     TEMP: temp,
@@ -92,10 +96,14 @@ await withProjectSandbox("runner", async (dir) => {
     AGENT_TOWER_DEFAULT_ROOT: dir,
     AGENT_TOWER_DATA_DIR: path.join(dir, "control"),
   });
-  // 跨测试文件进程共享单个无头 Edge：仅当所选文件引用 helpers/edge.mjs 时预热 1 个父级实例并通过环境变量透传。
+  // 跨测试文件进程共享单个无头浏览器：仅当所选文件引用 helpers/edge.mjs 时预热 1 个父级实例并通过环境变量透传。
   const needsEdge = [...selected].some((t) => t.usesEdge);
-  const sharedEdge = needsEdge ? await startSharedEdge().catch(() => null) : null;
+  const requireBrowser = process.env.AGENT_TOWER_REQUIRE_BROWSER === "1";
+  const sharedEdge = needsEdge
+    ? (requireBrowser ? await startSharedEdge() : await startSharedEdge().catch(() => null))
+    : null;
   if (sharedEdge) {
+    env.AGENT_TOWER_BROWSER_PATH = sharedEdge.executable;
     env.AGENT_TOWER_SHARED_EDGE_PORT = String(sharedEdge.port);
     env.AGENT_TOWER_SHARED_EDGE_WS = sharedEdge.browserWs;
   }

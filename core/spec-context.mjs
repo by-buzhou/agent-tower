@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { ensureStorageIgnoreRules, inside, restricted } from "./storage-paths.mjs";
+import { canonicalFsPath, ensureStorageIgnoreRules, inside, inTestSandbox, restricted, storageRoot } from "./storage-paths.mjs";
+import { gitChildEnv } from "./worktree.mjs";
 
 const SPEC_ROOT = ".agent-tower/spec";
 const MIRROR_ROOT = `${SPEC_ROOT}/00-plugin`;
@@ -56,20 +57,28 @@ export function normalizeSpecRole(role) {
   return Object.hasOwn(ROLE_SYSTEM_PREFIXES, name) ? name : "general";
 }
 
-// Check every component, including the candidate root and its ancestors. lstat also detects NTFS junctions.
-export function inspectSpecPath(target) {
-  const root = path.parse(target).root;
-  if (!root) throw new Error("Expected an absolute path");
+// The project boundary covers both the metadata tree and the project's own directory entry.
+export function inspectSpecPath(target, projectRoot) {
+  if (!path.isAbsolute(target)) throw new Error("Expected an absolute path");
+  target = path.resolve(target);
+  const parts = target.split(path.sep);
+  const marker = parts.findIndex((part, index) => pathKey(part) === ".agent-tower" &&
+    !["test-runs", "worktrees"].includes(pathKey(parts[index + 1] ?? "")));
+  const base = path.resolve(projectRoot ?? (marker > 0 ? parts.slice(0, marker).join(path.sep) + path.sep : target));
+  const relative = path.relative(base, target);
+  if (relative && !inside(base, target)) throw new Error("Path escaped project root");
+  if (fs.lstatSync(base, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("Linked path refused: " + base);
+  const root = storageRoot(base);
   let current = root;
   let stat;
-  for (const part of path.relative(root, target).split(path.sep).filter(Boolean)) {
+  for (const part of ["", ...relative.split(path.sep).filter(Boolean)]) {
     if (stat && !stat.isDirectory()) throw new Error(`Not a directory: ${current}`);
     current = path.join(current, part);
     try { stat = fs.lstatSync(current); }
     catch (error) { if (error.code === "ENOENT") return null; throw error; }
     if (stat.isSymbolicLink()) throw new Error(`Linked path refused: ${current}`);
   }
-  return stat ?? fs.lstatSync(root);
+  return stat;
 }
 
 const sameStat = (a, b) => a && b && a.dev === b.dev && a.ino === b.ino &&
@@ -91,7 +100,7 @@ const readFile = readSpecFile;
 function hasProjectDoc(cwd, repoRoot, relPath) {
   return [cwd, repoRoot].some(root => {
     if (!root || !path.isAbsolute(root) || restricted(root)) return false;
-    try { return Boolean(inspectSpecPath(path.join(root, relPath))?.isFile()); }
+    try { return Boolean(inspectSpecPath(path.join(root, relPath), root)?.isFile()); }
     catch { return false; }
   });
 }
@@ -332,11 +341,8 @@ function readSpec(root, relPath, source, warnings) {
 }
 
 export function readOnlyGit(cwd, args) {
-  const sandbox = process.env.AGENT_TOWER_TEST_ROOT;
-  const ceiling = cwd && sandbox && inside(path.resolve(sandbox), path.resolve(cwd))
-    ? { GIT_CEILING_DIRECTORIES: path.resolve(sandbox) } : {};
   const output = spawnSync("git", ["--no-optional-locks", ...args], {
-    cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", ...ceiling }, encoding: "utf8", timeout: 5000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+    cwd, env: gitChildEnv(cwd), encoding: "utf8", timeout: 5000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
   });
   return output.status === 0 ? output.stdout : null;
 }
@@ -452,7 +458,7 @@ function normalizeReadPath(input, { cwd, repoRoot = cwd, controlDir } = {}) {
   for (const root of new Set([cwd, repoRoot].filter(Boolean))) {
     const absolute = path.resolve(root, rel);
     if (!inside(root, absolute) || restricted(absolute, controlDir)) return null;
-    try { inspectSpecPath(absolute); }
+    try { inspectSpecPath(absolute, root); }
     catch { return null; }
   }
   return rel;
@@ -547,12 +553,12 @@ function quickTestStems(repoRoot, role, target, matched = []) {
   for (const suite of ["unit", "integration"]) {
     const dir = path.join(repoRoot, "tests", suite);
     try {
-      if (!inspectSpecPath(dir)?.isDirectory()) continue;
+      if (!inspectSpecPath(dir, repoRoot)?.isDirectory()) continue;
       for (const name of fs.readdirSync(dir).sort()) {
         if (!name.endsWith(testSuffix)) continue;
         const stem = name.slice(0, -testSuffix.length);
         if (wanted.has(pathKey(stem)) && /^[a-z0-9][a-z0-9_.-]*$/i.test(stem) && !["unit", "integration", "fast", "edge"].includes(stem.toLowerCase()) &&
-          inspectSpecPath(path.join(dir, name))?.isFile()) found.add(stem);
+          inspectSpecPath(path.join(dir, name), repoRoot)?.isFile()) found.add(stem);
         if (found.size === 3) return [...found];
       }
     } catch { /* Optional navigation. */ }
@@ -567,10 +573,10 @@ const PROBE_SKIP_DIRS = new Set([
 ]);
 
 function hasGitAncestor(root) {
-  const sandbox = process.env.AGENT_TOWER_TEST_ROOT ? path.resolve(process.env.AGENT_TOWER_TEST_ROOT) : "";
-  let cur = path.resolve(root);
+  const sandbox = inTestSandbox(root) ? canonicalFsPath(process.env.AGENT_TOWER_TEST_ROOT) : "";
+  let cur = canonicalFsPath(root);
   while (cur) {
-    if (sandbox && inside(sandbox, path.resolve(root)) && path.relative(sandbox, cur) === "") return false;
+    if (sandbox && path.relative(sandbox, cur) === "") return false;
     try { if (fs.existsSync(path.join(cur, ".git"))) return true; } catch { return false; }
     const parent = path.dirname(cur);
     if (parent === cur) return false;
@@ -626,11 +632,11 @@ export function resolveSpecTestExists(root, entry, repoFiles) {
     return list.some(file => matchSpecGlob(file, raw));
   }
   if (raw.includes("/") || /\.[a-z0-9]+$/i.test(raw)) {
-    try { if (inspectSpecPath(path.join(root, raw))?.isFile()) return true; } catch { return false; }
+    try { if (inspectSpecPath(path.join(root, raw), root)?.isFile()) return true; } catch { return false; }
     if (!raw.includes("/") && /\.test\.mjs$/i.test(raw)) {
       const stem = raw.slice(0, -".test.mjs".length);
       return ["unit", "integration"].some(suite => {
-        try { return Boolean(inspectSpecPath(path.join(root, "tests", suite, `${stem}.test.mjs`))?.isFile()); }
+        try { return Boolean(inspectSpecPath(path.join(root, "tests", suite, `${stem}.test.mjs`), root)?.isFile()); }
         catch { return false; }
       });
     }
@@ -638,7 +644,7 @@ export function resolveSpecTestExists(root, entry, repoFiles) {
   }
   if (!/^[\w.-]+$/.test(raw)) return false;
   const inNodeSuite = ["unit", "integration"].some(suite => {
-    try { return Boolean(inspectSpecPath(path.join(root, "tests", suite, `${raw}.test.mjs`))?.isFile()); }
+    try { return Boolean(inspectSpecPath(path.join(root, "tests", suite, `${raw}.test.mjs`), root)?.isFile()); }
     catch { return false; }
   });
   if (inNodeSuite) return true;
@@ -687,13 +693,10 @@ function scanSuspectedDeadSymbols(root, specs, files) {
   }
   if (!candidates.size) return [];
   const tokens = [...candidates.keys()];
-  const sandbox = process.env.AGENT_TOWER_TEST_ROOT;
-  const ceiling = root && sandbox && inside(path.resolve(sandbox), path.resolve(root))
-    ? { GIT_CEILING_DIRECTORIES: path.resolve(sandbox) } : {};
   const grepRes = spawnSync("git", ["--no-optional-locks", "grep", "--untracked", "-h", "-o", "-F", "-I",
     ...tokens.flatMap(tok => ["-e", tok]),
     "--", ".", ":!.agent-tower/spec", ":!.agent-tower/docs", ":!.agent-tower/councils", ":!.agent-tower/plans"], {
-    cwd: root, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", ...ceiling }, encoding: "utf8", timeout: 5000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+    cwd: root, env: gitChildEnv(root), encoding: "utf8", timeout: 5000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
   });
   if (grepRes.status !== 0 && grepRes.status !== 1) return [];
   const hit = new Set((grepRes.stdout || "").split(/\r?\n/).filter(Boolean));

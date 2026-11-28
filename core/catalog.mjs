@@ -980,14 +980,14 @@ const flatOptions = flattenAcpOptions;
 
 async function stopCatalogChild(proc, rpc) {
   rpc?.dispose();
-  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  if (!proc) return;
   let timer;
   await new Promise(resolve => {
     const done = () => { clearTimeout(timer); proc.off("close", done); resolve(); };
     timer = setTimeout(done, 100);
     proc.once("close", done);
   });
-  await forceKillProcessTree(proc);
+  await forceKillProcessTree(proc, { processGroup: process.platform !== "win32" });
 }
 
 
@@ -997,8 +997,9 @@ async function probeLocalCatalog(resolveBinary, args, timeoutMs, read) {
     const bin = resolveBinary();
     if (!bin.resolvedPath || /\.(?:cmd|bat)$/i.test(bin.command)) return undefined;
     const cwd = nativePath(process.env.AGENT_TOWER_DEFAULT_ROOT || ensureMainRoot());
+    const processGroup = process.platform !== "win32";
     child = spawnNoWindow(bin.command, [...bin.prefixArgs, ...args], {
-      cwd, env: buildCleanChildEnv(bin.env), stdio: ["pipe", "pipe", "ignore"],
+      cwd, env: buildCleanChildEnv(bin.env), stdio: ["pipe", "pipe", "ignore"], detached: processGroup,
       });
     rpc = createNdjsonRpcConnection(child);
     return await Promise.race([read(rpc, cwd), new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs); })]);

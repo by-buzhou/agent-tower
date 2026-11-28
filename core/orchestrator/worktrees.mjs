@@ -1,7 +1,7 @@
 import * as fsp from "node:fs/promises";
 import { existsSync } from "node:fs";
 import * as path from "node:path";
-import { child, inside } from "../storage-paths.mjs";
+import { canonicalFsPath, child, inside } from "../storage-paths.mjs";
 import { resolveDefaultAppDataDir, resolveTranscriptPath } from "../engines/agy-native.mjs";
 import {
   cleanupWorktree as gitCleanupWorktree,
@@ -161,7 +161,8 @@ export function createWorktreesModule(ctx) {
 
   // Threads bound to a worktree path (any state) and whether one of them is still executing there.
   function threadsOnWorktree(targetPath) {
-    const contains = candidate => candidate && (projectPathKey(candidate) === projectPathKey(targetPath) || inside(targetPath, candidate));
+    const contains = candidate => candidate && (projectPathKey(candidate) === projectPathKey(targetPath) ||
+      inside(targetPath, canonicalFsPath(candidate)));
     return ctx.db.listThreads({ includeSubagents: true, includeArchived: true, limit: 500 })
       .filter(t => contains(t.worktreePath) || contains(t.cwd));
   }
@@ -385,7 +386,7 @@ export function createWorktreesModule(ctx) {
     }
     // A linked worktree root shares its primary project's runtime storage.
     try {
-      const top = (await runGit(["rev-parse", "--show-toplevel"], { cwd: root })).stdout.trim();
+      const top = (await runGit(["--no-optional-locks", "rev-parse", "--show-toplevel"], { cwd: root })).stdout.trim();
       const main = await getRepoRoot(root);
       if (top && main && sameKey(top, root) && !sameKey(main, root)) root = ctx.scopePolicy.assertUsableRoot(main, "workspace");
     } catch (err) {

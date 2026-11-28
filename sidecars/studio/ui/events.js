@@ -663,7 +663,7 @@ export function bindGlobalEvents() {
       if (e.target.matches?.('input')) scheduleRender();
     });
     grid?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.isComposing && e.target.matches?.('[data-member-label], [data-member-draft-field]')) {
+      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && e.target.matches?.('[data-member-label], [data-member-draft-field]')) {
         e.preventDefault();
         if (e.target.dataset.memberDraftField) confirmAdd();
         else e.target.blur();
@@ -698,7 +698,7 @@ export function bindGlobalEvents() {
   };
   catalogSearch?.addEventListener('input', () => applyCatalogQuery(catalogSearch.value));
   catalogSearch?.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || e.isComposing || !catalogSearch.value) return;
+    if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229 || !catalogSearch.value) return;
     e.preventDefault();
     e.stopPropagation();
     catalogSearch.value = '';
@@ -780,7 +780,7 @@ export function bindGlobalEvents() {
   });
   specQuotaBar?.addEventListener('keydown', (e) => {
     const kind = e.target.dataset?.specLimit;
-    if (!kind || e.isComposing) return;
+    if (!kind || e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       e.target.blur();
@@ -811,7 +811,7 @@ export function bindGlobalEvents() {
   });
   curationPanel?.addEventListener('keydown', (e) => {
     const field = e.target.dataset?.curationInput;
-    if (!field || e.isComposing) return;
+    if (!field || e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       if (field === 'note') void submitSpecCurationTrigger();
@@ -1015,7 +1015,7 @@ export function bindGlobalEvents() {
   document.getElementById('btn-comp-stop')?.addEventListener('click', () => void handleTwoStageCancel(state.selectedThreadId));
 
   document.getElementById('comp-prompt-input')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       const t = state.selectedThreadId ? state.threadsMap.get(state.selectedThreadId) : null;
       const isRun = Boolean(t && isStatusActive(t.status));
@@ -1296,7 +1296,7 @@ export function bindGlobalEvents() {
     if (e.target.id === 'custom-model-modal-backdrop') cancelCustomModelModal();
   });
   document.getElementById('custom-model-id-input')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.isComposing) {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       confirmCustomModelModal();
     } else if (e.key === 'Escape') {

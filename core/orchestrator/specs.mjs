@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { atomicJson, ensureStorageIgnoreRules, inspectProjectRoot, restricted } from "../storage-paths.mjs";
+import { atomicJson, canonicalFsPath, ensureStorageIgnoreRules, inspectProjectRoot, restricted } from "../storage-paths.mjs";
 import { specLedgerForThread } from "../db.mjs";
 import {
   assembleSpecPrompt, collectWorkspaceFiles, hasActiveProjectSpecs, inspectSpecPath, materializeProjectSpecs, projectSpecStatus, readPlanDocument,
@@ -185,6 +185,9 @@ function stageArchiveFiles(source, destination, tree, apply) {
     try { apply(() => fs.linkSync(previous, next), () => fs.unlinkSync(next), { skipIfPreserved: rel }); }
     catch (error) {
       if (error.code === "EEXIST") throw curationError("SPEC_RESTORE_CONFLICT", `恢复路径已存在：${rel}`);
+      if (["EXDEV", "EPERM", "ENOTSUP", "EOPNOTSUPP"].includes(error.code)) {
+        throw curationError("SPEC_ARCHIVE_HARDLINK_UNSUPPORTED", `规范归档要求源和目标支持同卷硬链接：${rel}`);
+      }
       throw error;
     }
   }
@@ -1228,7 +1231,7 @@ export function createSpecsModule(ctx) {
   }
 
   function resolveGitRootsFast(cwd) {
-    const ceiling = process.env.AGENT_TOWER_TEST_ROOT && path.resolve(process.env.AGENT_TOWER_TEST_ROOT);
+    const ceiling = process.env.AGENT_TOWER_TEST_ROOT && canonicalFsPath(process.env.AGENT_TOWER_TEST_ROOT);
     for (let cur = cwd; cur !== ceiling; cur = path.dirname(cur)) {
       const dotGit = path.join(cur, ".git");
       const stat = fs.lstatSync(dotGit, { throwIfNoEntry: false });

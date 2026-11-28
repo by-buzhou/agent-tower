@@ -9,7 +9,7 @@
  *    开放平台扩展中心（`manage_providers`）MCP 工具，底层统一委托给单实例常驻 `Core Daemon`。
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -1319,7 +1319,13 @@ export function startMcpStdioServer() {
   process.stdin.resume();
 }
 
-const invokedPath = process.argv[1] ? resolve(process.argv[1]) : '';
-if (invokedPath && invokedPath === fileURLToPath(import.meta.url)) {
+const realOrResolved = file => {
+  try { return realpathSync.native(file); } catch { return resolve(file); }
+};
+const invokedPath = process.argv[1] ? realOrResolved(process.argv[1]) : '';
+const modulePath = realOrResolved(fileURLToPath(import.meta.url));
+if (invokedPath && (process.platform === 'win32'
+  ? invokedPath.toLowerCase() === modulePath.toLowerCase()
+  : invokedPath === modulePath)) {
   startMcpStdioServer();
 }

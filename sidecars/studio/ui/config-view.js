@@ -2,7 +2,7 @@
  * AgentTower Studio — 配置页：分模式阵容（简单模式 / 复杂自定义）单层勾选、模型目录手风琴、编排模式默认值、界面外观主题与扩展平台 (`ui/config-view.js`)
  */
 import { deriveInteractionMode } from './permissions.js';
-import { escapeHtml, formatCatalogSourceLabel, formatTimeShort, normalizeProjectPath, pathToFileUri, shortenModelName, shortenPath } from './format.js';
+import { escapeHtml, formatCatalogSourceLabel, formatTimeShort, normalizeProjectPath, pathToFileUri, projectPathKey, shortenModelName, shortenPath } from './format.js';
 import { isUserInteractingWithin, setText } from './dom-guards.js';
 import { CUSTOM_MODEL_PROMPT_VALUE, GLOBAL_SETTINGS_PANES, MEMBER_DRAFT_KEY, MEMBER_GROUPS, MEMBER_GROUP_IDS, MODE_PROFILE_GROUPS, MODE_PROFILE_IDS, MODE_PROFILE_LABELS, ORCHESTRATION_MODE_META, PRESET_FIELD_LABELS, PROJECT_SETTINGS_PANES, ROLE_SHORT_TITLES, SETTINGS_PANES, SETTINGS_SCOPES, SETTINGS_SCOPE_DEFAULT_PANE, SPEC_CURATION_CHANGE_LABELS, actionableSpecProposal, applySpecCurationPayload, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, currentSpecCuration, getEffectiveConversationId, getEffectiveCwd, isCuratorBlockedProvider, isModeStageEnabled, isProjectSpecEnabled, isStatusActive, listPoolMembers, modeEnabledMembers, modeGroupProfile, modeProfileIssues, normalizeModeId, normalizeSpecArchive, orchestrationModeMeta, preferredCuratorMember, presetDisplayLabel, settingsPaneKey, settingsScopeOf, specCurationWorkspace, state } from './state.js';
 import { scheduleRender } from './render.js';
@@ -1759,7 +1759,7 @@ function protectedCacheWorktrees() {
   const seen = new Map();
   const add = (w) => {
     if (!w || w.cleanable) return;
-    const key = String(w.worktreePath || w.worktreeId || w.name || '').toLowerCase();
+    const key = w.worktreePath ? projectPathKey(w.worktreePath) : String(w.worktreeId || w.name || '');
     if (key && !seen.has(key)) seen.set(key, w);
   };
   for (const w of rc.data?.worktrees || []) add(w);
@@ -2425,18 +2425,20 @@ function rerenderSpecCuration() {
 export function ensureSpecCurationStatus() {
   const ui = state.specCurationUi;
   const ws = specCurationWorkspace();
-  if (!ws || state.conversationUnbound || ui.statusLoading || ui.statusLoadedFor === ws.toLowerCase()) return;
+  const wsKey = projectPathKey(ws);
+  if (!wsKey || state.conversationUnbound || ui.statusLoading || ui.statusLoadedFor === wsKey) return;
   void refreshSpecCurationStatus({ silent: true });
 }
 
 export async function refreshSpecCurationStatus({ silent = true } = {}) {
   const ui = state.specCurationUi;
   const ws = specCurationWorkspace();
-  if (!ws || ui.statusLoading) return null;
+  const wsKey = projectPathKey(ws);
+  if (!wsKey || ui.statusLoading) return null;
   ui.statusLoading = true;
   try {
     const res = await rpcCall('specCuration', { action: 'status', ...specCurationParams() });
-    if (specCurationWorkspace() === ws) absorbSpecCurationReply(res);
+    if (projectPathKey(specCurationWorkspace()) === wsKey) absorbSpecCurationReply(res);
     return res;
   } catch (err) {
     if (!silent) showToast(`规范维护状态读取失败：${describeSpecCurationError(err)}`, 'error');
@@ -2444,7 +2446,7 @@ export async function refreshSpecCurationStatus({ silent = true } = {}) {
   } finally {
     ui.statusLoading = false;
     // 无论成功与否本工作区只补拉一次，避免旧守护进程反复报错
-    if (specCurationWorkspace() === ws) ui.statusLoadedFor = ws.toLowerCase();
+    if (projectPathKey(specCurationWorkspace()) === wsKey) ui.statusLoadedFor = wsKey;
     rerenderSpecCuration();
   }
 }

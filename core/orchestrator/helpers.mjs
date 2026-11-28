@@ -4,7 +4,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { normalizePermissionModeForProvider, sanitizeExtensionProviderConfig } from "../catalog.mjs";
-import { inside } from "../storage-paths.mjs";
+import { canonicalFsPath, inside } from "../storage-paths.mjs";
 import { PLUGIN_VERSION as VERSION } from "../daemon-client.mjs";
 
 // Recorded on every run this daemon starts so another daemon (or a later restart) can tell live owners from orphans.
@@ -38,14 +38,7 @@ function normalizeProjectPath(rawPath) {
   const s = String(rawPath || "").trim();
   if (!s) return "";
   try {
-    let resolved = path.resolve(s).replace(/\\/g, "/").replace(/\/+$/, "");
-    if (process.platform === "win32") {
-      // Canonicalize drive letter to uppercase for consistent equality & display
-      if (/^[a-z]:/.test(resolved)) {
-        resolved = resolved[0].toUpperCase() + resolved.slice(1);
-      }
-    }
-    return resolved;
+    return canonicalFsPath(s).split(path.sep).join("/").replace(/\/+$/, "");
   } catch {
     return s.replace(/\\/g, "/").replace(/\/+$/, "");
   }
@@ -74,7 +67,10 @@ function isTempTestPath(rawPath) {
     (sysTmp && (key === sysTmp || key.startsWith(`${sysTmp}/`))) ||
     key.includes("/appdata/local/temp/") ||
     key === "/tmp" ||
-    key.startsWith("/tmp/");
+    key.startsWith("/tmp/") ||
+    key === "/private/tmp" ||
+    key.startsWith("/private/tmp/") ||
+    /^\/(?:private\/)?var\/folders(?:\/|$)/.test(key);
   if (!inSysTmp) {
     // Also hide scratch tmp-* / tower-e2e-* paths from production UI unless includeTemp=true
     return /\/(?:tmp-|tower-smoke|tower-e2e-)/i.test(key);

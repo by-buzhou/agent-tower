@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { repo } from "./check.mjs";
 import { child as inside } from "../core/storage-paths.mjs";
+import { gitChildEnv } from "../core/worktree.mjs";
 import { RUNTIME_WHITELIST, RUNTIME_JUNK, runtimeTreeHash } from "./publish-plugin.mjs";
 
 const RELEASE_EXTRA_ENTRIES = [
@@ -76,6 +77,7 @@ function collectReleaseFiles(sourceDir) {
     if (!stat.isDirectory()) throw new Error(`Unsupported release entry: ${rel}`);
     for (const leaf of fs.readdirSync(full).sort()) {
       if (leaf === ".git" || RUNTIME_JUNK.test(leaf)) continue;
+      if (leaf.startsWith(".")) throw new Error(`Unsupported hidden release entry: ${path.join(rel, leaf)}`);
       visit(path.join(rel, leaf));
     }
   }
@@ -165,8 +167,9 @@ function buildDeterministicZip(fileMap) {
 function resolveCommit(sourceDir, version) {
   if (!fs.existsSync(inside(sourceDir, ".git"))) return `nogit-${version}`;
   try {
-    return execFileSync("git", ["rev-parse", "HEAD"], {
+    return execFileSync("git", ["--no-optional-locks", "rev-parse", "HEAD"], {
       cwd: sourceDir,
+      env: gitChildEnv(sourceDir),
       encoding: "utf8",
       timeout: 5000,
       windowsHide: true,
@@ -247,21 +250,226 @@ export function buildReleaseBundle({
   };
 }
 
+const MAX_RELEASE_FILES = 1024;
+const MAX_RELEASE_BYTES = 80 * 1024 * 1024;
+const MAX_RELEASE_ZIP_BYTES = 96 * 1024 * 1024;
+
+function releaseIntegrity(message = "Release bundle integrity check failed") {
+  return Object.assign(new Error(message), { code: "RELEASE_INTEGRITY_FAILED" });
+}
+
+function safeReleaseName(value) {
+  const name = Buffer.isBuffer(value)
+    ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(value)
+    : String(value || "");
+  const bytes = Buffer.byteLength(name, "utf8");
+  const parts = name.replace(/\/$/, "").split("/");
+  if (!name || bytes > 4096 || parts.length > 32 || parts.some(part => !part || part.length > 255 ||
+      part === "." || part === ".." || /[\x00-\x1f\x7f-\x9f<>:"\\|?*]|[ .]$/u.test(part) ||
+      /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/iu.test(part))) {
+    throw releaseIntegrity(`Unsafe release path: ${name || "<empty>"}`);
+  }
+  return name;
+}
+
+function readReleaseBundleMetadata(dir) {
+  const manifestPath = path.join(dir, "release-manifest.json");
+  const checksumsPath = path.join(dir, "SHA256SUMS");
+  let manifest;
+  try { manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")); }
+  catch (error) { throw releaseIntegrity(`Unable to read release-manifest.json: ${error.message}`); }
+  if (manifest?.format !== "agent-tower-release-v1" || !manifest.files || typeof manifest.files !== "object" ||
+      Array.isArray(manifest.files) || !/^[a-f0-9]{64}$/.test(manifest.treeHash || "") ||
+      !manifest.asset || typeof manifest.asset !== "object") throw releaseIntegrity();
+  const assetName = safeReleaseName(manifest.asset.name);
+  if (assetName !== path.basename(assetName) || !/^[a-f0-9]{64}$/.test(manifest.asset.sha256 || "") ||
+      !Number.isSafeInteger(manifest.asset.size) || manifest.asset.size < 22 || manifest.asset.size > MAX_RELEASE_ZIP_BYTES) {
+    throw releaseIntegrity();
+  }
+  const files = Object.entries(manifest.files);
+  if (!files.length || files.length > MAX_RELEASE_FILES) throw releaseIntegrity();
+  for (const [name, entry] of files) {
+    if (safeReleaseName(name).endsWith("/") || !/^[a-f0-9]{64}$/.test(entry?.sha256 || "") ||
+        !Number.isSafeInteger(entry?.size) || entry.size < 0 || entry.size > MAX_RELEASE_BYTES) throw releaseIntegrity();
+  }
+  const treePairs = files.filter(([name]) => RUNTIME_WHITELIST.includes(name.split("/")[0]))
+    .map(([name, entry]) => [name, entry.sha256]);
+  if (runtimeTreeHash(treePairs) !== manifest.treeHash) throw releaseIntegrity("Release treeHash mismatch");
+
+  let sums;
+  try { sums = fs.readFileSync(checksumsPath, "utf8"); }
+  catch (error) { throw releaseIntegrity(`Unable to read SHA256SUMS: ${error.message}`); }
+  const entries = new Map();
+  for (const line of sums.trimEnd().split(/\r?\n/)) {
+    const match = /^([a-f0-9]{64})  ([^\r\n]+)$/.exec(line);
+    if (!match || entries.has(match[2])) throw releaseIntegrity("Invalid SHA256SUMS");
+    entries.set(match[2], match[1]);
+  }
+  if (entries.size !== 2 || entries.get(assetName) !== manifest.asset.sha256 ||
+      entries.get("release-manifest.json") !== sha256(fs.readFileSync(manifestPath))) {
+    throw releaseIntegrity("SHA256SUMS mismatch");
+  }
+  return { manifest, manifestPath, checksumsPath };
+}
+
+function readReleaseZip(zipPath, manifest) {
+  const stat = fs.statSync(zipPath, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.size !== manifest.asset.size || stat.size > MAX_RELEASE_ZIP_BYTES) throw releaseIntegrity("Release ZIP digest mismatch");
+  const zip = fs.readFileSync(zipPath);
+  if (zip.length !== manifest.asset.size || sha256(zip) !== manifest.asset.sha256) throw releaseIntegrity("Release ZIP digest mismatch");
+  if (zip.length < 22) throw releaseIntegrity();
+  const end = zip.length - 22;
+  if (zip.readUInt32LE(end) !== 0x06054b50 || zip.readUInt32LE(end + 4) !== 0 || zip.readUInt16LE(end + 20) !== 0) {
+    throw releaseIntegrity();
+  }
+  const count = zip.readUInt16LE(end + 10);
+  const central = zip.readUInt32LE(end + 16);
+  if (!count || count > MAX_RELEASE_FILES || count !== zip.readUInt16LE(end + 8) ||
+      central + zip.readUInt32LE(end + 12) !== end) throw releaseIntegrity();
+  const files = new Map();
+  const paths = new Map();
+  const ranges = [];
+  let expanded = 0;
+  let cursor = central;
+  for (let index = 0; index < count; index++) {
+    if (cursor + 46 > end || zip.readUInt32LE(cursor) !== 0x02014b50) throw releaseIntegrity();
+    const flags = zip.readUInt16LE(cursor + 8);
+    const method = zip.readUInt16LE(cursor + 10);
+    const crc = zip.readUInt32LE(cursor + 16);
+    const compressed = zip.readUInt32LE(cursor + 20);
+    const size = zip.readUInt32LE(cursor + 24);
+    const nameLength = zip.readUInt16LE(cursor + 28);
+    const attributes = zip.readUInt32LE(cursor + 38);
+    const type = attributes >>> 28;
+    const local = zip.readUInt32LE(cursor + 42);
+    const next = cursor + 46 + nameLength + zip.readUInt16LE(cursor + 30) + zip.readUInt16LE(cursor + 32);
+    if (next > end || local + 30 > central || zip.readUInt32LE(local) !== 0x04034b50 ||
+        zip.readUInt16LE(cursor + 6) > 20 || zip.readUInt16LE(cursor + 34) !== 0 ||
+        (flags & ~0x0800) || (method !== 0 && method !== 8) ||
+        (type !== 0 && type !== 8 && type !== 4) || (attributes & 0x400) ||
+        (expanded += size) > MAX_RELEASE_BYTES) throw releaseIntegrity();
+    const nameBytes = zip.subarray(cursor + 46, cursor + 46 + nameLength);
+    cursor = next;
+    const name = safeReleaseName(nameBytes);
+    const directory = name.endsWith("/");
+    const start = local + 30 + nameLength + zip.readUInt16LE(local + 28);
+    if ((directory ? (size !== 0 || type === 8) : type === 4 || (attributes & 0x10)) ||
+        start + compressed > central || zip.readUInt16LE(local + 4) > 20 ||
+        zip.readUInt16LE(local + 6) !== flags || zip.readUInt16LE(local + 8) !== method ||
+        zip.readUInt32LE(local + 14) !== crc || zip.readUInt32LE(local + 18) !== compressed ||
+        zip.readUInt32LE(local + 22) !== size || zip.readUInt16LE(local + 26) !== nameLength ||
+        !nameBytes.equals(zip.subarray(local + 30, local + 30 + nameLength))) throw releaseIntegrity();
+    ranges.push([local, start + compressed]);
+    const parts = name.replace(/\/$/, "").split("/");
+    for (let depth = 1; depth <= parts.length; depth++) {
+      const prefix = parts.slice(0, depth).join("/");
+      const folded = prefix.normalize("NFC").toLowerCase();
+      const leaf = depth === parts.length;
+      const kind = !leaf || directory ? "directory" : "file";
+      const previous = paths.get(folded);
+      if (previous && (previous.prefix !== prefix || previous.kind !== kind || (leaf && previous.entry))) {
+        throw releaseIntegrity("Release path collision");
+      }
+      paths.set(folded, { prefix, kind, entry: leaf || previous?.entry });
+    }
+    const body = zip.subarray(start, start + compressed);
+    let data;
+    try { data = method === 0 ? body : zlib.inflateRawSync(body, { maxOutputLength: Math.max(1, size) }); }
+    catch (error) { throw releaseIntegrity(`Unable to inflate ${name}: ${error.message}`); }
+    if (data.length !== size || crc32(data) !== crc) throw releaseIntegrity(`CRC mismatch: ${name}`);
+    if (directory) continue;
+    const listed = Object.hasOwn(manifest.files, name) && manifest.files[name];
+    if (listed?.size !== size || sha256(data) !== listed.sha256) throw releaseIntegrity(`File digest mismatch: ${name}`);
+    files.set(name, data);
+  }
+  let expectedOffset = 0;
+  for (const [start, finish] of ranges.sort(([a], [b]) => a - b)) {
+    if (start !== expectedOffset) throw releaseIntegrity("Non-contiguous ZIP entries");
+    expectedOffset = finish;
+  }
+  if (expectedOffset !== central || cursor !== end || files.size !== Object.keys(manifest.files).length) {
+    throw releaseIntegrity("Release file inventory mismatch");
+  }
+  return files;
+}
+
+export function extractReleaseZip(zipPath, outDir) {
+  const zip = path.resolve(zipPath);
+  const output = path.resolve(outDir);
+  const { manifest, manifestPath, checksumsPath } = readReleaseBundleMetadata(path.dirname(zip));
+  if (manifest.asset.name !== path.basename(zip)) throw releaseIntegrity("Release ZIP name mismatch");
+  const files = readReleaseZip(zip, manifest);
+  const outputStat = fs.lstatSync(output, { throwIfNoEntry: false });
+  if (outputStat?.isSymbolicLink() || (outputStat && !outputStat.isDirectory())) throw releaseIntegrity("Unsafe extraction directory");
+  if (outputStat && fs.readdirSync(output).length) throw releaseIntegrity("Extraction directory must be empty");
+  fs.mkdirSync(output, { recursive: true });
+  for (const [name, data] of files) {
+    const parts = name.split("/");
+    const destination = path.join(output, ...parts);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.writeFileSync(destination, data, { flag: "wx" });
+  }
+  fs.copyFileSync(manifestPath, path.join(output, "release-manifest.json"));
+  fs.copyFileSync(checksumsPath, path.join(output, "SHA256SUMS"));
+  return { outDir: output, fileCount: files.size, treeHash: manifest.treeHash, manifest };
+}
+
+export function verifyReleaseBundle(dir) {
+  const root = path.resolve(dir);
+  const { manifest } = readReleaseBundleMetadata(root);
+  const zipPath = path.join(root, manifest.asset.name);
+  if (fs.existsSync(zipPath)) {
+    const files = readReleaseZip(zipPath, manifest);
+    return { verified: true, mode: "zip", fileCount: files.size, treeHash: manifest.treeHash, manifest };
+  }
+  const actual = new Map();
+  function visit(current) {
+    for (const entry of fs.readdirSync(path.join(root, current), { withFileTypes: true })) {
+      const relative = current ? path.join(current, entry.name) : entry.name;
+      const full = path.join(root, relative);
+      const stat = fs.lstatSync(full);
+      if (stat.isSymbolicLink()) throw releaseIntegrity(`Symbolic link in extracted release: ${relative}`);
+      if (stat.isDirectory()) visit(relative);
+      else if (stat.isFile()) actual.set(relative.split(path.sep).join("/"), full);
+      else throw releaseIntegrity(`Unsupported extracted entry: ${relative}`);
+    }
+  }
+  visit("");
+  actual.delete("release-manifest.json");
+  actual.delete("SHA256SUMS");
+  const expected = new Set(Object.keys(manifest.files));
+  if (actual.size !== expected.size || [...actual.keys()].some(name => !expected.has(name))) {
+    throw releaseIntegrity("Extracted release inventory mismatch");
+  }
+  for (const [name, file] of actual) {
+    const data = fs.readFileSync(file);
+    if (data.length !== manifest.files[name].size || sha256(data) !== manifest.files[name].sha256) {
+      throw releaseIntegrity(`Extracted file digest mismatch: ${name}`);
+    }
+  }
+  return { verified: true, mode: "extracted", fileCount: actual.size, treeHash: manifest.treeHash, manifest };
+}
+
 function parseArgs(argv) {
   const opts = {
     sourceDir: repo,
     outDir: path.join(repo, ".agent-tower", "tmp", "release"),
     tag: "",
+    extract: "",
+    verify: "",
+    outDirSet: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--out-dir") {
       if (!argv[i + 1]) throw new Error("--out-dir requires a directory");
       opts.outDir = path.resolve(argv[++i]);
+      opts.outDirSet = true;
     } else if (arg.startsWith("--out-dir=")) {
       const val = arg.slice("--out-dir=".length);
       if (!val) throw new Error("--out-dir requires a directory");
       opts.outDir = path.resolve(val);
+      opts.outDirSet = true;
     } else if (arg === "--source") {
       if (!argv[i + 1]) throw new Error("--source requires a directory");
       opts.sourceDir = path.resolve(argv[++i]);
@@ -274,27 +482,52 @@ function parseArgs(argv) {
       opts.tag = argv[++i];
     } else if (arg.startsWith("--tag=")) {
       opts.tag = arg.slice("--tag=".length);
+    } else if (arg === "--extract") {
+      if (!argv[i + 1]) throw new Error("--extract requires a ZIP file");
+      opts.extract = path.resolve(argv[++i]);
+    } else if (arg.startsWith("--extract=")) {
+      if (!arg.slice(10)) throw new Error("--extract requires a ZIP file");
+      opts.extract = path.resolve(arg.slice(10));
+    } else if (arg === "--verify") {
+      if (!argv[i + 1]) throw new Error("--verify requires a directory");
+      opts.verify = path.resolve(argv[++i]);
+    } else if (arg.startsWith("--verify=")) {
+      if (!arg.slice(9)) throw new Error("--verify requires a directory");
+      opts.verify = path.resolve(arg.slice(9));
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
   }
+  if (opts.extract && opts.verify) throw new Error("--extract and --verify are mutually exclusive");
+  if (opts.extract && !opts.outDirSet) throw new Error("--extract requires --out-dir");
   return opts;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function realOrResolved(file) {
+  try { return fs.realpathSync.native(file); } catch { return path.resolve(file); }
+}
+const invokedPath = process.argv[1] ? realOrResolved(process.argv[1]) : "";
+const modulePath = realOrResolved(fileURLToPath(import.meta.url));
+const isMain = invokedPath && (process.platform === "win32"
+  ? invokedPath.toLowerCase() === modulePath.toLowerCase() : invokedPath === modulePath);
+if (isMain) {
   try {
-    const result = buildReleaseBundle(parseArgs(process.argv.slice(2)));
+    const opts = parseArgs(process.argv.slice(2));
+    const result = opts.verify ? verifyReleaseBundle(opts.verify)
+      : opts.extract ? extractReleaseZip(opts.extract, opts.outDir) : buildReleaseBundle(opts);
     console.log(JSON.stringify({
-      version: result.version,
-      tag: result.tag,
+      version: result.version || result.manifest?.version,
+      tag: result.tag || result.manifest?.tag,
       commit: result.commit,
       outDir: result.outDir,
       zipPath: result.zipPath,
       manifestPath: result.manifestPath,
       checksumsPath: result.checksumsPath,
       fileCount: result.fileCount,
-      treeHash: result.manifest.treeHash,
-      asset: result.manifest.asset,
+      treeHash: result.manifest?.treeHash,
+      asset: result.manifest?.asset,
+      verified: result.verified,
+      mode: result.mode,
     }));
   } catch (error) {
     console.error(error?.message || error);

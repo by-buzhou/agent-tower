@@ -7,22 +7,100 @@ import * as readline from "node:readline";
 
 const require = createRequire(import.meta.url);
 
-/**
- * Resolve clean standalone system `node.exe` so child Node CLIs (like Kimi Code)
- * never accidentally launch Electron (`Antigravity.exe`) without ELECTRON_RUN_AS_NODE.
- */
+function runtimeHome(env) {
+  return env.HOME || env.USERPROFILE || (env.HOMEDRIVE && env.HOMEPATH ? env.HOMEDRIVE + env.HOMEPATH : os.homedir());
+}
+
+function runtimePath(env, platform) {
+  const key = Object.keys(env).find(name => name.toUpperCase() === "PATH");
+  return String(key ? env[key] || "" : "").split(platform === "win32" ? ";" : ":").filter(Boolean);
+}
+
+function runtimeExecutable(file, platform) {
+  try {
+    if (!statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+    if (platform !== "win32") accessSync(file, constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
+function nodeRuntime(command) {
+  return { command, extraEnv: {}, isElectron: false };
+}
+
+function candidateNodeMajor(command, env) {
+  const probeEnv = { ...env };
+  delete probeEnv.NODE_OPTIONS;
+  const result = spawnSync(command, ["--version"], {
+    env: probeEnv, encoding: "utf8", timeout: 1500, windowsHide: true,
+  });
+  return result.status === 0 ? Number(/^v(\d+)\./.exec(result.stdout.trim())?.[1]) : 0;
+}
+
+function nvmNodeBinDirs(home, platform) {
+  const root = path.join(home, ".nvm", "versions", "node");
+  try {
+    return readdirSync(root, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && /^v\d+\.\d+\.\d+/.test(entry.name))
+      .map(entry => entry.name)
+      .filter(version => Number(version.slice(1).split(".")[0]) >= 24)
+      .sort((a, b) => compareSemverDesc(a.slice(1), b.slice(1)))
+      .map(version => path.join(root, version, "bin"))
+      .filter(dir => runtimeExecutable(path.join(dir, platform === "win32" ? "node.exe" : "node"), platform));
+  } catch { return []; }
+}
+
+function versionManagerNodeDirs(home) {
+  return [
+    path.join(home, ".volta", "bin"),
+    path.join(home, ".local", "share", "mise", "shims"),
+    path.join(home, ".mise", "shims"),
+    path.join(home, ".asdf", "shims"),
+    path.join(home, ".local", "share", "fnm", "aliases", "default", "bin"),
+    path.join(home, ".fnm", "aliases", "default", "bin"),
+  ];
+}
+
+export function resolveStandaloneNodeRuntime({
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  versions = process.versions,
+  systemNodeDirs,
+  probeMajor = candidateNodeMajor,
+} = {}) {
+  const major = Number.parseInt(versions?.node, 10);
+  if (!versions?.electron && major >= 24 && execPath && runtimeExecutable(execPath, platform)) {
+    return nodeRuntime(execPath);
+  }
+  const home = runtimeHome(env);
+  const executable = platform === "win32" ? "node.exe" : "node";
+  const dirs = new Set(runtimePath(env, platform));
+  if (platform !== "win32") {
+    const fixed = systemNodeDirs || ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+    const versioned = nvmNodeBinDirs(home, platform);
+    for (const dir of [...fixed, ...versionManagerNodeDirs(home), ...versioned]) {
+      dirs.add(dir);
+    }
+  }
+  if (platform === "win32") {
+    for (const root of [env.ProgramFiles, env.PROGRAMFILES, "C:\\Program Files"]) {
+      if (root) dirs.add(path.join(root, "nodejs"));
+    }
+  }
+  for (const dir of dirs) {
+    const candidate = path.resolve(dir, executable);
+    if (runtimeExecutable(candidate, platform) && probeMajor(candidate, env) >= 24) return nodeRuntime(candidate);
+  }
+  if (versions?.electron && major >= 24) {
+    return { command: execPath, extraEnv: { ELECTRON_RUN_AS_NODE: "1" }, isElectron: true };
+  }
+  throw Object.assign(new Error("AgentTower requires Node.js 24 or later"), { code: "NODE_RUNTIME_UNSUPPORTED" });
+}
+
 export function resolveSystemNodeExe() {
-  if (process.execPath && /^node(?:\.exe)?$/i.test(path.basename(process.execPath)) && existsSync(process.execPath)) {
-    return { nodeCmd: process.execPath, extraEnv: {} };
-  }
-  const winDefault = "C:\\Program Files\\nodejs\\node.exe";
-  if (process.platform === "win32" && existsSync(winDefault)) {
-    return { nodeCmd: winDefault, extraEnv: {} };
-  }
-  return {
-    nodeCmd: process.execPath,
-    extraEnv: { ELECTRON_RUN_AS_NODE: "1" },
-  };
+  const runtime = resolveStandaloneNodeRuntime();
+  return { nodeCmd: runtime.command, extraEnv: runtime.extraEnv };
 }
 
 /**
@@ -31,10 +109,39 @@ export function resolveSystemNodeExe() {
  */
 const minimalEnvKey = /^(?:PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|USERPROFILE|HOME|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|COMMONPROGRAMFILES(?:\(X86\))?|USERNAME|USER|LOGNAME|SHELL|TERM|COLORTERM|LANG|LC_.*|TZ|SSL_CERT_.*|NODE_EXTRA_CA_CERTS|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|XDG_.*|ELECTRON_RUN_AS_NODE|NODE_NO_WARNINGS|NODE_OPTIONS)$/i;
 
-export function buildCleanChildEnv(extraEnv = {}, { envPolicy = "inherit", allowedEnvKeys = [] } = {}) {
+export function appendNodeRuntimePath(env, nodeCmd, { platform = process.platform } = {}) {
+  if (platform === "win32") return env;
+  const pathKey = Object.keys(env).find(key => key.toUpperCase() === "PATH") || "PATH";
+  const original = String(env[pathKey] || "");
+  const dirs = original.split(":").filter(Boolean);
+  const nodeDir = nodeCmd && path.dirname(nodeCmd);
+  if (nodeDir && path.basename(nodeCmd) === "node" && runtimeExecutable(nodeCmd, platform)) {
+    const firstNode = dirs.find(dir => runtimeExecutable(path.join(dir, "node"), platform));
+    if (firstNode && realCommandPath(path.join(firstNode, "node")) !== realCommandPath(nodeCmd)) {
+      const index = dirs.indexOf(nodeDir);
+      if (index !== -1) dirs.splice(index, 1);
+      dirs.splice(dirs.indexOf(firstNode), 0, nodeDir);
+    }
+  }
+  const seen = new Set(dirs.map(dir => path.resolve(dir)));
+  for (const dir of [nodeDir, ...commandSearchDirs(env, platform)]) {
+    if (!dir || !path.isAbsolute(dir) || seen.has(path.resolve(dir))) continue;
+    if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    seen.add(path.resolve(dir));
+    dirs.push(dir);
+  }
+  env[pathKey] = dirs.join(":");
+  return env;
+}
+
+export function buildCleanChildEnv(
+  extraEnv = {},
+  { envPolicy = "inherit", allowedEnvKeys = [] } = {},
+  { env: sourceEnv = process.env, platform = process.platform, nodeCmd } = {},
+) {
   const allowed = Array.isArray(allowedEnvKeys) ? allowedEnvKeys.filter(key => typeof key === "string").map(key => key.toUpperCase()) : [];
   const env = Object.create(null);
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(sourceEnv)) {
     const upper = key.toUpperCase();
     if (envPolicy !== "minimal" || minimalEnvKey.test(key) ||
         allowed.some(pattern => pattern.endsWith("_*") ? upper.startsWith(pattern.slice(0, -1)) : upper === pattern)) {
@@ -42,7 +149,7 @@ export function buildCleanChildEnv(extraEnv = {}, { envPolicy = "inherit", allow
     }
   }
   for (const [key, value] of Object.entries(extraEnv || {})) {
-    if (process.platform === "win32") {
+    if (platform === "win32") {
       const existing = Object.keys(env).find(name => name.toUpperCase() === key.toUpperCase());
       if (existing) delete env[existing];
     }
@@ -63,6 +170,8 @@ export function buildCleanChildEnv(extraEnv = {}, { envPolicy = "inherit", allow
     if (cleaned) env[key] = cleaned;
     else delete env[key];
   }
+  const runtime = nodeCmd ? { command: nodeCmd } : resolveStandaloneNodeRuntime({ env, platform });
+  appendNodeRuntimePath(env, runtime.command, { platform });
   return { ...env, AGENT_TOWER_CHILD_PROCESS: "1" };
 }
 
@@ -140,7 +249,7 @@ function compareSemverDesc(a, b) {
 function isCommandFile(file) {
   try {
     if (!statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
-    if (process.platform !== "win32" && !/\.(mjs|cjs|js)$/i.test(file)) accessSync(file, constants.X_OK);
+    if (process.platform !== "win32" && !/\.(mjs|cjs|js|ps1)$/i.test(realCommandPath(file))) accessSync(file, constants.X_OK);
     return true;
   } catch { return false; }
 }
@@ -157,9 +266,23 @@ export function safePathBinary(name) {
   }
 }
 
+function globalNpmRoots(nodeCmd) {
+  const home = runtimeHome(process.env);
+  const roots = new Set([
+    path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm", "node_modules"),
+    path.join(home, ".npm-global", "lib", "node_modules"),
+  ]);
+  if (process.platform !== "win32") {
+    roots.add("/opt/homebrew/lib/node_modules");
+    roots.add("/usr/local/lib/node_modules");
+    if (nodeCmd) roots.add(path.resolve(path.dirname(nodeCmd), "..", "lib", "node_modules"));
+    if (process.env.npm_config_prefix) roots.add(path.resolve(process.env.npm_config_prefix, "lib/node_modules"));
+  }
+  return [...roots];
+}
+
 export function resolveKimiBinary() {
-  const home = os.homedir();
-  const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
+  const home = runtimeHome(process.env);
   const { nodeCmd, extraEnv } = resolveSystemNodeExe();
 
   // 1. Check ~/.agent-tower/tools/kimi-code/<ver>/npm/node_modules/@moonshot-ai/kimi-code/dist/main.mjs
@@ -197,8 +320,9 @@ export function resolveKimiBinary() {
   }
 
   // 2. Check global npm @moonshot-ai/kimi-code/dist/main.mjs
-  const npmMain = path.join(appData, "npm", "node_modules", "@moonshot-ai", "kimi-code", "dist", "main.mjs");
-  if (isCommandFile(npmMain)) {
+  for (const root of globalNpmRoots(nodeCmd)) {
+    const npmMain = path.join(root, "@moonshot-ai", "kimi-code", "dist", "main.mjs");
+    if (!isCommandFile(npmMain)) continue;
     return {
       command: nodeCmd,
       prefixArgs: [npmMain],
@@ -221,14 +345,11 @@ export function resolveCodexBinary() {
   const targetArch = { x64: "x86_64", arm64: "aarch64" }[arch];
   const target = targetPlatform && targetArch ? targetArch + "-" + targetPlatform : "";
   const executable = platform === "win32" ? "codex.exe" : "codex";
-  const npmRoots = new Set([path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "npm", "node_modules")]);
-  const prefixes = [process.env.npm_config_prefix, path.join(os.homedir(), ".npm-global")];
-  for (const dir of commandSearchDirs()) {
-    if (platform === "win32") npmRoots.add(path.join(dir, "node_modules"));
-    else if (path.basename(dir) === "bin") prefixes.push(path.dirname(dir));
-  }
-  for (const prefix of prefixes.filter(Boolean)) {
-    npmRoots.add(platform === "win32" ? path.join(prefix, "node_modules") : path.join(prefix, "lib", "node_modules"));
+  const npmRoots = new Set(globalNpmRoots(resolveSystemNodeExe().nodeCmd));
+  if (platform === "win32") {
+    npmRoots.add(path.join(runtimeHome(process.env), ".npm-global", "node_modules"));
+    for (const dir of commandSearchDirs()) npmRoots.add(path.join(dir, "node_modules"));
+    if (process.env.npm_config_prefix) npmRoots.add(path.join(process.env.npm_config_prefix, "node_modules"));
   }
   const sourcePackageRoots = [...npmRoots].map(root => path.join(root, "@openai", "codex"));
   try {
@@ -270,9 +391,14 @@ export function resolveCodexBinary() {
 }
 
 export function resolveClaudeBinary() {
-  const home = os.homedir();
+  const home = runtimeHome(process.env);
   const name = process.platform === "win32" ? "claude.exe" : "claude";
   const npm = path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm");
+  const { nodeCmd, extraEnv } = resolveSystemNodeExe();
+  for (const root of globalNpmRoots(nodeCmd)) {
+    const cli = path.join(root, "@anthropic-ai", "claude-code", "cli.js");
+    if (isCommandFile(cli)) return { command: nodeCmd, prefixArgs: [cli], env: extraEnv, resolvedPath: cli };
+  }
   const candidates = [path.join(home, ".local", "bin", name), path.join(npm, name),
     path.join(npm, "node_modules", "@anthropic-ai", "claude-code", "cli.js")];
   try {
@@ -335,79 +461,77 @@ export function mapAcpPermissionOutcome(decision, options = []) {
  * Locate Antigravity CLI executable (`agy.exe`).
  */
 export function resolveAgyBinary() {
-  const home = os.homedir();
+  const home = runtimeHome(process.env);
   const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+  const name = process.platform === "win32" ? "agy.exe" : "agy";
   const candidates = [
     path.join(localAppData, "agy", "bin", "agy.exe"),
-    path.join(home, ".local", "bin", process.platform === "win32" ? "agy.exe" : "agy"),
+    path.join(home, ".local", "bin", name),
+    path.join(home, ".gemini", "antigravity", "bin", "agy"),
+    "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+    path.join(home, "Applications", "Antigravity.app", "Contents", "Resources", "app", "bin", "agy"),
   ];
-  const name = process.platform === "win32" ? "agy.exe" : "agy";
-  const found = detectCommandOnSystem(name, process.platform === "win32" ? candidates : candidates.slice(1)).binaryPath;
+  const found = detectCommandOnSystem(name, candidates).binaryPath;
   return { command: found || name, prefixArgs: [], resolvedPath: found };
 }
 
-/**
- * Resolve Antigravity Host's native `agentapi` Language Server executable when running inside Antigravity.
- */
+function agentApiResult(command, env) {
+  return {
+    available: Boolean(command && env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN),
+    command,
+    prefixArgs: command ? ["agentapi"] : [],
+    env,
+    resolvedPath: command,
+  };
+}
+
+function expandShimPath(value, shim, home) {
+  let expanded = String(value || "").trim();
+  expanded = expanded.replace(/^~(?=[\\/])/, home)
+    .replace(/\$\{HOME\}|\$HOME/g, home);
+  return path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(path.dirname(shim), expanded);
+}
+
 export function resolveHostAgentApiBinary(hostEnv = {}) {
   const merged = { ...process.env, ...hostEnv };
-  const explicitExe = merged.ANTIGRAVITY_AGENTAPI_EXE;
-  if (explicitExe && existsSync(explicitExe)) {
-    return {
-      available: Boolean(merged.ANTIGRAVITY_LS_ADDRESS && merged.ANTIGRAVITY_CSRF_TOKEN),
-      command: explicitExe,
-      prefixArgs: ["agentapi"],
-      env: merged,
-      resolvedPath: explicitExe,
-    };
-  }
-
-  const home = os.homedir();
+  const home = runtimeHome(merged);
   const localAppData = merged.LOCALAPPDATA || path.join(home, "AppData", "Local");
+  const explicitExe = merged.ANTIGRAVITY_AGENTAPI_EXE;
+  if (explicitExe && isCommandFile(explicitExe)) return agentApiResult(explicitExe, merged);
+
   const candidates = [
     path.join(localAppData, "Programs", "antigravity", "resources", "bin", "language_server.exe"),
   ];
-
-  // Also check ~/.gemini/antigravity/bin/agentapi.bat for custom install paths
-  const batShim = path.join(home, ".gemini", "antigravity", "bin", "agentapi.bat");
-  if (existsSync(batShim)) {
+  for (const root of ["/Applications/Antigravity.app/Contents/Resources",
+    path.join(home, "Applications", "Antigravity.app", "Contents", "Resources"), "/opt/Antigravity/resources"]) {
+    candidates.push(path.join(root, "bin", "language_server"), path.join(root, "app", "bin", "language_server"));
+  }
+  for (const shim of [path.join(home, ".gemini", "antigravity", "bin", "agentapi.bat"),
+    path.join(home, ".gemini", "antigravity", "bin", "agentapi")]) {
+    if (!isCommandFile(shim) && !/\.bat$/i.test(shim)) continue;
     try {
-      const batText = readFileSync(batShim, "utf-8");
-      const m = /"([^"]+language_server\.exe)"/i.exec(batText);
-      if (m && m[1]) candidates.unshift(m[1]);
+      const text = readFileSync(shim, "utf8");
+      const match = /["']([^"'\r\n]+language_server(?:\.exe)?)["']/i.exec(text) ||
+        /((?:~|\.{0,2}\/|\/)[^\s"'\r\n]+language_server(?:\.exe)?)/i.exec(text);
+      if (match?.[1]) candidates.unshift(expandShimPath(match[1], shim, home));
     } catch {}
   }
 
   for (const exe of candidates) {
-    if (existsSync(exe)) {
-      return {
-        available: Boolean(merged.ANTIGRAVITY_LS_ADDRESS && merged.ANTIGRAVITY_CSRF_TOKEN),
-        command: exe,
-        prefixArgs: ["agentapi"],
-        env: merged,
-        resolvedPath: exe,
-      };
-    }
+    if (isCommandFile(exe)) return agentApiResult(exe, merged);
   }
-
-  return {
-    available: false,
-    command: null,
-    prefixArgs: [],
-    env: merged,
-    resolvedPath: null,
-  };
+  return agentApiResult(null, merged);
 }
 
-function commandSearchDirs() {
-  const home = os.homedir();
-  const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
-  const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+export function commandSearchDirs(env = process.env, platform = process.platform) {
+  const home = runtimeHome(env);
+  const appData = env.APPDATA || path.join(home, "AppData", "Roaming");
+  const localAppData = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
 
   return new Set([
-    ...(process.env.PATH || "").split(path.delimiter).filter(Boolean),
-    ...(process.platform === "darwin" ? ["/opt/homebrew/bin"] : []),
-    ...(process.platform !== "win32" ? ["/usr/local/bin"] : []),
+    ...runtimePath(env, platform),
+    ...(platform !== "win32" ? ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] : []),
+    ...(platform !== "win32" ? [...versionManagerNodeDirs(home), ...nvmNodeBinDirs(home, platform)] : []),
     path.join(appData, "npm"),
     path.join(home, ".opencode", "bin"),
     path.join(home, ".grok", "bin"),
@@ -424,7 +548,6 @@ function commandSearchDirs() {
     path.join(home, ".local", "share", "pnpm"),
     path.join(home, "Library", "pnpm"),
     path.join(home, "go", "bin"),
-    path.join(home, ".volta", "bin"),
   ]);
 }
 
@@ -511,7 +634,12 @@ export function resolveDshBinary(extraCandidatePaths = [], customCommand = "") {
 }
 
 function zcodeDesktopBinary(file, discoveryOnly) {
-  const bin = pluginBinary(file);
+  const sibling = { win32: "../../ZCode.exe", darwin: "../../MacOS/ZCode", linux: "../../zcode" }[process.platform];
+  const bundled = sibling && path.resolve(path.dirname(file), sibling);
+  const useBundled = !discoveryOnly && Number.parseInt(process.versions.node, 10) < 22 && bundled && isCommandFile(bundled);
+  const bin = useBundled
+    ? { command: bundled, prefixArgs: [file], env: { ELECTRON_RUN_AS_NODE: "1" }, resolvedPath: file, available: true }
+    : pluginBinary(file);
   if (discoveryOnly) return bin;
   const config = path.resolve(path.dirname(file), "../config/provider/zcode-builtin.json");
   try {
@@ -519,20 +647,6 @@ function zcodeDesktopBinary(file, discoveryOnly) {
       bin.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = config;
     }
   } catch {}
-  let major = Number(process.versions.node.split(".")[0]);
-  if (bin.command !== process.execPath) {
-    const check = spawnSync(bin.command, ["--version"], {
-      ...noWindowSpawnOptions(), env: buildCleanChildEnv(bin.env, { envPolicy: "minimal" }), encoding: "utf8", timeout: 2000,
-    });
-    major = Number(/^v(\d+)\./.exec(check.stdout || "")?.[1]) || 0;
-  }
-  if (major < 22) {
-    const sibling = { win32: "../../ZCode.exe", darwin: "../../MacOS/ZCode", linux: "../../zcode" }[process.platform];
-    const executable = sibling && path.resolve(path.dirname(file), sibling);
-    if (!executable || !isCommandFile(executable)) return unavailableBinary();
-    bin.command = executable;
-    bin.env.ELECTRON_RUN_AS_NODE = "1";
-  }
   return bin;
 }
 
@@ -557,7 +671,7 @@ export function resolveZCodeBinary(extraCandidatePaths = [], customCommand = "",
   for (const candidate of candidates) {
     if (!candidate || !isCommandFile(candidate)) continue;
     const file = path.resolve(realCommandPath(candidate));
-    if (process.platform === "linux" && !nodeEntrypoint.test(file) && !nodeEntrypoint.test(candidate)) {
+    if (process.platform !== "win32" && !nodeEntrypoint.test(file) && !nodeEntrypoint.test(candidate)) {
       const header = commandHeader(file);
       if (!override && !header.startsWith("#!")) continue;
       if (!override && /(?:AppImage|electron|\/opt\/(?:zcode|ZCode)\/zcode)\b/i.test(header) &&
@@ -569,8 +683,7 @@ export function resolveZCodeBinary(extraCandidatePaths = [], customCommand = "",
       }
     }
     try {
-      let bin = pluginBinary(candidate);
-      if (desktopZCodeEntrypoint.test(bin.resolvedPath)) bin = zcodeDesktopBinary(bin.resolvedPath, discoveryOnly);
+      const bin = desktopZCodeEntrypoint.test(file) ? zcodeDesktopBinary(file, discoveryOnly) : pluginBinary(candidate);
       if (bin.available) return bin;
     } catch (err) {
       if (override) throw err;
@@ -595,10 +708,11 @@ export function resolveExternalCommand(command, args = [], extraCandidatePaths =
 
   const found = detectCommandOnSystem(rawCmd, extraCandidatePaths);
   const target = found.binaryPath || rawCmd;
-  const lower = target.toLowerCase();
+  const realTarget = found.binaryPath ? realCommandPath(target) : target;
+  const lower = realTarget.toLowerCase();
 
   if (/\.(mjs|cjs|js)$/i.test(lower) && found.detected) {
-    return { command: nodeCmd, args: [target, ...cleanArgs], env: extraEnv, resolvedPath: target };
+    return { command: nodeCmd, args: [realTarget, ...cleanArgs], env: extraEnv, resolvedPath: realTarget };
   }
 
   // Unwrap standard npm `.cmd` wrappers directly to `node.exe <script.js>` when possible!
@@ -626,9 +740,13 @@ export function resolveExternalCommand(command, args = [], extraCandidatePaths =
     );
   }
 
+  if (found.detected && /^#![ \t]*(?:\S*\/env[ \t]+(?:-S[ \t]+)?node|\S*\/node)[ \t]*\r?(?:\n|$)/.test(commandHeader(realTarget))) {
+    return { command: nodeCmd, args: [realTarget, ...cleanArgs], env: extraEnv, resolvedPath: realTarget };
+  }
+
   if (lower.endsWith(".ps1") && found.detected) {
     return {
-      command: "pwsh.exe",
+      command: process.platform === "win32" ? "pwsh.exe" : "pwsh",
       args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", target, ...cleanArgs],
       env: {},
       resolvedPath: target,
@@ -654,7 +772,8 @@ export function spawnNoWindow(command, args, options) {
 
 export function captureNoWindow(command, args, { timeoutMs = 10000, maxBuffer = 1024 * 1024, ...options } = {}) {
   return new Promise((resolve, reject) => {
-    const proc = spawnNoWindow(command, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+    const processGroup = process.platform !== "win32";
+    const proc = spawnNoWindow(command, args, { ...options, detached: processGroup, stdio: ["ignore", "pipe", "pipe"] });
     const output = { stdout: [], stderr: [] };
     let failure, settled = false;
     const finish = (error) => {
@@ -669,7 +788,7 @@ export function captureNoWindow(command, args, { timeoutMs = 10000, maxBuffer = 
       if (failure || settled) return;
       failure = Object.assign(new Error(message), { code });
       // The tree kill is itself bounded, including if a descendant holds the pipes open.
-      void forceKillProcessTree(proc, { processGroup: options.detached === true }).finally(() => {
+      void forceKillProcessTree(proc, { processGroup }).finally(() => {
         proc.stdout.destroy();
         proc.stderr.destroy();
         finish(failure);

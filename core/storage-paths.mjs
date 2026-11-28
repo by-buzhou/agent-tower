@@ -6,6 +6,28 @@ import { fileURLToPath } from "node:url";
 
 export const nativePath = (p) =>
   path.resolve(p).replace(/^[a-z]:/, (s) => s.toUpperCase());
+export function canonicalFsPath(p) {
+  const absolute = nativePath(p);
+  let existing = absolute;
+  for (;;) {
+    try {
+      return nativePath(path.resolve(fs.realpathSync.native(existing), path.relative(existing, absolute)));
+    } catch (error) {
+      const parent = path.dirname(existing);
+      if (error.code !== "ENOENT" || parent === existing) return absolute;
+      existing = parent;
+    }
+  }
+}
+export function fsPathKey(p) {
+  const resolved = canonicalFsPath(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+export function isMainModule(metaUrl, argv1 = process.argv[1]) {
+  return Boolean(argv1) && fsPathKey(argv1) === fsPathKey(fileURLToPath(metaUrl));
+}
+const OS_METADATA_JUNK = /^(?:\.DS_Store|\._[^/\\]*|__MACOSX|Thumbs\.db|desktop\.ini)$/;
+export const isOsMetadataJunk = name => OS_METADATA_JUNK.test(name);
 export function inside(root, target) {
   const rel = path.relative(root, target);
   return (
@@ -26,25 +48,57 @@ const SENSITIVE_PATTERNS = [
   /^\/(?:home|users)\/[^/]+\/?$/, // POSIX home roots
   /^\/(?:home|users)\/?$/,
   /^(?:[a-z]:\/users|\/(?:home|users))\/[^/]+\/(?:appdata\/local\/temp|desktop)(?:\/|$)/, // per-user roots only
+  /^\/(?:private\/etc|system|library|applications|etc|usr|bin|sbin|dev|proc|sys|root|(?:private\/)?var\/root)(?:\/|$)/,
+  /^\/volumes\/?$/,
+];
+const CONTROL_PATTERNS = [
   /(?:^|\/)\.gemini\/antigravity(?:-cli)?\/plugin_data(?:\/|$)/, // plugin control plane
   /(?:^|\/)\.gemini\/config\/plugins(?:\/|$)/, // mounted plugin installations
-  /^\/tmp(?:\/|$)/,
-  /^\/var\/tmp(?:\/|$)/,
 ];
+const SYSTEM_TEMP = /^\/(?:private\/)?(?:tmp|var\/tmp)(?:\/|$)/;
+const STORAGE_CONTAINER = /^\/(?:private(?:\/var)?|var|(?:private\/)?(?:tmp|var\/(?:tmp|folders)))\/?$/;
 const windowsDevicePath = p => process.platform === "win32" && /^[\\/]{2}[?.][\\/]/.test(p);
-const realOrSelf = p => {
-  try { return nativePath(fs.realpathSync.native(p)); } catch { return nativePath(p); }
-};
-export function restricted(p, controlDir) {
+const policyPath = p => p.replaceAll("\\", "/").toLowerCase();
+export function restricted(p, controlDir, { temporary = false } = {}) {
   if (windowsDevicePath(p)) return true;
   const candidate = nativePath(p);
-  const s = candidate.replaceAll("\\", "/").toLowerCase();
+  const s = policyPath(candidate);
   return (
-    SENSITIVE_PATTERNS.some((re) => re.test(s)) ||
+    [...SENSITIVE_PATTERNS, ...CONTROL_PATTERNS].some((re) => re.test(s)) ||
+    (!temporary && SYSTEM_TEMP.test(s) && !inTestSandbox(candidate)) ||
     [controlDir, process.env.TEMP, process.env.TMP, process.env.TMPDIR]
       .filter(Boolean)
-      .some(r => [nativePath(r), realOrSelf(r)].some(root => path.relative(root, candidate) === "" || inside(root, candidate)))
+      .some(r => [nativePath(r), canonicalFsPath(r)].some(root => path.relative(root, candidate) === "" || inside(root, candidate)))
   );
+}
+// Explicit control and mount locations may live in the usual plugin directories or an OS temp tree.
+// Resolve the existing ancestor when the explicit directory has yet to be created.
+export function storageRoot(p) {
+  if (!path.isAbsolute(p) || windowsDevicePath(p)) throw Error("Expected absolute storage path");
+  const root = nativePath(p);
+  let ancestor = root;
+  let stat = fs.lstatSync(ancestor, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) throw Error("Linked storage path refused");
+  while (!stat) {
+    const parent = path.dirname(ancestor);
+    if (ancestor === parent) throw Error("Storage volume is unavailable");
+    ancestor = parent;
+    stat = fs.lstatSync(ancestor, { throwIfNoEntry: false });
+  }
+  const real = path.resolve(fs.realpathSync.native(ancestor), path.relative(ancestor, root));
+  const tempRoots = [process.env.TEMP, process.env.TMP, process.env.TMPDIR].filter(Boolean);
+  if ([root, real].some(dir => {
+    const name = policyPath(dir);
+    return STORAGE_CONTAINER.test(name) || SENSITIVE_PATTERNS.some(re => re.test(name)) ||
+      tempRoots.some(temp => path.relative(nativePath(temp), dir) === "" || path.relative(canonicalFsPath(temp), dir) === "");
+  })) {
+    throw Error("Restricted storage path");
+  }
+  return real;
+}
+export function privateDirectory(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") fs.chmodSync(dir, 0o700);
 }
 export function resolveMainRoot(moduleRoot, home = os.homedir()) {
   return restricted(moduleRoot) ? nativePath(path.join(home, ".agent-tower", "workspace")) : nativePath(moduleRoot);
@@ -64,10 +118,13 @@ export function ensureMainRoot() {
 // Under the test runner every project root must stay inside `.agent-tower/test-runs/`.
 // A bare `node --test` (no runner sandbox) must never touch a real project's `.agent-tower`.
 const bareNodeTest = () => Boolean(process.env.NODE_TEST_CONTEXT && !process.env.AGENT_TOWER_TEST_ROOT);
-function outsideTestSandbox(p) {
-  if (bareNodeTest()) return true;
+export function inTestSandbox(p) {
   const sandbox = process.env.AGENT_TOWER_TEST_ROOT;
-  return Boolean(sandbox) && !inside(sandbox, p);
+  return Boolean(sandbox) && inside(canonicalFsPath(sandbox), canonicalFsPath(p));
+}
+function outsideTestSandbox(p) {
+  const sandbox = process.env.AGENT_TOWER_TEST_ROOT;
+  return bareNodeTest() || Boolean(sandbox && !inside(nativePath(sandbox), p) && !inTestSandbox(p));
 }
 /**
  * Explain why a candidate project directory is unusable (or return "" when it is a valid root).
@@ -80,11 +137,14 @@ export function inspectProjectRoot(p, control) {
   const root = nativePath(p);
   if (restricted(root, control) || outsideTestSandbox(root)) return { reason: "restricted" };
   try {
-    const st = fs.statSync(root, { throwIfNoEntry: false });
+    const st = fs.lstatSync(root, { throwIfNoEntry: false });
     if (!st) return { reason: "missing" };
+    if (st.isSymbolicLink()) return { reason: "restricted" };
     if (!st.isDirectory()) return { reason: "not_directory" };
     const real = nativePath(fs.realpathSync.native(root));
-    if (restricted(real, control) || outsideTestSandbox(real)) return { reason: "restricted" };
+    if (restricted(real, control) || (process.env.AGENT_TOWER_TEST_ROOT && !inTestSandbox(real))) {
+      return { reason: "restricted" };
+    }
     return { root: real, reason: "" };
   } catch (error) {
     return { reason: error.code === "ENOENT" ? "missing" : "unavailable" };
@@ -105,6 +165,13 @@ export function child(root, ...parts) {
       throw Error("Linked storage path refused");
   }
   return target;
+}
+export function assertUnlinkedTree(root) {
+  const stat = fs.lstatSync(root, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) throw Error("Linked storage path refused");
+  if (stat?.isDirectory()) {
+    for (const name of fs.readdirSync(root)) assertUnlinkedTree(path.join(root, name));
+  }
 }
 const AGENT_TOWER_ROOT_BLOCK = [
   "# >>> agent-tower (managed: ignore runtime state, allow committable project specs)",
@@ -236,16 +303,21 @@ export function specDir(root, sub = "") {
   return child(root, ".agent-tower", "spec", ...(sub ? [sub] : []));
 }
 export function studioDir(root, area) {
-  if (restricted(root)) throw Error("Restricted project storage path");
+  const scratch = area === "test-runs";
+  const lexical = nativePath(root);
+  root = storageRoot(lexical);
+  if ([lexical, root].some(dir => restricted(dir, undefined, { temporary: scratch }))) {
+    throw Error("Restricted project storage path");
+  }
   // Root rejection falls back to the default root (the real repository), so the write gate itself must refuse too.
   if (bareNodeTest()) throw Error("Bare node --test refused: run tests through scripts/test.mjs (AGENT_TOWER_TEST_ROOT sandbox)");
   if (
     process.env.AGENT_TOWER_TEST_ROOT &&
-    !inside(process.env.AGENT_TOWER_TEST_ROOT, root) &&
+    !inTestSandbox(root) &&
     !(
       area === "test-runs" &&
       path.relative(
-        process.env.AGENT_TOWER_TEST_ROOT,
+        canonicalFsPath(process.env.AGENT_TOWER_TEST_ROOT),
         path.join(root, ".agent-tower", "test-runs"),
       ) === ""
     )
@@ -254,7 +326,8 @@ export function studioDir(root, area) {
   // Test and stage scratch allocation must leave the source repository ignore rules intact.
   if (area !== "test-runs") ensureStorageIgnoreRules(root);
   const dir = child(root, ".agent-tower", area);
-  fs.mkdirSync(dir, { recursive: true });
+  if (area === "conversations") privateDirectory(dir);
+  else fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 export function atomicJson(file, obj) {

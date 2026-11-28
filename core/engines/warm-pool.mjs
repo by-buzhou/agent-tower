@@ -1,6 +1,6 @@
 import { mkdir, readdir } from "node:fs/promises";
 import { resolveSharedDataDir } from "../daemon-client.mjs";
-import { child } from "../storage-paths.mjs";
+import { child, isOsMetadataJunk } from "../storage-paths.mjs";
 
 export function createWarmPool({ pluginDataDir, enabled, allowInTest, idleTtlMs = 180_000 } = {}) {
   const inTest = Boolean(process.env.NODE_TEST_CONTEXT);
@@ -12,7 +12,8 @@ export function createWarmPool({ pluginDataDir, enabled, allowInTest, idleTtlMs 
     const root = pluginDataDir || resolveSharedDataDir();
     const cwd = child(root, "warm-cwd");
     await mkdir(cwd, { recursive: true });
-    if ((await readdir(cwd)).length) throw new Error("Warm engine directory must be empty.");
+    const entries = (await readdir(cwd)).filter(name => !isOsMetadataJunk(name));
+    if (entries.length) throw new Error("Warm engine directory must be empty.");
     return child(root, "warm-cwd");
   }
 

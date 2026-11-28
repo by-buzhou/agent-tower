@@ -3,12 +3,13 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { pathToFileURL, fileURLToPath } from "node:url";
+import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { check, repo } from "./check.mjs";
-import { child, studioDir, atomicJson } from "../core/storage-paths.mjs";
+import { assertUnlinkedTree, child, inside, isMainModule, isOsMetadataJunk, privateDirectory, restricted, storageRoot, studioDir, atomicJson } from "../core/storage-paths.mjs";
+import { gitChildEnv } from "../core/worktree.mjs";
 import { globalSettings } from "../core/global-settings.mjs";
-import { compareVersions, createUpdater, parseUpdateVersion, RUNTIME_WHITELIST, RUNTIME_JUNK, runtimeTreeHash, updateError } from "../core/updater.mjs";
+import { compareVersions, createUpdater, parseUpdateVersion, readUpdateRecord, reclaimPublishingLock, RUNTIME_WHITELIST, RUNTIME_JUNK, runtimeTreeHash, updateError } from "../core/updater.mjs";
 import { daemonRpc, readDaemonLease, verifyDaemonLeaseOwner } from "../core/daemon-client.mjs";
 
 export { RUNTIME_WHITELIST, RUNTIME_JUNK, runtimeTreeHash };
@@ -31,11 +32,15 @@ export function detectInstallOrigin(source) {
 }
 
 export function validatePublishPaths({ target, control, project }) {
-  for (const dir of [target, control, project]) {
-    if (!path.isAbsolute(dir)) throw Error("Expected absolute publish path");
-    child(path.parse(dir).root, dir);
-  }
   if ([target, control].some(dir => path.basename(dir) !== PLUGIN_ID)) throw Error("Unexpected plugin destination");
+  const roots = { target: storageRoot(target), control: storageRoot(control), project: storageRoot(project) };
+  if ([project, roots.project].some(dir => restricted(dir, roots.control, { temporary: true }))) {
+    throw Error("Restricted publish project path");
+  }
+  if (!path.relative(roots.target, roots.control) || inside(roots.target, roots.control) || inside(roots.control, roots.target)) {
+    throw Error("Overlapping plugin destinations");
+  }
+  return roots;
 }
 
 const production = {
@@ -63,10 +68,13 @@ function manifest(root) {
   function visit(rel) {
     const file = child(root, rel),
       stat = fs.lstatSync(file);
+    if (path.basename(rel).startsWith(".")) throw Error("Unsupported runtime file: " + rel);
     if (stat.isFile()) files.set(rel, digest(file));
     else if (stat.isDirectory())
       for (const leaf of fs.readdirSync(file).sort()) {
-        if (!junk.test(leaf)) visit(path.join(rel, leaf));
+        const entry = path.join(rel, leaf);
+        if (junk.test(leaf)) child(root, entry);
+        else visit(entry);
       }
     else throw Error("Unsupported runtime file");
   }
@@ -74,29 +82,29 @@ function manifest(root) {
   return files;
 }
 function publishFiles(entries, scratch) {
-  if (!entries.length) return;
-  // rename is atomic on a single volume. Windows mounts commonly live on C:
-  // while the only permitted scratch area lives on F:.
-  if (process.platform === "win32" && entries.some(([, dest]) => path.parse(dest).root !== path.parse(scratch).root)) {
-    const sources = entries.map(([src]) => src);
-    const destinations = entries.map(([, dest]) => dest);
-    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-      path.join(import.meta.dirname, "stage-files.ps1")], {
-      input: JSON.stringify({ sources, destinations }), windowsHide: true, timeout: 30_000,
-      env: { ...process.env, TMP: scratch, TEMP: scratch },
-    });
-    return;
-  }
-  for (const [src, dest] of entries) {
-    const tmp = child(scratch, randomUUID());
-    fs.copyFileSync(src, tmp);
-    try {
-      fs.renameSync(tmp, dest);
-    } catch (error) {
+  for (const [src, dest] of entries) copyFileAtomic(src, dest, scratch);
+}
+function copyFileAtomic(source, destination, scratch) {
+  const tmp = child(scratch, randomUUID());
+  try {
+    fs.copyFileSync(source, tmp, fs.constants.COPYFILE_EXCL);
+    try { fs.renameSync(tmp, destination); }
+    catch (error) {
       if (error.code !== "EXDEV") throw error;
-      fs.copyFileSync(tmp, dest);
-      fs.unlinkSync(tmp);
+      const local = child(path.dirname(destination), ".agent-tower-update-" + randomUUID() + ".tmp");
+      try {
+        fs.copyFileSync(tmp, local, fs.constants.COPYFILE_EXCL);
+        fs.renameSync(local, destination);
+      } finally { fs.rmSync(local, { force: true }); }
     }
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
+function assertKnownTargetEntries(dir) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (junk.test(entry.name)) continue;
+    if (entry.name.startsWith(".")) throw Error("Unsupported runtime file: " + entry.name);
+    if (entry.isDirectory()) assertKnownTargetEntries(path.join(dir, entry.name));
   }
 }
 function mirror(source, target, files, scratch) {
@@ -115,6 +123,7 @@ function mirror(source, target, files, scratch) {
     for (const leaf of fs.readdirSync(path.join(target, parent))) {
       const rel = path.join(parent, leaf),
         dest = child(target, rel);
+      if (isOsMetadataJunk(leaf)) continue;
       if (dirs.has(rel)) prune(rel);
       else if (!files.has(rel))
         fs.rmSync(dest, { recursive: true, force: true });
@@ -130,21 +139,30 @@ function record(options, name) {
   return child(studioDir(options.project, "logs"), name + ".json");
 }
 export function stage(options = production) {
-  validatePublishPaths(options);
+  options = { ...options, ...validatePublishPaths(options), source: storageRoot(options.source) };
   const scratchRoot = studioDir(options.project, "test-runs");
   const scratch = fs.mkdtempSync(child(scratchRoot, "stage-"));
   try {
+    privateDirectory(options.control);
     const updatesDir = child(options.control, "updates");
     fs.mkdirSync(updatesDir, { recursive: true });
     const lockFile = child(updatesDir, "apply.lock");
-    try {
-      fs.writeFileSync(lockFile, JSON.stringify({ id: randomUUID(), pid: process.pid, phase: "publishing" }), { flag: "wx", mode: 0o600 });
-    } catch (error) {
-      if (error.code === "EEXIST") throw updateError("UPDATE_IN_PROGRESS", "System update in progress");
-      throw error;
+    const lock = { id: randomUUID(), pid: process.pid, phase: "publishing" };
+    const acquire = () => fs.writeFileSync(lockFile, JSON.stringify(lock), { flag: "wx", mode: 0o600 });
+    try { acquire(); }
+    catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if (!reclaimPublishingLock(options.control)) throw updateError("UPDATE_IN_PROGRESS", "System update in progress");
+      try { acquire(); }
+      catch (retry) {
+        if (retry.code === "EEXIST") throw updateError("UPDATE_IN_PROGRESS", "System update in progress");
+        throw retry;
+      }
     }
     try { return stageInSandbox(options, scratch); }
-    finally { fs.unlinkSync(lockFile); }
+    finally {
+      if (readUpdateRecord(options.control, "apply.lock")?.id === lock.id) fs.unlinkSync(lockFile);
+    }
   }
   finally { fs.rmSync(child(scratchRoot, path.basename(scratch)), { recursive: true, force: true }); }
 }
@@ -175,8 +193,9 @@ export function validateStageInRepo() {
 function sourceCommit(source, version) {
   if (!fs.existsSync(child(source, ".git"))) return `nogit-${version}`;
   try {
-    return execFileSync("git", ["rev-parse", "HEAD"], {
+    return execFileSync("git", ["--no-optional-locks", "rev-parse", "HEAD"], {
       cwd: source,
+      env: gitChildEnv(source),
       encoding: "utf8", timeout: 5000,
     }).trim();
   } catch (error) {
@@ -186,7 +205,6 @@ function sourceCommit(source, version) {
 }
 function stageInSandbox(options, scratch) {
   const { source, target, control, project } = options;
-  validatePublishPaths(options);
   const writeJson = (dest, obj) => {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     const src = child(scratch, randomUUID());
@@ -210,6 +228,8 @@ function stageInSandbox(options, scratch) {
     }
   }
   const files = manifest(source);
+  assertUnlinkedTree(target);
+  assertKnownTargetEntries(target);
   if (!fs.existsSync(child(control, "global-settings.json"))) {
     globalSettings(control, project, writeJson, {});
   }
@@ -240,7 +260,7 @@ function stageInSandbox(options, scratch) {
   return receipt;
 }
 export async function cutover(options = production, delayMs = 0) {
-  validatePublishPaths(options);
+  options = { ...options, ...validatePublishPaths(options) };
   await delay(delayMs);
   const started = Date.now();
   const { control, target } = options;
@@ -272,7 +292,7 @@ export async function cutover(options = production, delayMs = 0) {
     };
     function checkNames() {
       for (const n of fs.readdirSync(control))
-        if (!permitted.has(n) && !garbage.test(n))
+        if (!permitted.has(n) && !garbage.test(n) && !isOsMetadataJunk(n))
           throw Error("Unexpected control entry");
     }
     assertNoUpdateInProgress();
@@ -315,7 +335,7 @@ export async function cutover(options = production, delayMs = 0) {
       health.version !== staged.version ||
       health.studioProtocolRevision !== 1 ||
       health.shuttingDown ||
-      files.filter(name => name !== "agy-catalog-cache.json" && name !== "updates" && name !== "warm-cwd").join("|") !== "daemon-lease.json|global-settings.json"
+      files.filter(name => !isOsMetadataJunk(name) && name !== "agy-catalog-cache.json" && name !== "updates" && name !== "warm-cwd").join("|") !== "daemon-lease.json|global-settings.json"
     )
       throw Error("New daemon verification failed");
     const result = {
@@ -342,10 +362,7 @@ export async function cutover(options = production, delayMs = 0) {
     throw error;
   }
 }
-if (
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
-) {
+if (isMainModule(import.meta.url)) {
   try {
     const args = new Set(process.argv.slice(2));
     if ([...args].some(arg => !["--status", "--stage-only", "--cutover-only", "--allow-downgrade", "--online-update"].includes(arg) && !/^--delay-ms=\d+$/.test(arg)) ||

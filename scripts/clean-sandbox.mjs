@@ -2,32 +2,54 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
-import { child, safeRoot } from "../core/storage-paths.mjs";
+import { assertUnlinkedTree, child, fsPathKey, isMainModule, safeRoot, storageRoot } from "../core/storage-paths.mjs";
+import { gitChildEnv } from "../core/worktree.mjs";
 import { repo } from "./check.mjs";
 import { resolveSharedDataDir } from "../core/daemon-client.mjs";
-import { fileURLToPath } from "node:url";
+
+function detachNestedLinks(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const item = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      try { fs.unlinkSync(item); } catch { fs.rmdirSync(item); }
+    } else if (entry.isDirectory()) {
+      detachNestedLinks(item);
+    }
+  }
+}
 
 export function clean(control, root, prune = false) {
+  control = storageRoot(path.resolve(control));
   const settingsFile = child(control, "global-settings.json");
   // Read only the project registry, never serialize or log settings.
   const known = fs.existsSync(settingsFile)
     ? JSON.parse(fs.readFileSync(settingsFile, "utf8")).knownProjects
     : [];
   const result = { projects: 0, databases: 0, removedWorktrees: 0 };
-  for (const project of new Set([root, ...(known || [])])) {
-    if (!safeRoot(project, null, control)) continue;
+  const projects = new Set();
+  for (const candidate of [root, ...(known || [])]) {
+    const project = safeRoot(candidate, null, control);
+    if (!project || projects.has(fsPathKey(project))) continue;
+    projects.add(fsPathKey(project));
     const studio = child(project, ".agent-tower");
     if (!fs.existsSync(studio)) continue;
     result.projects++;
     for (const area of ["tmp", "test-runs"]) {
       const dir = child(studio, area);
       if (!fs.existsSync(dir)) continue;
-      for (const leaf of fs.readdirSync(dir))
-        fs.rmSync(child(dir, leaf), {
+      for (const leaf of fs.readdirSync(dir)) {
+        const file = child(dir, leaf);
+        if (area === "test-runs" && fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory()) {
+          detachNestedLinks(file);
+        } else {
+          assertUnlinkedTree(file);
+        }
+        fs.rmSync(file, {
           recursive: true,
           force: true,
           maxRetries: 3,
         });
+      }
     }
     for (const name of [
       "daemon.log",
@@ -45,9 +67,10 @@ export function clean(control, root, prune = false) {
       db.exec(
         "PRAGMA busy_timeout=5000; DELETE FROM events WHERE seq <= (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET 1500)",
       );
-      const testThreads = db
-        .prepare("SELECT id FROM threads WHERE cwd LIKE '%/.agent-tower/test-runs/%' OR cwd LIKE '%\\.agent-tower\\test-runs\\%' OR worktree_path LIKE '%/.agent-tower/test-runs/%' OR worktree_path LIKE '%\\.agent-tower\\test-runs\\%'")
-        .all();
+      const pathColumn = col => process.platform === "win32" ? `lower(replace(${col}, char(92), '/'))` : col;
+      const testThreads = db.prepare(`SELECT id FROM threads WHERE
+        instr(${pathColumn("cwd")}, '/.agent-tower/test-runs/') > 0 OR
+        instr(${pathColumn("worktree_path")}, '/.agent-tower/test-runs/') > 0`).all();
       for (const { id } of testThreads) {
         db.prepare("DELETE FROM runtime_requests WHERE thread_id = ?").run(id);
         db.prepare("DELETE FROM turn_items WHERE thread_id = ?").run(id);
@@ -64,13 +87,14 @@ export function clean(control, root, prune = false) {
             "SELECT worktree_path AS p FROM threads WHERE worktree_path<>''",
           )
           .all()
-          .map((r) => path.resolve(r.p).toLowerCase()),
+          .map((r) => fsPathKey(r.p)),
       );
       const area = child(studio, "worktrees");
       if (!fs.existsSync(area)) continue;
       const git = (cwd, args) =>
         execFileSync("git", args, {
           cwd,
+          env: gitChildEnv(cwd),
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
@@ -79,13 +103,13 @@ export function clean(control, root, prune = false) {
         if (!e.isDirectory()) continue;
         const wt = child(area, e.name);
         if (
-          linked.has(wt.toLowerCase()) ||
+          linked.has(fsPathKey(wt)) ||
           Date.now() - fs.statSync(wt).mtimeMs < 7 * 86400000
         )
           continue;
         if (
           !fs.existsSync(child(wt, ".git")) ||
-          git(wt, ["status", "--porcelain", "--ignored"]).trim()
+          git(wt, ["--no-optional-locks", "status", "--porcelain", "--ignored"]).trim()
         )
           continue;
         git(project, ["worktree", "remove", "--", wt]);
@@ -97,10 +121,7 @@ export function clean(control, root, prune = false) {
   }
   return result;
 }
-if (
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
-)
+if (isMainModule(import.meta.url))
   console.log(
     clean(
       resolveSharedDataDir(),

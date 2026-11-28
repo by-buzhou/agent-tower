@@ -62,45 +62,51 @@ function compileFile(file) {
 }
 
 function assertArchitecture(dir) {
-  if (path.resolve(dir) !== repo) return;
-  const root = path.join(repo, "core", "orchestrator.mjs");
-  const modules = path.join(repo, "core", "orchestrator");
-  const source = fs.readFileSync(root, "utf8");
-  if (source.trimEnd().split(/\r?\n/).length > 300) throw Error("core/orchestrator.mjs 超过 300 行");
+  const root = path.join(dir, "core", "orchestrator.mjs");
+  const modules = path.join(dir, "core", "orchestrator");
+  if (fs.existsSync(root) && fs.existsSync(modules)) {
+    const source = fs.readFileSync(root, "utf8");
+    if (source.trimEnd().split(/\r?\n/).length > 300) throw Error("core/orchestrator.mjs 超过 300 行");
 
-  const files = fs.readdirSync(modules).filter(file => file.endsWith(".mjs"));
-  const peers = new Set(files.map(file => path.join(modules, file)));
-  const helper = path.join(modules, "helpers.mjs");
-  for (const file of [root, ...peers]) {
-    const text = fs.readFileSync(file, "utf8");
-    const declarations = /^\s*(?:import\s+(?!\()|export\s+(?=[*{]))(?:(?:[\w*$,\s]|\{[^}]*\})+\s+from\s+)?(["'])([^"'\r\n]+)\1/gm;
-    for (const [, , specifier] of text.matchAll(declarations)) {
-      if (!specifier.startsWith(".")) continue;
-      const target = path.resolve(path.dirname(file), specifier);
-      if (!fs.statSync(target, { throwIfNoEntry: false })?.isFile()) throw Error(`${file}: 缺少导入 ${specifier}`);
-      if (file === root) continue;
-      if (target === root) throw Error(`${file}: 子模块不得反向导入组合根`);
-      if (peers.has(target) && (file === helper || target !== helper)) {
-        throw Error(`${file}: 禁止兄弟模块互导 ${specifier}`);
+    const files = fs.readdirSync(modules).filter(file => file.endsWith(".mjs"));
+    const peers = new Set(files.map(file => path.join(modules, file)));
+    const helper = path.join(modules, "helpers.mjs");
+    for (const file of [root, ...peers]) {
+      const text = fs.readFileSync(file, "utf8");
+      const declarations = /^\s*(?:import\s+(?!\()|export\s+(?=[*{]))(?:(?:[\w*$,\s]|\{[^}]*\})+\s+from\s+)?(["'])([^"'\r\n]+)\1/gm;
+      for (const [, , specifier] of text.matchAll(declarations)) {
+        if (!specifier.startsWith(".")) continue;
+        const target = path.resolve(path.dirname(file), specifier);
+        if (!fs.statSync(target, { throwIfNoEntry: false })?.isFile()) throw Error(`${file}: 缺少导入 ${specifier}`);
+        if (file === root) continue;
+        if (target === root) throw Error(`${file}: 子模块不得反向导入组合根`);
+        if (peers.has(target) && (file === helper || target !== helper)) {
+          throw Error(`${file}: 禁止兄弟模块互导 ${specifier}`);
+        }
       }
     }
   }
 
-  const pluginVersion = JSON.parse(fs.readFileSync(path.join(repo, "plugin.json"), "utf8")).version;
-  const packageVersion = JSON.parse(fs.readFileSync(path.join(repo, "package.json"), "utf8")).version;
-  if (pluginVersion !== packageVersion) {
-    throw Error(`版本不一致：plugin.json=${pluginVersion}，package.json=${packageVersion}`);
+  const pluginFile = path.join(dir, "plugin.json");
+  const packageFile = path.join(dir, "package.json");
+  if (fs.existsSync(pluginFile) && fs.existsSync(packageFile)) {
+    const pluginVersion = JSON.parse(fs.readFileSync(pluginFile, "utf8")).version;
+    const packageVersion = JSON.parse(fs.readFileSync(packageFile, "utf8")).version;
+    if (pluginVersion !== packageVersion) {
+      throw Error(`版本不一致：plugin.json=${pluginVersion}，package.json=${packageVersion}`);
+    }
   }
 
-  const repoFiles = collectWorkspaceFiles(repo).files;
+  if (!fs.existsSync(path.join(dir, ".agent-tower", "spec"))) return;
+  const repoFiles = collectWorkspaceFiles(dir).files;
   for (const sub of ["01-business", "02-coding"]) {
-    const specDir = path.join(repo, ".agent-tower", "spec", sub);
+    const specDir = path.join(dir, ".agent-tower", "spec", sub);
     if (!fs.existsSync(specDir)) continue;
     for (const name of fs.readdirSync(specDir).filter(f => f.endsWith(".md"))) {
       const text = fs.readFileSync(path.join(specDir, name), "utf8");
       const { fields } = parseFrontmatter(text);
       for (const raw of fields.tests || []) {
-        if (!resolveSpecTestExists(repo, raw, repoFiles)) {
+        if (!resolveSpecTestExists(dir, raw, repoFiles)) {
           throw Error(`.agent-tower/spec/${sub}/${name}: tests 登记了不存在的测试 ${raw}`);
         }
       }
@@ -167,6 +173,16 @@ export function check(dir = repo) {
   throw result.error || Error(detail.trim() || "语法校验失败");
 }
 
+function realOrResolved(file) {
+  try { return fs.realpathSync.native(file); } catch { return path.resolve(file); }
+}
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const invoked = realOrResolved(process.argv[1]);
+  const current = realOrResolved(fileURLToPath(import.meta.url));
+  return process.platform === "win32" ? invoked.toLowerCase() === current.toLowerCase() : invoked === current;
+}
+
 const batchIndex = process.argv.indexOf("--batch-dir");
 if (batchIndex >= 0) {
   try {
@@ -176,6 +192,10 @@ if (batchIndex >= 0) {
     console.error(error?.stack || error);
     process.exitCode = 1;
   }
-} else if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  console.log(`语法校验通过，共 ${check()} 个文件`);
+} else if (isMainModule()) {
+  const rootIndex = process.argv.findIndex(arg => arg === "--root" || arg.startsWith("--root="));
+  const rootArg = rootIndex >= 0 ? process.argv[rootIndex] : "";
+  const root = rootArg === "--root" ? process.argv[rootIndex + 1] : rootArg.startsWith("--root=") ? rootArg.slice(7) : repo;
+  if (!root) throw Error("--root requires a directory");
+  console.log(`语法校验通过，共 ${check(path.resolve(root))} 个文件`);
 }

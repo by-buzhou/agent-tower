@@ -2,7 +2,7 @@
  * AgentTower Studio — 主视图切换与文件定位 (`ui/nav.js`)
 
  */
-import { pathToFileUri, shortenPath } from './format.js';
+import { pathToFileUri, projectPathKey, shortenPath } from './format.js';
 import { GLOBAL_SETTINGS_PANES, PROJECT_SETTINGS_PANES, state } from './state.js';
 import { resetBoardFollow, scheduleRender } from './render.js';
 import { copyPlainText, showToast } from './net.js';
@@ -71,16 +71,21 @@ function resolveFullPath(rawPath, baseDir = '') {
   return `${String(baseDir).replace(/[\\/]+$/, '')}/${p.replace(/^(\.[\\/])+/, '').replace(/^[\\/]+/, '')}`;
 }
 
-const diffPathKey = (p) => String(p || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').toLowerCase();
+function diffPathKey(p, foldCase = false) {
+  const norm = projectPathKey(p).replace(/^\.\//, '').replace(/^\/+/, '');
+  return foldCase ? norm.toLowerCase() : norm;
+}
 
-/** 在当前 Diff 文件列表中查找目标文件（兼容相对 / 绝对路径与大小写差异），返回 Diff 内的原始路径。 */
+/** 在当前 Diff 文件列表中查找目标文件（兼容相对 / 绝对路径，仅 Windows 盘符路径忽略大小写），返回 Diff 内的原始路径。 */
 function matchCurrentDiffFile(filePath, baseDir = '') {
   const files = Array.isArray(state.currentWorktreeDiff?.files) ? state.currentWorktreeDiff.files : [];
-  const target = diffPathKey(filePath);
-  const full = diffPathKey(resolveFullPath(filePath, baseDir));
+  const resolved = resolveFullPath(filePath, baseDir);
+  const foldCase = /^[a-zA-Z]:/.test(resolved) || /^[a-zA-Z]:/.test(String(filePath || '')) || /^[a-zA-Z]:/.test(String(baseDir || ''));
+  const target = diffPathKey(filePath, foldCase);
+  const full = diffPathKey(resolved, foldCase);
   for (const f of files) {
     const raw = typeof f === 'string' ? f : String(f?.path || f?.filePath || f?.file || '');
-    const key = diffPathKey(raw);
+    const key = diffPathKey(raw, foldCase);
     if (!key) continue;
     if (key === target || key === full || full.endsWith(`/${key}`) || target.endsWith(`/${key}`)) return raw;
   }

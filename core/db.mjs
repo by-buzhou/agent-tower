@@ -1,5 +1,6 @@
 import fs, { mkdirSync } from "node:fs";
 import * as path from "node:path";
+import { canonicalFsPath, child } from "./storage-paths.mjs";
 
 // Suppress Node's ExperimentalWarning for built-in `node:sqlite` without hiding real warnings
 if (!globalThis.__AGENT_TOWER_SQLITE_WARN_FILTERED__) {
@@ -92,7 +93,11 @@ function safeJsonParse(str, fallback = null) {
 
 function normalizeWorkspaceKey(ws) {
   if (!ws || typeof ws !== "string") return "";
-  return path.resolve(ws).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  if (process.platform !== "win32" && /^[a-z]:[\\/]/i.test(ws)) {
+    return path.win32.resolve(ws).replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+  }
+  const key = canonicalFsPath(ws).split(path.sep).join("/").replace(/\/+$/, "");
+  return process.platform === "win32" ? key.toLowerCase() : key;
 }
 
 /**
@@ -160,11 +165,24 @@ export function probeSpecCuration(dbPath) {
 
 export function openOrchestratorDb(dbPath) {
   if (dbPath && dbPath !== ":memory:") {
-    mkdirSync(path.dirname(dbPath), { recursive: true });
+    dbPath = path.resolve(dbPath);
+    const dir = path.dirname(dbPath);
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) child(dir, path.basename(dbPath) + suffix);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      const fd = fs.openSync(dbPath, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
+      try { fs.fchmodSync(fd, 0o600); } finally { fs.closeSync(fd); }
+      for (const suffix of ["-wal", "-shm", "-journal"]) {
+        const file = child(dir, path.basename(dbPath) + suffix);
+        try { fs.chmodSync(file, 0o600); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+      }
+    }
   }
 
   const DatabaseSync = getDatabaseSyncClass();
   const db = new DatabaseSync(dbPath || ":memory:");
+  db.function("workspace_path_key", normalizeWorkspaceKey);
 
   db.exec("PRAGMA busy_timeout = 5000;");
   // Fresh databases start in INCREMENTAL auto-vacuum mode (only possible before the first table exists).
@@ -448,6 +466,28 @@ export function openOrchestratorDb(dbPath) {
   db.exec("BEGIN");
   try {
     migrateRootConversationColumns();
+    const workspaceMigration = "physical_workspace_keys_v1";
+    if (!db.prepare("SELECT 1 FROM settings WHERE key = ?").get(workspaceMigration)) {
+      const dbDir = dbPath && dbPath !== ":memory:" ? path.dirname(dbPath) : "";
+      const ownerDir = path.basename(dbDir) === "conversations" && path.basename(path.dirname(dbDir)) === ".agent-tower"
+        ? path.resolve(dbDir, "../..") : dbDir;
+      const ownerKey = normalizeWorkspaceKey(ownerDir);
+      const recoverKey = (original, legacy) => original ? normalizeWorkspaceKey(original)
+        : legacy && legacy === ownerKey.toLowerCase() ? ownerKey : normalizeWorkspaceKey(legacy);
+      const updateThread = db.prepare("UPDATE threads SET workspace_key = ? WHERE id = ?");
+      for (const row of db.prepare("SELECT id, cwd, workspace_key, meta_json FROM threads").all()) {
+        const original = safeJsonParse(row.meta_json, {})?.workspace ?? row.cwd;
+        const key = recoverKey(original, row.workspace_key);
+        if (key !== row.workspace_key) updateThread.run(key, row.id);
+      }
+      const updateEvent = db.prepare("UPDATE events SET workspace_key = ? WHERE seq = ?");
+      for (const row of db.prepare("SELECT seq, workspace_key, payload_json FROM events WHERE workspace_key <> ''").all()) {
+        const payload = safeJsonParse(row.payload_json, {});
+        const key = recoverKey(payload?.workspace || payload?.cwd, row.workspace_key);
+        if (key !== row.workspace_key) updateEvent.run(key, row.seq);
+      }
+      db.prepare("INSERT INTO settings (key, value_json, updated_at) VALUES (?, 'true', ?)").run(workspaceMigration, Date.now());
+    }
     if (!policyColumns.includes("orchestration_mode")) {
       db.exec("ALTER TABLE conversation_policies ADD COLUMN orchestration_mode TEXT NOT NULL DEFAULT 'direct'");
       db.exec("UPDATE conversation_policies SET orchestration_mode = CASE WHEN dispatch_enabled = 0 THEN 'direct' ELSE 'relay' END");
@@ -1007,8 +1047,8 @@ export function openOrchestratorDb(dbPath) {
     if (workspace) {
       const wsKey = normalizeWorkspaceKey(workspace);
       if (wsKey) {
-        clauses.push(`(workspace_key = ? OR workspace_key LIKE ? OR cwd LIKE ?)`);
-        params.push(wsKey, `${wsKey}/%`, `${workspace}%`);
+        clauses.push("(workspace_key = ? OR instr(workspace_key, ?) = 1 OR workspace_path_key(cwd) = ? OR instr(workspace_path_key(cwd), ?) = 1)");
+        params.push(wsKey, wsKey + "/", wsKey, wsKey + "/");
       }
     }
     if (Array.isArray(statuses) && statuses.length > 0) {
@@ -1047,7 +1087,7 @@ export function openOrchestratorDb(dbPath) {
         FROM threads t
         LEFT JOIN turn_items ti ON ti.thread_id = t.id
         WHERE t.archived_at IS NULL
-          AND (t.workspace_key = ? OR t.workspace_key LIKE ?)
+          AND (t.workspace_key = ? OR instr(t.workspace_key, ?) = 1)
           AND (t.title LIKE ? OR t.summary LIKE ? OR t.model LIKE ? OR ti.text LIKE ? OR ti.output LIKE ?)
         ORDER BY t.updated_at DESC
         LIMIT ?
@@ -1063,7 +1103,7 @@ export function openOrchestratorDb(dbPath) {
       `;
 
     const args = wsKey
-      ? [wsKey, `${wsKey}/%`, likePat, likePat, likePat, likePat, likePat, Number(limit) || 50]
+      ? [wsKey, wsKey + "/", likePat, likePat, likePat, likePat, likePat, Number(limit) || 50]
       : [likePat, likePat, likePat, likePat, likePat, Number(limit) || 50];
 
     const rows = db.prepare(sql).all(...args);
@@ -1600,10 +1640,10 @@ export function openOrchestratorDb(dbPath) {
           FROM runtime_requests r
           JOIN threads t ON t.id = r.thread_id
           WHERE r.status = 'pending'
-            AND (t.workspace_key = ? OR t.workspace_key LIKE ?)
+            AND (t.workspace_key = ? OR instr(t.workspace_key, ?) = 1)
           ORDER BY r.created_at ASC
         `)
-        .all(wsKey, `${wsKey}/%`);
+        .all(wsKey, wsKey + "/");
       return rows.map(rowToRuntimeRequest);
     }
     const rows = db
@@ -1663,8 +1703,8 @@ export function openOrchestratorDb(dbPath) {
     } else if (workspace) {
       const wsKey = normalizeWorkspaceKey(workspace);
       if (wsKey) {
-        clauses.push(`(workspace_key = '' OR workspace_key = ? OR workspace_key LIKE ?)`);
-        params.push(wsKey, `${wsKey}/%`);
+        clauses.push("(workspace_key = '' OR workspace_key = ? OR instr(workspace_key, ?) = 1)");
+        params.push(wsKey, wsKey + "/");
       }
     }
 

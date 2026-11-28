@@ -1254,8 +1254,8 @@ export function specCurationWorkspace() {
   return normalizeProjectPath(state.projectSpecs?.data?.workspace || '') || getEffectiveCwd() || '';
 }
 function sameCurationProject(snapshotWs, activeWs) {
-  const x = normalizeProjectPath(snapshotWs).toLowerCase();
-  const y = normalizeProjectPath(activeWs).toLowerCase();
+  const x = projectPathKey(snapshotWs);
+  const y = projectPathKey(activeWs);
   if (!x) return true;
   return Boolean(y) && x === y;
 }
@@ -1283,7 +1283,7 @@ export function applySpecCurationPayload(raw) {
   const prevActive = actionableSpecProposal(state.specCuration)?.id || '';
   state.specCuration = next;
   const ui = state.specCurationUi;
-  ui.statusLoadedFor = normalizeProjectPath(next.workspace || current).toLowerCase();
+  ui.statusLoadedFor = projectPathKey(next.workspace || current);
   // 提案已换卡（确认 / 打回 / 放弃 / 新提案）：收起打回输入框并清空折叠展开记录
   if ((actionableSpecProposal(next)?.id || '') !== prevActive) {
     ui.reviseOpen = false;

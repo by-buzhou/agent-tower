@@ -255,7 +255,7 @@ export function createEngineManager({
       const agentApi = resolveHostAgentApiBinary(currentHostEnv);
       return {
         appDataDir: resolvedAppData,
-        agentApiExe: agentApi.executable,
+        agentApiExe: agentApi.resolvedPath || agentApi.command || null,
         hostBridgeAvailable: Boolean(agentApi.available),
       };
     },

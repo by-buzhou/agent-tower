@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -15,11 +16,101 @@ export async function until(read, label) {
   throw Error(`等待超时：${label}`);
 }
 
-function edgeExecutable() {
-  const exe = [process.env.AGENT_TOWER_EDGE_PATH, ...['Program Files (x86)', 'Program Files'].map(base =>
-    path.join(process.env.SystemDrive || 'C:', base, 'Microsoft/Edge/Application/msedge.exe'))].find(p => p && fs.existsSync(p));
-  if (!exe) throw Error('需要 Microsoft Edge。可通过 AGENT_TOWER_EDGE_PATH 指定可执行文件。');
+function defaultExecutableExists(filePath) {
+  try {
+    if (process.platform !== 'win32') fs.accessSync(filePath, fs.constants.X_OK);
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function searchPathExecutables(names, env, platform, check) {
+  const pathEnv = String(env.PATH || env.Path || '');
+  const sep = platform === 'win32' ? ';' : ':';
+  const joiner = platform === 'win32' ? path.win32.join : path.posix.join;
+  const dirs = pathEnv.split(sep).map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean);
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = joiner(dir, name);
+      if (check(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+export function resolveHeadlessBrowserExecutable({ env = process.env, platform = process.platform, exists } = {}) {
+  const check = typeof exists === 'function' ? (p) => Boolean(p && exists(p)) : defaultExecutableExists;
+  const explicit = [env?.AGENT_TOWER_BROWSER_PATH, env?.AGENT_TOWER_EDGE_PATH]
+    .map((p) => String(p || '').trim())
+    .filter(Boolean);
+  if (explicit.length > 0) {
+    return explicit.find((p) => check(p)) || null;
+  }
+
+  if (platform === 'win32') {
+    const drive = env?.SystemDrive || 'C:';
+    const localAppData = env?.LOCALAPPDATA || '';
+    const candidates = [
+      path.win32.join(drive, 'Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.win32.join(drive, 'Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      ...(localAppData ? [path.win32.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe')] : []),
+      path.win32.join(drive, 'Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.win32.join(drive, 'Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      ...(localAppData ? [path.win32.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe')] : []),
+    ];
+    return candidates.find((p) => check(p)) || searchPathExecutables(['msedge.exe', 'chrome.exe'], env || {}, platform, check);
+  }
+
+  if (platform === 'darwin') {
+    const home = String(env?.HOME || os.homedir() || '').trim();
+    const appRelPaths = [
+      'Google Chrome.app/Contents/MacOS/Google Chrome',
+      'Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      'Chromium.app/Contents/MacOS/Chromium',
+    ];
+    const candidates = [
+      ...appRelPaths.map((rel) => path.posix.join('/Applications', rel)),
+      ...(home ? appRelPaths.map((rel) => path.posix.join(home, 'Applications', rel)) : []),
+    ];
+    return (
+      candidates.find((p) => check(p)) ||
+      searchPathExecutables(['google-chrome', 'microsoft-edge', 'chromium', 'chromium-browser'], env || {}, platform, check)
+    );
+  }
+
+  const linuxNames = ['google-chrome-stable', 'google-chrome', 'microsoft-edge-stable', 'microsoft-edge', 'chromium-browser', 'chromium'];
+  const fromPath = searchPathExecutables(linuxNames, env || {}, platform, check);
+  if (fromPath) return fromPath;
+  for (const dir of ['/usr/bin', '/usr/local/bin', '/snap/bin']) {
+    for (const name of linuxNames) {
+      const candidate = path.posix.join(dir, name);
+      if (check(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function browserExecutable() {
+  const exe = resolveHeadlessBrowserExecutable();
+  if (!exe) {
+    throw Error(
+      '未找到可用的 Chromium 内核浏览器（Chrome / Edge / Chromium）。请安装浏览器或通过 AGENT_TOWER_BROWSER_PATH / AGENT_TOWER_EDGE_PATH 指定可执行文件。'
+    );
+  }
   return exe;
+}
+
+function createBrowserProfileDir() {
+  if (process.platform === 'win32') {
+    fs.mkdirSync(runsRoot(), { recursive: true });
+    return fs.mkdtempSync(path.join(runsRoot(), 'edge-shared-'));
+  }
+  // POSIX (especially macOS): Unix domain sockets (SingletonSocket) have a 104-byte sun_path limit.
+  // Pick a short system temp base so user-data-dir stays well below 104 bytes even under deep/UTF-8 repo roots.
+  const sysTmp = os.tmpdir();
+  const shortBase = Buffer.byteLength(sysTmp, 'utf8') <= 56 ? sysTmp : (fs.existsSync('/tmp') ? '/tmp' : sysTmp);
+  return fs.mkdtempSync(path.join(shortBase, 'atb-'));
 }
 
 // 同一测试进程只冷启动 1 个共享无头 Edge；每次 withEdge 用独立 BrowserContext 隔离存储。
@@ -59,17 +150,27 @@ function installExitHooks() {
 }
 
 async function launchShared() {
-  const exe = edgeExecutable();
-  fs.mkdirSync(runsRoot(), { recursive: true });
-  const profile = fs.mkdtempSync(path.join(runsRoot(), 'edge-shared-'));
-  const proc = spawn(exe, ['--headless', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+  const exe = browserExecutable();
+  const profile = createBrowserProfileDir();
+  const args = [
+    '--headless', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
     '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
     '--disable-extensions', '--disable-sync', '--disable-component-update', '--disable-breakpad', '--disable-crash-reporter',
-    '--disable-gpu', '--window-size=900,700', `--user-data-dir=${profile}`, '--remote-debugging-port=0', 'about:blank'],
-    { cwd: profile, stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
+    '--disable-gpu', '--window-size=900,700', `--user-data-dir=${profile}`, '--remote-debugging-port=0',
+    ...(process.platform !== 'win32' ? ['--password-store=basic', '--use-mock-keychain'] : []),
+    ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] : []),
+    'about:blank',
+  ];
+  let proc;
+  try {
+    proc = spawn(exe, args, { cwd: profile, stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
+  } catch (error) {
+    try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+    throw error;
+  }
   // 共享浏览器不得拖住测试进程退出；退出时由 'exit' 钩子同步清理。
   proc.unref();
-  const entry = { proc, profile };
+  const entry = { proc, profile, executable: exe };
   shared = entry;
   installExitHooks();
   let spawnError;
@@ -77,17 +178,20 @@ async function launchShared() {
   try {
     const browserUrl = await until(() => {
       if (spawnError) throw spawnError;
-      if (!alive(proc)) throw Error('Edge 提前退出，退出码 ' + proc.exitCode);
+      if (!alive(proc)) throw Error('无头浏览器提前退出，退出码 ' + proc.exitCode);
       const file = path.join(profile, 'DevToolsActivePort');
       if (!fs.existsSync(file)) return false;
       const [port, wsPath] = fs.readFileSync(file, 'utf8').split(/\r?\n/);
       return Number(port) && wsPath ? { port: Number(port), url: `ws://127.0.0.1:${Number(port)}${wsPath}` } : false;
-    }, 'Edge 调试端口');
+    }, '无头浏览器调试端口');
     entry.port = browserUrl.port;
     entry.browserWs = browserUrl.url;
     return entry;
   } catch (error) {
     if (shared === entry) disposeShared();
+    else {
+      try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+    }
     throw error;
   }
 }
@@ -103,8 +207,12 @@ export async function startSharedEdge() {
       launching = undefined;
     }
   }
-  launching ??= launchShared();
-  return launching;
+  const next = launchShared().catch((err) => {
+    if (launching === next) launching = undefined;
+    throw err;
+  });
+  launching = next;
+  return next;
 }
 
 export const stopSharedEdge = disposeShared;

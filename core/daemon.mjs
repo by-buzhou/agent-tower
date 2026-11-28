@@ -1,8 +1,11 @@
-import { rotateLog } from "./storage-paths.mjs";
+import { child, isMainModule, privateDirectory, rotateLog, storageRoot } from "./storage-paths.mjs";
 import * as crypto from "node:crypto";
 import {
+  closeSync,
+  constants,
   existsSync,
-  mkdirSync,
+  fchmodSync,
+  openSync,
   readFileSync,
   renameSync,
   unlinkSync,
@@ -11,7 +14,6 @@ import {
 import { frontendAssetHash, resolveStudioAsset, studioRequestPath } from "./frontend-assets.mjs";
 import * as http from "node:http";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { STUDIO_PROTOCOL_REVISION, isPidAlive, negotiateDaemonVersion, readDaemonLease, resolveSharedDataDir, verifyDaemonLeaseOwner } from "./daemon-client.mjs";
 import { createOrchestrator } from "./orchestrator.mjs";
 import { projectPathKey } from "./orchestrator/helpers.mjs";
@@ -163,9 +165,14 @@ function readJsonBody(req) {
 }
 
 function writeLeaseAtomically(leasePath, leaseData) {
-  const tmpPath = `${leasePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(leaseData, null, 2), "utf8");
-  renameSync(tmpPath, leasePath);
+  const dir = path.dirname(leasePath);
+  const tmpPath = child(dir, "daemon-lease." + crypto.randomUUID() + ".tmp");
+  try {
+    writeFileSync(tmpPath, JSON.stringify(leaseData, null, 2), { encoding: "utf8", mode: 0o600, flag: "wx" });
+    renameSync(tmpPath, child(dir, LEASE_FILENAME));
+  } finally {
+    if (existsSync(tmpPath)) unlinkSync(tmpPath);
+  }
 }
 
 function removeOwnLeaseIfCurrent(leasePath, lease) {
@@ -183,7 +190,7 @@ function removeOwnLeaseIfCurrent(leasePath, lease) {
  * Start the AgentTower Core Daemon HTTP + SSE server on 127.0.0.1.
  */
 export async function startCoreDaemon(options = {}) {
-  const dataDir = path.resolve(options.dataDir || resolveSharedDataDir());
+  const dataDir = storageRoot(path.resolve(options.dataDir || resolveSharedDataDir()));
   function checkTrialStartup() {
     if (!options.updateOperation) return;
     const lock = readUpdateRecord(dataDir, "apply.lock");
@@ -193,7 +200,17 @@ export async function startCoreDaemon(options = {}) {
     }
   }
   checkTrialStartup();
-  mkdirSync(dataDir, { recursive: true });
+  privateDirectory(dataDir);
+  if (process.platform !== "win32") {
+    for (const name of [LEASE_FILENAME, "global-settings.json"]) {
+      let fd;
+      try {
+        fd = openSync(child(dataDir, name), constants.O_RDONLY | constants.O_NOFOLLOW);
+        fchmodSync(fd, 0o600);
+      } catch (error) { if (error.code !== "ENOENT") throw error; }
+      finally { if (fd !== undefined) closeSync(fd); }
+    }
+  }
 
   const log = msg => rotateLog(orchestrator.db.defaultStudioRoot, 'daemon.log', `[pid=${process.pid}] ${msg}`);
 
@@ -204,7 +221,7 @@ export async function startCoreDaemon(options = {}) {
     ? options.preferPort : 0;
   const requestedPort = Number(options.port) || preferPort;
   const startedAt = Date.now();
-  const leasePath = path.join(dataDir, LEASE_FILENAME);
+  const leasePath = child(dataDir, LEASE_FILENAME);
 
   const orchestrator = createOrchestrator({
     dataDir,
@@ -241,11 +258,11 @@ export async function startCoreDaemon(options = {}) {
           continue;
         }
         if (client.workspaceFilter && evt.type === "spec_curation_updated") {
-          const evtWs = String(evt.workspace || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+          const evtWs = projectPathKey(evt.workspace);
           if (evtWs && evtWs !== client.workspaceFilter) continue;
         }
       } else if (client.workspaceFilter) {
-        const evtWs = String(evt.workspace || evt.cwd || "").replace(/\\/g, "/").toLowerCase();
+        const evtWs = projectPathKey(evt.workspace || evt.cwd);
         if (evtWs && evtWs !== client.workspaceFilter && !evtWs.startsWith(`${client.workspaceFilter}/`)) {
           continue;
         }
@@ -485,9 +502,7 @@ export async function startCoreDaemon(options = {}) {
               .trim()
               .toLowerCase()
           : "";
-        const workspaceFilter = workspace
-          ? path.resolve(workspace).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
-          : "";
+        const workspaceFilter = projectPathKey(workspace);
 
         res.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
@@ -715,15 +730,6 @@ export async function startCoreDaemon(options = {}) {
 }
 
 // Execute when launched directly as a standalone daemon process
-const isMainModule = (() => {
-  if (!process.argv[1]) return false;
-  try {
-    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-  } catch {
-    return false;
-  }
-})();
-
 async function selfTest() {
   // All Orchestrator imports are resolved above. Project stores may only open outside the control plane.
   if (typeof createOrchestrator !== "function") throw Error("Orchestrator failed to load");
@@ -732,7 +738,7 @@ async function selfTest() {
   }
 }
 
-if (isMainModule) {
+if (isMainModule(import.meta.url)) {
   const cliOpts = parseCliArgs(process.argv.slice(2));
   (cliOpts.selfTest ? selfTest() : startCoreDaemon({ ...cliOpts, exitOnSupersede: true }))
     .then((daemon) => {

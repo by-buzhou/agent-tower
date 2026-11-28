@@ -17,6 +17,7 @@ import { studioDir } from '../../core/storage-paths.mjs';
 import { resolveStudioAsset, studioRequestPath } from '../../core/frontend-assets.mjs';
 import http from 'node:http';
 import { join, resolve } from 'node:path';
+import { realpathSync, unlinkSync } from 'node:fs';
 import { writeFile, unlink } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import {
@@ -389,13 +390,26 @@ export async function runStandaloneCli(argv = process.argv.slice(2)) {
 
   // A generated URL is a credential: hand it off in the private data directory, never stdout.
   const launchFile = !opts.token ? join(studioDir(globalSettings(dataDir).root, "tmp"), `standalone-launch-${process.pid}.url`) : null;
+  let launchCleaned = false;
+  const cleanupLaunchFileSync = () => {
+    if (!launchFile || launchCleaned) return;
+    launchCleaned = true;
+    try { unlinkSync(launchFile); } catch {}
+  };
+  const cleanupLaunchFile = async () => {
+    if (!launchFile || launchCleaned) return;
+    launchCleaned = true;
+    await unlink(launchFile).catch(() => {});
+  };
   if (launchFile) {
     try { await writeFile(launchFile, proxy.launchUrl, { mode: 0o600, flag: 'wx' }); }
     catch (err) { await proxy.close(); throw err; }
+    proxy.server.once('close', () => { void cleanupLaunchFile(); });
+    process.once('exit', cleanupLaunchFileSync);
     console.log(`[agent-tower] One-time launch URL file: ${launchFile}`);
   }
   const shutdown = async () => {
-    if (launchFile) await unlink(launchFile).catch(() => {});
+    await cleanupLaunchFile();
     await proxy.close().catch(() => {});
     process.exit(0);
   };
@@ -403,8 +417,19 @@ export async function runStandaloneCli(argv = process.argv.slice(2)) {
   process.on('SIGTERM', shutdown);
 }
 
-const invokedPath = process.argv[1] ? resolve(process.argv[1]) : '';
-if (invokedPath && invokedPath === fileURLToPath(import.meta.url)) {
+function realOrResolved(p) {
+  if (!p) return '';
+  try { return realpathSync.native(p); } catch { return resolve(p); }
+}
+
+function isMainModule(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  const invoked = realOrResolved(argv1);
+  const self = realOrResolved(fileURLToPath(metaUrl));
+  return process.platform === 'win32' ? invoked.toLowerCase() === self.toLowerCase() : invoked === self;
+}
+
+if (isMainModule(import.meta.url)) {
   runStandaloneCli().catch((err) => {
     console.error(`[agent-tower] Fatal: ${err?.message || err}`);
     process.exit(1);

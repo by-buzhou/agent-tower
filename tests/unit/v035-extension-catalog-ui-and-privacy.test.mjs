@@ -276,6 +276,8 @@ test("v0.3.5 目录模板契约：dsh/zcode/opencode 字段、别名归一与 sa
 
   const zcodeCandidates = getExtensionCandidatePaths("zcode");
   assert.ok(zcodeCandidates.some(p => /zcode\.cjs$/i.test(p)), "zcode 应包含桌面包 resources/glm/zcode.cjs 候选路径");
+  const catalogSource = fs.readFileSync(path.join(repoRoot, "core", "catalog.mjs"), "utf8");
+  assert.match(catalogSource, /\/Applications\/ZCode\.app\/Contents\/Resources\/glm\/zcode\.cjs/);
 
   const listed = listExtensionTemplates();
   assert.ok(listed.some(t => t.id === "dsh" && t.envPolicy === "minimal"));

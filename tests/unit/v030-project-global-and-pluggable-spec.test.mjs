@@ -248,6 +248,16 @@ test("归档与恢复校验 SHA、链接和冲突，Git 可见且恢复开关按
     assert.equal(fs.existsSync(path.join(root, archive)), false);
     assert.equal((await act("status")).curation.specEnabled, true);
 
+    const crossVolume = t.mock.method(fs, "linkSync", (source, destination) => {
+      if (source === activeFile) throw Object.assign(new Error("cross-volume"), { code: "EXDEV" });
+      return sourceLink(source, destination);
+    });
+    try { await assert.rejects(act("archive"), { code: "SPEC_ARCHIVE_HARDLINK_UNSUPPORTED" }); }
+    finally { crossVolume.mock.restore(); }
+    assert.equal(fs.readFileSync(activeFile, "utf8"), rule);
+    assert.equal(fs.readFileSync(path.join(root, spec, "INDEX.md"), "utf8"), index);
+    assert.equal(fs.existsSync(path.join(root, archive)), false);
+
     const archived = await act("archive");
     assert.equal(archived.curation.specEnabled, false);
     assert.equal(archived.curation.archive.fileCount, 2);
@@ -278,7 +288,8 @@ test("归档与恢复校验 SHA、链接和冲突，Git 可见且恢复开关按
     fs.symlinkSync(outside, link, process.platform === "win32" ? "junction" : "dir");
     await assert.rejects(act("archive"), /Linked path refused/);
     assert.equal(fs.readFileSync(activeFile, "utf8"), rule);
-    fs.rmdirSync(link);
+    if (process.platform === "win32") fs.rmdirSync(link);
+    else fs.unlinkSync(link);
     await act("archive");
     // Windows core.autocrlf=true 检出后 CRLF 换行仍通过 SHA-256 校验正常恢复
     const archivedCard = path.join(root, archive, card);

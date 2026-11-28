@@ -4,29 +4,47 @@
  */
 export function fileUriToPath(uri) {
   if (!uri || typeof uri !== 'string') return '';
-  if (!uri.startsWith('file://')) return uri;
+  if (!/^file:\/\//i.test(uri)) return uri;
   try {
     const u = new URL(uri);
-    let p = decodeURIComponent(u.pathname || '');
-    if (/^\/[a-zA-Z]:/.test(p)) p = p.slice(1);
-    return p.replace(/\//g, '\\');
+    const p = decodeURIComponent(u.pathname || '');
+    const host = decodeURIComponent(u.hostname || '');
+    if (host && host.toLowerCase() !== 'localhost') {
+      return `\\\\${host}${p.replace(/\//g, '\\')}`;
+    }
+    if (/^\/[a-zA-Z]:(?:\/|$)/.test(p)) {
+      return p.slice(1).replace(/\//g, '\\');
+    }
+    return p;
   } catch {
-    return uri.replace(/^file:\/\/\/?/, '');
+    return uri.replace(/^file:\/\//i, '');
   }
 }
 
 export function pathToFileUri(rawPath, baseDir = '') {
   if (!rawPath) return '';
-  if (rawPath.startsWith('file://')) return rawPath;
-  let full = rawPath;
-  const isAbsWin = /^[a-zA-Z]:[\\/]/.test(rawPath);
-  const isAbsPosix = rawPath.startsWith('/');
-  if (!isAbsWin && !isAbsPosix && baseDir) {
-    const cleanBase = baseDir.replace(/[\\/]+$/, '');
-    const cleanRel = rawPath.replace(/^[.\\/]+/, '');
+  if (/^file:\/\//i.test(rawPath)) return rawPath;
+  let full = String(rawPath);
+  const isUnc = /^(?:\\\\|\/\/)[^\\/]+[\\/]/.test(full);
+  const isAbsWin = /^[a-zA-Z]:[\\/]/.test(full);
+  const isAbsPosix = !isUnc && full.startsWith('/');
+  if (!isUnc && !isAbsWin && !isAbsPosix && baseDir) {
+    const cleanBase = String(baseDir).replace(/[\\/]+$/, '');
+    const cleanRel = full.replace(/^\.([\\/])/, '');
     full = `${cleanBase}/${cleanRel}`;
   }
-  const normalized = full.replace(/\\/g, '/');
+  const normalized = full.startsWith('/') && !/^\/\//.test(full) ? full : full.replace(/\\/g, '/');
+  if (/^\/\/[^/]+\//.test(normalized)) {
+    const rest = normalized.slice(2);
+    const slash = rest.indexOf('/');
+    const host = rest.slice(0, slash);
+    const pathPart = rest.slice(slash);
+    const encodedPath = pathPart
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    return `file://${encodeURIComponent(host)}${encodedPath}`;
+  }
   const encoded = normalized
     .split('/')
     .map((seg, idx) => (idx === 0 && /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
@@ -65,7 +83,12 @@ export function isWorktreeOrTempPath(p) {
     low.includes('/plugin_data/agent-tower/worktrees/') ||
     low.includes('/.agent-tower/worktrees/') ||
     low.includes('/appdata/local/temp/') ||
+    low === '/tmp' ||
     low.startsWith('/tmp/') ||
+    low === '/private/tmp' ||
+    low.startsWith('/private/tmp/') ||
+    low.startsWith('/var/folders/') ||
+    low.startsWith('/private/var/folders/') ||
     low.includes('/tmp/at-')
   );
 }

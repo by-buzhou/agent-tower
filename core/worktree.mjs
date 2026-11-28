@@ -3,20 +3,27 @@ import * as crypto from "node:crypto";
 import { existsSync, lstatSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { inside, studioDir } from "./storage-paths.mjs";
+import { canonicalFsPath, child, fsPathKey, inside, inTestSandbox, studioDir } from "./storage-paths.mjs";
 import * as path from "node:path";
 
 /**
  * Execute a git command safely without shell interpolation.
  */
+export function gitChildEnv(cwd, overrides) {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  for (const key of Object.keys(env)) {
+    const name = process.platform === "win32" ? key.toUpperCase() : key;
+    if (["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"].includes(name)) delete env[key];
+  }
+  if (cwd && inTestSandbox(cwd)) env.GIT_CEILING_DIRECTORIES = canonicalFsPath(process.env.AGENT_TOWER_TEST_ROOT);
+  return { ...env, ...overrides };
+}
+
 export async function runGit(args, { cwd, env, timeoutMs = 30000 } = {}) {
   const targetCwd = cwd || process.cwd();
-  const sandbox = process.env.AGENT_TOWER_TEST_ROOT;
-  const ceiling = sandbox && inside(path.resolve(sandbox), path.resolve(targetCwd))
-    ? { GIT_CEILING_DIRECTORIES: path.resolve(sandbox) } : {};
   try {
     return await captureNoWindow("git", ["-c", "core.quotepath=false", ...args], {
-      cwd: targetCwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...ceiling, ...env },
+      cwd: targetCwd, env: gitChildEnv(targetCwd, env),
       maxBuffer: 32 * 1024 * 1024, timeoutMs,
     });
   } catch (err) {
@@ -95,14 +102,11 @@ function normalizeFsPath(p) {
 }
 
 function sameFsPath(a, b) {
-  if (!a || !b) return false;
-  const na = normalizeFsPath(a).replace(/\\/g, "/").toLowerCase();
-  const nb = normalizeFsPath(b).replace(/\\/g, "/").toLowerCase();
-  return na === nb;
+  return Boolean(a && b) && fsPathKey(a) === fsPathKey(b);
 }
 
 function makeWorktreeId(wtPath) {
-  const norm = normalizeFsPath(wtPath).replace(/\\/g, "/").toLowerCase();
+  const norm = fsPathKey(wtPath).split(path.sep).join("/");
   return `wt_${crypto.createHash("sha1").update(norm).digest("hex").slice(0, 12)}`;
 }
 
@@ -379,7 +383,7 @@ export async function inspectWorktreeSafety({ worktreePath, repoRoot } = {}) {
   if (!targetWt || !result.repoRoot || !existsSync(targetWt) || !existsSync(result.repoRoot)) return result;
   let entries;
   try {
-    entries = parsePorcelainWorktrees((await runGit(["worktree", "list", "--porcelain"], { cwd: result.repoRoot })).stdout);
+    entries = parsePorcelainWorktrees((await runGit(["--no-optional-locks", "worktree", "list", "--porcelain"], { cwd: result.repoRoot })).stdout);
   } catch {
     return result;
   }
@@ -405,15 +409,15 @@ export async function inspectWorktreeSafety({ worktreePath, repoRoot } = {}) {
     // Git's normal status hides ignored files. Protect user ignored files (e.g. .env / secrets)
     // while allowing AgentTower's own ignored `.agent-tower/` runtime metadata inside the worktree.
     result.hasCouncilArchive = await hasCouncilArchive(targetWt);
-    const ignoredStatus = await runGit(["status", "--porcelain=v1", "-uall", "--ignored"], { cwd: targetWt });
+    const ignoredStatus = await runGit(["--no-optional-locks", "status", "--porcelain=v1", "-uall", "--ignored"], { cwd: targetWt });
     result.ignoredCount = ignoredStatus.stdout.split(/\r?\n/).filter((line) => {
       if (line.slice(0, 2) !== "!!") return false;
       const rel = line.slice(3).trim().replace(/^"|"$/g, "").replace(/\\/g, "/");
       return rel !== ".agent-tower" && !rel.startsWith(".agent-tower/");
     }).length;
     if (!st.headSha) return result;
-    result.baseSha = (await runGit(["rev-parse", "--verify", "HEAD"], { cwd: result.repoRoot })).stdout.trim();
-    const ahead = Number.parseInt((await runGit(["rev-list", "--count", `HEAD..${st.headSha}`], { cwd: result.repoRoot })).stdout.trim(), 10);
+    result.baseSha = (await runGit(["--no-optional-locks", "rev-parse", "--verify", "HEAD"], { cwd: result.repoRoot })).stdout.trim();
+    const ahead = Number.parseInt((await runGit(["--no-optional-locks", "rev-list", "--count", `HEAD..${st.headSha}`], { cwd: result.repoRoot })).stdout.trim(), 10);
     if (!Number.isFinite(ahead) || ahead < 0) return result;
     result.aheadCount = ahead;
     result.unverified = entry.locked === true;
@@ -793,7 +797,7 @@ async function ensureWorktreeChangesCommitted(worktreePath, commitMessage) {
     ],
     { cwd: worktreePath }
   );
-  const rev = await runGit(["rev-parse", "HEAD"], { cwd: worktreePath });
+  const rev = await runGit(["--no-optional-locks", "rev-parse", "HEAD"], { cwd: worktreePath });
   return rev.stdout.trim();
 }
 
@@ -814,15 +818,23 @@ export async function cleanupWorktree({
 
   const mainRoot = await getRepoRoot(repoRoot || workspace || cwd || targetWt);
   if (!mainRoot || sameFsPath(mainRoot, targetWt)) throw new Error("拒绝清理：目标不是已注册的独立 Git 工作树");
+  if (inside(mainRoot, targetWt)) child(mainRoot, path.relative(mainRoot, targetWt));
+  if ((await fsp.lstat(targetWt).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }))?.isSymbolicLink()) throw new Error("拒绝通过重解析路径清理工作树");
   await pruneStaleWorktrees(mainRoot);
-  const listing = await runGit(["worktree", "list", "--porcelain"], { cwd: mainRoot });
+  const listing = await runGit(["--no-optional-locks", "worktree", "list", "--porcelain"], { cwd: mainRoot });
   const entry = parsePorcelainWorktrees(listing.stdout).slice(1).find(w => sameFsPath(w.path, targetWt));
   if (!entry || entry.bare) throw new Error("拒绝清理未注册的工作树目录");
   if (await hasCouncilArchive(targetWt)) throw new Error("工作树包含军师会审归档，请先保留纪要再清理");
   // Windows Git may report success but leave NTFS junctions behind. Only an explicit
   // force request may detach them before Git performs its dirtiness check.
   if (force === true && existsSync(targetWt)) {
-    if (!sameFsPath(await fsp.realpath(targetWt), targetWt)) throw new Error("拒绝通过重解析路径强制清理工作树");
+    const realTarget = await fsp.realpath(targetWt);
+    if ((await fsp.lstat(targetWt)).isSymbolicLink() || !sameFsPath(entry.path, realTarget)) {
+      throw new Error("拒绝通过重解析路径强制清理工作树");
+    }
     async function unlinkLinks(dir) {
       for (const item of await fsp.readdir(dir, { withFileTypes: true })) {
         const child = path.join(dir, item.name);
@@ -895,7 +907,7 @@ export async function integrateWorktree({
   if (sameFsPath(mainRoot, targetWt)) {
     throw new Error("目标路径即为主工作区本身，无需合并");
   }
-  const wtListing = await runGit(["worktree", "list", "--porcelain"], { cwd: mainRoot });
+  const wtListing = await runGit(["--no-optional-locks", "worktree", "list", "--porcelain"], { cwd: mainRoot });
   const registeredWt = parsePorcelainWorktrees(wtListing.stdout)
     .slice(1)
     .find((w) => sameFsPath(w.path, targetWt));
@@ -948,7 +960,7 @@ export async function integrateWorktree({
       await fsp.writeFile(patchFile, diffInfo.diff, "utf-8");
 
       try {
-        await runGit(["apply", "--check", "--whitespace=nowarn", patchFile], { cwd: mainRoot });
+        await runGit(["--no-optional-locks", "apply", "--check", "--whitespace=nowarn", patchFile], { cwd: mainRoot });
         await runGit(["apply", "--whitespace=nowarn", patchFile], { cwd: mainRoot });
       } catch (err) {
         throw new Error(`补丁无法直接应用，请解决冲突或改用分支合并策略：${err.message}`);
@@ -1009,9 +1021,9 @@ export async function integrateWorktree({
   } else if (normStrategy === "cherry_pick") {
     await ensureWorktreeChangesCommitted(targetWt, commitMessage);
     const wtStatus = await getRepoStatus(targetWt);
-    const mbRes = await runGit(["merge-base", "HEAD", wtStatus.headSha], { cwd: mainRoot });
+    const mbRes = await runGit(["--no-optional-locks", "merge-base", "HEAD", wtStatus.headSha], { cwd: mainRoot });
     const mb = mbRes.stdout.trim();
-    const revListRes = await runGit(["rev-list", "--reverse", `${mb}..${wtStatus.headSha}`], { cwd: mainRoot });
+    const revListRes = await runGit(["--no-optional-locks", "rev-list", "--reverse", `${mb}..${wtStatus.headSha}`], { cwd: mainRoot });
     const commits = revListRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
 
     if (commits.length > 0) {

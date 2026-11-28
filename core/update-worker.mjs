@@ -3,17 +3,19 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
-import { atomicJson, child, inside } from "./storage-paths.mjs";
+import { assertUnlinkedTree, atomicJson, child, inTestSandbox, isMainModule, storageRoot } from "./storage-paths.mjs";
 import { daemonRpc, isPidAlive, readDaemonLease, verifyDaemonLeaseOwner } from "./daemon-client.mjs";
-import { checkedRuntime, installedRuntime, hasUpdateProbation, readUpdateRecord, replaceRuntime,
+import { checkedRuntime, installedRuntime, hasUpdateProbation, readUpdateRecord, reclaimPublishingLock, replaceRuntime,
   updateError, updatePath, validateUpdateTarget, writeUpdateRecord } from "./updater.mjs";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const operationError = message => updateError("DAEMON_UPDATING", message);
-const updateFile = (dataDir, name) => child(path.parse(dataDir).root, dataDir, name);
-const remove = (dataDir, name) => fs.rmSync(updatePath(dataDir, name),
-  { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+const updateFile = (dataDir, name) => child(storageRoot(dataDir), name);
+function remove(dataDir, name) {
+  const file = updatePath(dataDir, name);
+  assertUnlinkedTree(file);
+  fs.rmSync(file, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+}
 const rpc = (owner, method, params = {}) => daemonRpc(method, params,
   { dataDir: owner.dataDir, pinnedOwner: owner, timeoutMs: 4000 });
 
@@ -168,8 +170,10 @@ async function startAndProbe(dataDir, lock, version, port) {
     if (legacyPort && port && daemon.exitCode !== null) return await startAndProbe(dataDir, lock, version, 0);
     throw Error("Daemon failed to start");
   } catch (error) {
-    if (daemon.pid && daemon.exitCode === null && daemon.signalCode === null) daemon.kill();
-    if (daemon.pid) await waitForExit(daemon.pid);
+    try {
+      if (daemon.pid && daemon.exitCode === null && daemon.signalCode === null) daemon.kill();
+      if (daemon.pid) await waitForExit(daemon.pid);
+    } catch (cleanupError) { error.cleanupError = cleanupError; }
     throw error;
   }
 }
@@ -197,6 +201,10 @@ export async function recoverInterruptedUpdate(dataDir) {
   const lock = readUpdateRecord(dataDir, "apply.lock");
   const probation = readUpdateRecord(dataDir, "probation.json");
   if (isPidAlive(lock?.pid)) throw operationError("System update in progress");
+  if (lock?.phase === "publishing" && !probation) {
+    if (!reclaimPublishingLock(dataDir)) throw operationError("System update in progress");
+    return;
+  }
   if (lock?.id && probation?.id && lock.id !== probation.id) throw operationError("Update recovery records disagree");
   if (!lock && !probation) {
     if (hasUpdateProbation(dataDir) || fs.existsSync(updatePath(dataDir, "apply.lock"))) {
@@ -234,7 +242,8 @@ export async function recoverInterruptedUpdate(dataDir) {
 }
 
 async function runWorker(dataDir, id) {
-  if (process.env.AGENT_TOWER_TEST_ROOT && !inside(process.env.AGENT_TOWER_TEST_ROOT, dataDir)) throw Error("Update path outside test sandbox");
+  dataDir = storageRoot(dataDir);
+  if (process.env.AGENT_TOWER_TEST_ROOT && !inTestSandbox(dataDir)) throw Error("Update path outside test sandbox");
   const deadline = Date.now() + 5000;
   let lock;
   do {
@@ -320,7 +329,7 @@ async function runWorker(dataDir, id) {
   await notify(active, id);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   const [, , dataDir, id] = process.argv;
   if (dataDir && id) void runWorker(path.resolve(dataDir), id).catch(() => { process.exitCode = 1; });
 }
