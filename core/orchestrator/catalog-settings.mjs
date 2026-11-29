@@ -34,6 +34,7 @@ export function createCatalogSettingsModule(ctx) {
       ...rawSettings,
       defaultOrchestrationMode: rawSettings.defaultOrchestrationMode || (rawSettings.defaultDispatchEnabled ? "relay" : "direct"),
       defaultDispatchEnabled: rawSettings.defaultDispatchEnabled === true,
+      defaultProjectEnabled: rawSettings.defaultProjectEnabled === true,
       defaultSpecEnabled: rawSettings.defaultSpecEnabled === true,
       defaultExternalSessionVisible: rawSettings.defaultExternalSessionVisible === true,
       autoCheckUpdates: rawSettings.autoCheckUpdates !== false,
@@ -73,6 +74,8 @@ export function createCatalogSettingsModule(ctx) {
       presetRevision: settings.presetRevision,
       projectConfig: {
         workspace: resolvedWorkspace || null, projectKey: key, rosterSource: resolvedWorkspace ? source : "unbound",
+        enabled: Boolean(resolvedWorkspace && ctx.db.isProjectEnabled(resolvedWorkspace, global)),
+        enabledCustomized: Boolean(resolvedWorkspace && typeof global.projectProfiles?.[key]?.enabled === "boolean"),
         rosterCustomized: customized, rosterRevision, specEnabled: Boolean(resolvedWorkspace && ctx.db.isProjectSpecEnabled(resolvedWorkspace, global)),
         specCustomized: Boolean(resolvedWorkspace && global.projectProfiles?.[key]?.spec),
         externalSessionMode,
@@ -473,7 +476,9 @@ export function createCatalogSettingsModule(ctx) {
     let workspace = "";
     if (needsExplicitRoot) {
       const explicit = ctx.scopePolicy.explicitExecutionRoot(safePatch);
-      if (safePatch.action && !explicit) throw Object.assign(new Error("需要提供有效的项目目录"), { code: "CWD_REJECTED" });
+      if ((safePatch.action || typeof safePatch.projectEnabled === "boolean") && !explicit) {
+        ctx.scopePolicy.assertUsableRoot(undefined, "workspace");
+      }
       workspace = await ctx.scopePolicy.resolveConfigWorkspace(safePatch);
     } else {
       const hasRawWorkspace = safePatch.workspace !== undefined || safePatch.cwd !== undefined;

@@ -5,7 +5,7 @@
 import { deriveInteractionMode, normalizePermissionForProvider } from './permissions.js';
 import { escapeHtml, formatCompactNumber, formatExactNumber } from './format.js';
 import { setText } from './dom-guards.js';
-import { MEMBER_GROUPS, ORCHESTRATION_MODE_META, STATUS_LABELS, activeGroupMembers, applyThreadToComposerConfig, currentOrchestrationMode, getEffectiveConversationId, getEffectiveCwd, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isModeStageEnabled, isStatusActive, modeRosterSummary, normalizeModeId, normalizeStatus, orchestrationModeMeta, recomputeScopedStats, state } from './state.js';
+import { MEMBER_GROUPS, ORCHESTRATION_MODE_META, STATUS_LABELS, activeGroupMembers, applyThreadToComposerConfig, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, getEffectiveConversationId, getEffectiveCwd, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isModeStageEnabled, isProjectEnabled, isStatusActive, modeRosterSummary, normalizeModeId, normalizeProjectConfig, normalizeStatus, orchestrationModeMeta, recomputeScopedStats, state } from './state.js';
 import { scheduleRender } from './render.js';
 import { describeRpcError, isEmbeddedHost, rpcCall, showToast } from './net.js';
 import { normalizeQueueItem, normalizeThread, normalizeTurnItem, presetDispatchRoute, shortMemberName, threadCancelCapability } from './normalize.js';
@@ -32,7 +32,7 @@ export function focusThreadInComposer(threadId, openPopover = false) {
  * 切换当前对话编排模式：乐观更新胶囊 → setConversationPolicy → 失败回滚并 Toast。
  * 切向 direct 为急刹车（冻结待出队队列）；cancelRunning 仅由「中断在途任务」显式传入。
  */
-export async function handleSetOrchestrationMode(nextMode, { cancelRunning = false } = {}) {
+export async function handleSetOrchestrationMode(nextMode, { cancelRunning = false, projectEnabled } = {}) {
   const convId = getEffectiveConversationId();
   if (state.conversationUnbound || (!convId && !isEmbeddedHost())) {
     showToast(`尚未选择对话，无法切换编排模式：${UNBOUND_CONVERSATION_HINT}`, 'error');
@@ -44,6 +44,9 @@ export async function handleSetOrchestrationMode(nextMode, { cancelRunning = fal
   }
   const mode = normalizeModeId(nextMode);
   const prevPolicy = { ...state.conversationPolicy };
+  const epoch = state.conversationEpoch;
+  const workspace = getEffectiveCwd() || currentProjectWorkspace() || '';
+  const shouldEnableProject = typeof projectEnabled === 'boolean' ? projectEnabled : (!isProjectEnabled() && Boolean(workspace) ? true : undefined);
   const meta = orchestrationModeMeta(mode);
   state.modeSwitching = mode;
   scheduleRender();
@@ -53,22 +56,39 @@ export async function handleSetOrchestrationMode(nextMode, { cancelRunning = fal
     const lockRev = Number.isInteger(rev) && rev >= 0 ? rev : undefined;
     const res = await rpcCall('setConversationPolicy', {
       conversationId: convId,
-      workspace: getEffectiveCwd() || undefined,
+      workspace: workspace || undefined,
       orchestrationMode: mode,
+      ...(typeof shouldEnableProject === 'boolean' ? { projectEnabled: shouldEnableProject } : {}),
       expectedPolicyRevision: lockRev,
       cancelRunning: Boolean(cancelRunning),
     });
-    if (convId !== getEffectiveConversationId()) return false;
+    if (epoch !== state.conversationEpoch || convId !== getEffectiveConversationId() || workspace !== currentProjectWorkspace()) return false;
     state.modeSwitching = null;
+    if (res?.projectConfig) {
+      state.projectConfig = normalizeProjectConfig(res.projectConfig);
+    } else if (shouldEnableProject === true && state.projectConfig) {
+      state.projectConfig = { ...state.projectConfig, enabled: true, enabledCustomized: true };
+    }
     if (res?.conversationPolicy) {
-      applyConversationPolicyPayload({ orchestrationMode: mode, ...res.conversationPolicy });
+      applyConversationPolicyPayload({
+        orchestrationMode: mode,
+        ...(shouldEnableProject === true ? { projectEnabled: true, nativePassthrough: false } : {}),
+        ...res.conversationPolicy,
+      });
     } else {
-      applyConversationPolicyPayload({ ...prevPolicy, orchestrationMode: mode, source: 'explicit' });
+      applyConversationPolicyPayload({
+        ...prevPolicy,
+        orchestrationMode: mode,
+        ...(shouldEnableProject === true ? { projectEnabled: true, nativePassthrough: false } : {}),
+        source: 'explicit',
+      });
     }
     if (res?.activeMode && typeof res.activeMode === 'object') applyActiveModePayload(res.activeMode);
     if (cancelRunning && res?.cancelledCount) {
       await refreshThreadsList();
       showToast(`⏸ 已切为直出模式并中断 ${res.cancelledCount} 项在途子任务`, 'success');
+    } else if (shouldEnableProject === true) {
+      showToast(`已开启本项目接管并切为「${meta.name}」`, 'success');
     } else if (mode === 'direct') {
       showToast('⏸ 已切为直出模式：主会话独立作答，子 Agent 派发已关闭、待出队队列已冻结', 'success');
     } else {
@@ -79,12 +99,61 @@ export async function handleSetOrchestrationMode(nextMode, { cancelRunning = fal
   } catch (err) {
     if (convId === getEffectiveConversationId()) {
       state.modeSwitching = null;
-      state.conversationPolicy = prevPolicy;
       if (err?.code === 'POLICY_REVISION_CONFLICT') void loadBootstrap().catch(() => {});
     }
     scheduleRender();
     showToast(describeRpcError(err), 'error');
     return false;
+  }
+}
+
+/** 一键开启或停用当前项目的 AgentTower 接管（停用即恢复纯原生透传，零注入、不建目录）。 */
+export async function handleSetProjectEnabled(enabled, { cancelRunning = false } = {}) {
+  const workspace = getEffectiveCwd() || currentProjectWorkspace() || '';
+  if (!workspace || state.conversationUnbound) {
+    showToast('当前尚未绑定项目目录，请在项目根目录打开面板后重试', 'error');
+    return false;
+  }
+  if (typeof state.projectEnabledSaving === 'boolean') return false;
+  const next = Boolean(enabled);
+  const convId = getEffectiveConversationId();
+  const prevPolicy = { ...state.conversationPolicy };
+  const epoch = state.conversationEpoch;
+  state.projectEnabledSaving = next;
+  scheduleRender();
+  try {
+    const res = await rpcCall('setConversationPolicy', {
+      conversationId: convId || undefined,
+      workspace,
+      projectEnabled: next,
+      ...(cancelRunning ? { cancelRunning: true } : {}),
+    });
+    if (epoch !== state.conversationEpoch || convId !== getEffectiveConversationId() || workspace !== currentProjectWorkspace()) return false;
+    if (res?.projectConfig) {
+      state.projectConfig = normalizeProjectConfig(res.projectConfig);
+    } else {
+      const curCfg = currentProjectConfig() || normalizeProjectConfig({ workspace, rosterSource: 'global_template', rosterRevision: 0 });
+      if (curCfg) state.projectConfig = { ...curCfg, enabled: next, enabledCustomized: true };
+    }
+    if (res?.conversationPolicy) {
+      applyConversationPolicyPayload({ projectEnabled: next, nativePassthrough: !next, ...res.conversationPolicy });
+    } else {
+      applyConversationPolicyPayload({ ...prevPolicy, projectEnabled: next, nativePassthrough: !next });
+    }
+    if (res?.activeMode && typeof res.activeMode === 'object') applyActiveModePayload(res.activeMode);
+    showToast(
+      next
+        ? '已开启本项目 AgentTower 接管（可在顶栏切换直出 / 简单 / 复杂模式）'
+        : '已停用本项目接管，恢复 🍃 纯原生透传（零注入、放行宿主原生子 Agent）',
+      'success'
+    );
+    return true;
+  } catch (err) {
+    showToast(describeRpcError(err), 'error');
+    return false;
+  } finally {
+    state.projectEnabledSaving = null;
+    scheduleRender();
   }
 }
 
@@ -504,6 +573,7 @@ export function renderHeaderAndTitleBar() {
   const dispToggleIco = document.getElementById('conv-dispatch-icon');
   const dispToggleTxt = document.getElementById('conv-dispatch-text');
   const dispEnabled = isConversationDispatchEnabled();
+  const projEnabled = isProjectEnabled();
   const mode = currentOrchestrationMode();
   const modeMeta = orchestrationModeMeta(mode);
   if (dispToggleBtn && dispToggleIco && dispToggleTxt && state.conversationUnbound) {
@@ -518,6 +588,17 @@ export function renderHeaderAndTitleBar() {
     if (dispToggleBtn.dataset.longLabel !== '未选对话▾') dispToggleBtn.dataset.longLabel = '未选对话▾';
     dispToggleBtn.title = '尚未选择对话：请先在顶栏下拉框选择要查看的对话，或从 IDE 插件侧栏复制链接';
     dispToggleBtn.setAttribute('aria-label', '尚未选择对话，请先在顶栏下拉框选择要查看的对话');
+  } else if (dispToggleBtn && dispToggleIco && dispToggleTxt && !projEnabled) {
+    dispToggleBtn.removeAttribute('aria-disabled');
+    const cls = `hdr-chip-btn mode-pill mode-passthrough dispatch-off${state.modeSwitching ? ' is-switching' : ''}`;
+    if (dispToggleBtn.className !== cls) dispToggleBtn.className = cls;
+    dispToggleBtn.dataset.mode = 'passthrough';
+    dispToggleBtn.setAttribute('aria-expanded', String(state.modePopoverOpen));
+    setText('conv-dispatch-icon', '🍃');
+    setText('conv-dispatch-text', '原生▾');
+    if (dispToggleBtn.dataset.longLabel !== '原生透传▾') dispToggleBtn.dataset.longLabel = '原生透传▾';
+    dispToggleBtn.title = '当前项目处于纯原生透传模式（未启用 AgentTower 接管：不注入、不建目录、放行宿主全部原生子 Agent）· 点击开启接管或切换模式';
+    dispToggleBtn.setAttribute('aria-label', '当前项目处于纯原生透传模式，点击开启接管或切换模式');
   } else if (dispToggleBtn && dispToggleIco && dispToggleTxt) {
     dispToggleBtn.removeAttribute('aria-disabled');
     // 胶囊：「⚡ 直出▾ / 简单▾ / 复杂▾」，窄栏宽度 ≤ 96px；宽屏（≥ 1024px）改显完整名「简单模式▾ / 复杂自定义▾」；dispatch-on/off 兼容旧选择器
@@ -622,12 +703,20 @@ export function renderModePopover() {
     if (!pop.hidden) pop.hidden = true;
     return;
   }
+  const projEnabled = isProjectEnabled();
+  const hasWorkspace = Boolean(getEffectiveCwd() || currentProjectWorkspace());
   const mode = currentOrchestrationMode();
   const options = [...ORCHESTRATION_MODE_META];
   if (!options.some((m) => m.id === mode)) options.push(orchestrationModeMeta(mode));
   const defaultMeta = orchestrationModeMeta(state.defaultOrchestrationMode);
-  pop.innerHTML = `${options.map((m) => {
-    const on = m.id === mode;
+  const passthroughTop = !projEnabled
+    ? `<div class="mode-pop-row is-selected" role="none"><button type="button" role="menuitemradio" aria-checked="true" class="mode-pop-item mode-passthrough is-selected" data-project-passthrough="keep" tabindex="-1"><span class="mode-pop-radio" aria-hidden="true"></span><span class="mode-pop-main"><span class="mode-pop-name">纯原生透传（本项目未接管）</span><span class="mode-pop-desc">零注入 · 放行宿主原生子 Agent</span></span></button></div><div class="mode-pop-sep" role="separator"></div>`
+    : '';
+  const disableProjectBtn = projEnabled && hasWorkspace
+    ? `<div class="mode-pop-sep" role="separator"></div><button type="button" role="menuitem" class="mode-pop-foot" data-project-passthrough="disable" tabindex="-1">🍃 停用本项目接管（恢复纯原生透传）</button>`
+    : '';
+  pop.innerHTML = `${passthroughTop}${options.map((m) => {
+    const on = projEnabled && m.id === mode;
     const summary = modeRosterSummary(m.id);
     const item = `<button type="button" role="menuitemradio" aria-checked="${on}" class="mode-pop-item ${escapeHtml(m.cls.split(' ')[0])}${on ? ' is-selected' : ''}" data-mode-option="${escapeHtml(m.id)}" tabindex="-1">
         <span class="mode-pop-radio" aria-hidden="true"></span>
@@ -636,7 +725,7 @@ export function renderModePopover() {
     // 非直出模式附「配置阵容 →」快捷入口（独立 menuitem，不嵌套在单选项按钮内）
     const roster = m.id === 'direct' ? '' : `<button type="button" role="menuitem" class="mode-pop-roster-link" data-mode-goto-roster="${escapeHtml(m.id)}" tabindex="-1" aria-label="${escapeHtml(`配置${m.name}阵容`)}">配置阵容 →</button>`;
     return `<div class="mode-pop-row${on ? ' is-selected' : ''}" role="none">${item}${roster}</div>`;
-  }).join('')}<div class="mode-pop-sep" role="separator"></div><button type="button" role="menuitem" class="mode-pop-foot" data-mode-goto-config tabindex="-1">⚙ 新对话默认：${escapeHtml(defaultMeta.short)}（去配置）</button>`;
+  }).join('')}${disableProjectBtn}<div class="mode-pop-sep" role="separator"></div><button type="button" role="menuitem" class="mode-pop-foot" data-mode-goto-config tabindex="-1">⚙ 新对话默认：${escapeHtml(defaultMeta.short)}（去配置）</button>`;
   pop.hidden = false;
   positionModePopover();
 }
@@ -719,6 +808,21 @@ export function renderDispatchPausedStrip() {
     return;
   }
   strip.classList.remove('is-unbound');
+  if (!isProjectEnabled()) {
+    strip.hidden = false;
+    strip.classList.remove('is-frozen');
+    strip.classList.add('is-passthrough');
+    strip.innerHTML = `
+      <div class="dispatch-paused-msg">
+        <strong>当前项目处于 🍃 纯原生透传模式（未启用 AgentTower 接管，宿主内置子 Agent 全部原样可用）</strong>
+      </div>
+      <div class="dispatch-paused-actions">
+        <button type="button" class="ghost-xs-btn is-accent" data-project-passthrough="enable">开启接管</button>
+      </div>
+    `;
+    return;
+  }
+  strip.classList.remove('is-passthrough');
   if (isConversationDispatchEnabled()) {
     strip.hidden = true;
     strip.innerHTML = '';

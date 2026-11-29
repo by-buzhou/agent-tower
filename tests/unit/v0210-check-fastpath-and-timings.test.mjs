@@ -130,13 +130,13 @@ test("C07/C11 评审快照不污染原任务，默认新会话、显式续聊、
     assert.equal(tower.db.listTurnItems({ threadId: first.threadId, runId: first.runId }).find(item => item.type === "user_message").text, "review this");
     assert.deepEqual(tower.db.getRun(first.runId).meta.reviewSpec.changedPaths.filter(file => file.startsWith("src/")),
       ["src/base.mjs", "src/staged.mjs", "src/untracked.mjs"]);
-    assert.equal(first.finalReport.length, 8000);
+    assert.equal(first.finalReport.length, 4000);
     assert.equal(first.finalReportTruncated, true);
     assert.equal(first.finalReportTotalLength, longReport.length);
     assert.ok(first.itemId);
-    const page = await tower.readThread({ threadId: first.threadId, itemId: first.itemId, textOffset: 8000 });
+    assert.equal(first.nextTextOffset, 4000);
+    const page = await tower.readThread({ threadId: first.threadId, itemId: first.itemId, textOffset: first.nextTextOffset });
     assert.equal(first.finalReport + page.item.text, longReport);
-    assert.equal(first.nextTextOffset, 8000);
 
     const second = await tower.runCodeReview({ cwd, conversationId: "review-root", readOnly: true, prompt: "fresh review", wait: true });
     assert.equal(second.threadId, first.threadId);
@@ -188,6 +188,8 @@ test("C07/C11 评审快照不污染原任务，默认新会话、显式续聊、
     const native = await tower.runCodeReview({ cwd, conversationId: "review-native", readOnly: true, reviewMode: "ephemeral", wait: true });
     assert.match(nativePrompt, /<agent_tower_review_files>/);
     assert.equal(native.reviewText, longReport);
+    assert.equal(native.finalReport.length, 4000);
+    assert.equal(native.nextTextOffset, 4000);
     assert.ok(native.itemId);
     const rest = await tower.readThread({ threadId: native.threadId, itemId: native.itemId, textOffset: native.nextTextOffset });
     assert.equal(native.finalReport + rest.item.text, longReport);
@@ -221,12 +223,15 @@ test("C08 Hook 仅离线懒加载，未核验 healthz 前绝不发送 Daemon 令
       host: "127.0.0.1", port: server.address().port, token: "must-not-leak", pid: process.pid, startedAt: 1,
     }));
     const before = fs.readdirSync(control).sort();
-    const decision = await runNode([hookPath], JSON.stringify({
+    const invoke = () => runNode([hookPath], JSON.stringify({
       conversationId: "offline-direct", workspacePaths: [dir], cwd: dir, toolCall: { name: "invoke_subagent" },
     }), { ...process.env, AGENT_TOWER_DATA_DIR: control, AGENT_TOWER_TEST_ROOT: runsRoot() });
-    assert.equal(decision.decision, "deny");
+    assert.equal((await invoke()).decision, "allow");
     assert.deepEqual(observed, [["/healthz", undefined]]);
     assert.deepEqual(fs.readdirSync(control).sort(), before);
+    write(control, "global-settings.json", JSON.stringify({ defaultProjectEnabled: true }));
+    assert.equal((await invoke()).decision, "deny");
+    assert.deepEqual(observed, [["/healthz", undefined], ["/healthz", undefined]]);
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

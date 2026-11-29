@@ -59,15 +59,17 @@ test("v0.3.3 静态契约：双顶层配置 3+4 子页面、面板归属、零 t
   const cache = paneIn(viewSettings, "cache", []);
   const cacheOrder = ["conv-dispatch-section", "runtime-cache-section"].map((id) => cache.indexOf(`id="${id}"`));
   assert.ok(cacheOrder.every((v, i) => v > 0 && (i === 0 || v > cacheOrder[i - 1])), "会话与缓存：当前对话派发 → 运行缓存");
-  for (const id of ["btn-settings-toggle-dispatch", "settings-conv-dispatch-badge", "runtime-cache-summary", "btn-refresh-runtime-cache", "btn-clean-runtime-cache", "runtime-cache-protected-hint"]) {
+  for (const id of ["btn-project-enabled", "project-enabled-badge", "btn-settings-toggle-dispatch", "settings-conv-dispatch-badge", "runtime-cache-summary", "btn-refresh-runtime-cache", "btn-clean-runtime-cache", "runtime-cache-protected-hint"]) {
     assert.ok(cache.includes(`id="${id}"`), `cache 缺少 #${id}`);
   }
 
   const general = paneIn(viewGlobal, "general", ["global-roles", "extensions", "catalog"]);
-  for (const id of ["dispatch-default-policy-card", "default-dispatch-seg", "sel-default-dispatch-mode", "btn-default-spec-enabled", "default-spec-save-status",
+  for (const id of ["dispatch-default-policy-card", "default-dispatch-seg", "sel-default-dispatch-mode", "btn-default-project-enabled", "default-project-save-status", "btn-default-spec-enabled", "default-spec-save-status",
     "theme-mode-section", "theme-mode-seg", "plugin-spec-template-section", "plugin-spec-template-summary", "settings-about-version", "studio-build-tag"]) {
     assert.ok(general.includes(`id="${id}"`), `general 缺少 #${id}`);
   }
+  assert.match(general, /id="btn-default-project-enabled" class="set-switch" role="switch" aria-checked="false"/, "新项目默认接管出厂关闭");
+  assert.match(general, /新项目默认启用 AgentTower 接管/);
   assert.match(general, /id="btn-default-spec-enabled" class="set-switch" role="switch" aria-checked="false"/, "新项目默认 Spec 出厂关闭");
   assert.match(general, /新项目默认开启项目规范（Spec）/);
   assert.match(project, /id="project-specs-disabled-banner" role="status" hidden>[^<]*零读写 \.agent-tower\/spec\/[^<]*不干扰项目自有规则体系/, "停用说明横幅");
@@ -106,7 +108,8 @@ test("v0.3.3 静态契约：双顶层配置 3+4 子页面、面板归属、零 t
   assert.doesNotThrow(() => new Script(bundle));
   assert.equal(bundle.match(/^\/\/ ui\/[a-z0-9-]+\.js$/gm)?.length, 23);
   for (const name of ["setSettingsScope", "setSettingsPane", "renderSettingsView", "toggleProjectSpecEnabled", "handleArchiveProjectSpecs", "handleRestoreProjectSpecs",
-    "toggleDefaultSpecEnabled", "switchPresetProject", "editGlobalRolePreset", "saveAllGlobalRolePresets", "mergeRemoteGlobalTemplate"]) {
+    "toggleDefaultSpecEnabled", "toggleDefaultProjectEnabled", "toggleProjectEnabled", "handleSetProjectEnabled", "isProjectEnabled",
+    "switchPresetProject", "editGlobalRolePreset", "saveAllGlobalRolePresets", "mergeRemoteGlobalTemplate"]) {
     assert.ok(bundle.includes(`function ${name}(`), `${name} 未拼入单文件 IIFE`);
   }
   // 新增 / 修改样式只引用内部 --sw-* / --r-* / --text-* 变量
@@ -141,6 +144,7 @@ function makeEl(id = "", dataset = {}) {
     classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c), toggle: (c, on = !classes.has(c)) => (on ? classes.add(c) : classes.delete(c), on) },
     setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k] ?? null; }, removeAttribute(k) { delete this.attrs[k]; },
     contains: () => false, querySelector: () => null, querySelectorAll: () => [], closest: () => null, appendChild() {}, remove() {}, scrollIntoView() {},
+    getBoundingClientRect: () => ({ top: 0, left: 0, bottom: 40, right: 360, width: 80, height: 28 }),
   };
 }
 const els = new Map();
@@ -166,6 +170,8 @@ globalThis.document = {
   createElement: () => ({ className: "", textContent: "", remove() {} }),
 };
 globalThis.window = {
+  innerWidth: 900,
+  innerHeight: 700,
   sidecar: {
     conversationId: "conv-v030",
     fetch: async (_url, init) => {
@@ -216,8 +222,26 @@ function resetAll(workspace = A) {
   state.workspace = workspace;
   state.projectConfig = null;
   state.globalTemplate = null;
+  state.defaultProjectEnabled = false;
+  state.defaultProjectSaving = null;
+  state.projectEnabledSaving = null;
   state.defaultSpecEnabled = false;
   state.defaultSpecSaving = null;
+  state.conversationPolicy = {
+    conversationId: "conv-v030",
+    rootConversationId: "conv-v030",
+    orchestrationMode: "direct",
+    dispatchEnabled: false,
+    projectEnabled: undefined,
+    nativePassthrough: false,
+    defaultOrchestrationMode: "direct",
+    defaultDispatchEnabled: false,
+    policyRevision: 0,
+    source: "default",
+    runningCount: 0,
+    queuedCount: 0,
+    updatedAt: null,
+  };
   state.providers = N.normalizeProvidersCatalog(S.FALLBACK_PROVIDERS, false, []);
   state.threadsMap.clear();
   Object.assign(state.projectSpecs, { loading: false, initializing: false, loadedForWorkspace: "", data: null, error: "", openKey: "", bodies: {} });
@@ -721,4 +745,136 @@ test("顶栏左上角双层标题：主显项目名、次显真实会话标题�
   COMP.renderHeaderAndTitleBar();
   assert.equal(els.get("swarm-title").textContent, "未选择对话");
   assert.deepEqual([els.get("swarm-subtitle").textContent, els.get("swarm-subtitle").hidden], ["", true]);
+});
+
+test("按项目接管开关、纯原生透传胶囊/浮层/横幅、事件同步与 AGENTS.md 规则门禁", async () => {
+  resetAll();
+  // 1. 向后兼容：旧 Mock 未下发 enabled / projectEnabled 时默认视为已接管
+  state.projectConfig = S.normalizeProjectConfig(cfgOf(A));
+  assert.equal(S.isProjectEnabled(), true);
+
+  // 2. 显式 enabled=false 进入纯原生透传态
+  state.projectConfig = S.normalizeProjectConfig(cfgOf(A, { enabled: false, enabledCustomized: false }));
+  assert.equal(S.isProjectEnabled(), false);
+  assert.equal(ST.isConversationDispatchEnabled(), false);
+
+  state.modePopoverOpen = true;
+  COMP.renderHeaderAndTitleBar();
+  COMP.renderDispatchPausedStrip();
+  const pill = els.get("btn-conv-dispatch-toggle");
+  assert.equal(pill.dataset.mode, "passthrough");
+  assert.match(pill.className, /mode-passthrough/);
+  assert.match(pill.className, /dispatch-off/);
+  assert.equal(els.get("conv-dispatch-icon").textContent, "🍃");
+  assert.equal(els.get("conv-dispatch-text").textContent, "原生▾");
+  assert.equal(pill.dataset.longLabel, "原生透传▾");
+
+  const pop = els.get("conv-mode-popover");
+  assert.match(pop.innerHTML, /纯原生透传（本项目未接管）/);
+  assert.match(pop.innerHTML, /data-mode-option="direct"/);
+  assert.match(pop.innerHTML, /data-mode-option="relay"/);
+  assert.match(pop.innerHTML, /data-mode-option="complex"/);
+  assert.doesNotMatch(pop.innerHTML, /data-project-passthrough="disable"/);
+
+  const strip = els.get("dispatch-paused-strip");
+  assert.equal(strip.hidden, false);
+  assert.match(strip.innerHTML, /纯原生透传模式/);
+  assert.match(strip.innerHTML, /data-project-passthrough="enable"/);
+
+  // 3. 项目配置「会话与缓存」在未接管时禁用对话派发开关并展示提示
+  C.setSettingsPane("cache");
+  C.renderSettingsView();
+  assert.equal(els.get("btn-project-enabled").attrs["aria-checked"], "false");
+  assert.equal(els.get("project-enabled-badge").textContent, "未启用 · 原生透传");
+  assert.equal(els.get("btn-settings-toggle-dispatch").disabled, true);
+  assert.equal(els.get("settings-conv-dispatch-badge").textContent, "原生透传 · 未接管");
+
+  // 4. 从浮层点击某模式一键开启接管 + 切模式
+  rpcLog.length = 0;
+  rpcHandler = (method, params) => {
+    if (method === "setConversationPolicy") {
+      return {
+        ok: true,
+        projectConfig: cfgOf(A, { enabled: params.projectEnabled !== false, enabledCustomized: true }),
+        conversationPolicy: {
+          conversationId: "conv-v030",
+          rootConversationId: "conv-v030",
+          orchestrationMode: params.orchestrationMode || "relay",
+          dispatchEnabled: (params.orchestrationMode || "relay") !== "direct",
+          projectEnabled: params.projectEnabled !== false,
+          nativePassthrough: params.projectEnabled === false,
+          policyRevision: 2,
+          source: "explicit",
+        },
+      };
+    }
+    return { ok: true };
+  };
+  assert.equal(await COMP.handleSetOrchestrationMode("relay"), true);
+  assert.equal(rpcLog[0].method, "setConversationPolicy");
+  assert.equal(rpcLog[0].params.projectEnabled, true);
+  assert.equal(rpcLog[0].params.workspace, A);
+  assert.equal(S.isProjectEnabled(), true);
+  assert.equal(ST.isConversationDispatchEnabled(), true);
+
+  // 接管后浮层底部展示停用快捷项
+  state.modePopoverOpen = true;
+  COMP.renderModePopover();
+  assert.match(els.get("conv-mode-popover").innerHTML, /data-project-passthrough="disable"/);
+
+  // 5. 快捷停用接管 -> 恢复纯原生透传
+  rpcLog.length = 0;
+  assert.equal(await COMP.handleSetProjectEnabled(false), true);
+  assert.equal(rpcLog[0].method, "setConversationPolicy");
+  assert.equal(rpcLog[0].params.projectEnabled, false);
+  assert.equal(S.isProjectEnabled(), false);
+
+  // 6. 项目配置开关与全局默认接管开关走 saveSettings
+  rpcLog.length = 0;
+  rpcHandler = (method, params) => {
+    if (method === "saveSettings" && params.scope === "project") {
+      return { ok: true, projectConfig: cfgOf(A, { enabled: params.projectEnabled, enabledCustomized: true }) };
+    }
+    if (method === "saveSettings" && params.scope === "global") {
+      return { ok: true, settings: { defaultProjectEnabled: params.defaultProjectEnabled } };
+    }
+    return { ok: true };
+  };
+  assert.equal(await C.toggleProjectEnabled(), true);
+  assert.deepEqual([saves().at(-1).scope, saves().at(-1).workspace, saves().at(-1).projectEnabled], ["project", A, true]);
+  assert.equal(S.isProjectEnabled(), true);
+
+  assert.equal(await C.toggleDefaultProjectEnabled(), true);
+  assert.deepEqual([saves().at(-1).scope, saves().at(-1).defaultProjectEnabled], ["global", true]);
+  assert.equal(state.defaultProjectEnabled, true);
+  assert.equal(els.get("btn-default-project-enabled").attrs["aria-checked"], "true");
+
+  // 7. 实时事件同步 settings_updated / project_config_updated / conversation_policy_updated
+  ST.ingestStreamPayload({ type: "settings_updated", settings: { defaultProjectEnabled: false } });
+  assert.equal(state.defaultProjectEnabled, false);
+  ST.ingestStreamPayload({ type: "project_config_updated", workspace: A, projectKey: "f:/proj-a", projectConfig: cfgOf(A, { enabled: false, enabledCustomized: true }) });
+  assert.equal(S.isProjectEnabled(), false);
+  assert.equal(state.conversationPolicy.projectEnabled, false);
+  ST.applyConversationPolicyPayload({ orchestrationMode: "relay", dispatchEnabled: false, projectEnabled: false });
+  assert.equal(state.conversationPolicy.dispatchEnabled, false);
+  ST.ingestStreamPayload({ type: "conversation_policy_updated", rootConversationId: "conv-v030", conversationPolicy: { rootConversationId: "conv-v030", orchestrationMode: "relay", projectEnabled: true, nativePassthrough: false, policyRevision: 3, source: "explicit" } });
+  assert.equal(S.isProjectEnabled(), true);
+  assert.equal(state.projectConfig.enabled, true);
+
+  // 8. rules/AGENTS.md 第 0 条原生透传 + 内置子 Agent 放行与 <= 2300 B 门禁
+  const agentsDoc = fs.readFileSync(path.join(repoRoot, "rules", "AGENTS.md"), "utf8");
+  assert.ok(Buffer.byteLength(agentsDoc) <= 2300, `rules/AGENTS.md 超过 2300 B（当前 ${Buffer.byteLength(agentsDoc)} B）`);
+  assert.match(agentsDoc, /project_disabled/);
+  assert.match(agentsDoc, /browser.*research.*image-generator.*firestore-rules-author/);
+
+  let release;
+  rpcHandler = () => new Promise(resolve => { release = resolve; });
+  const saving = C.toggleProjectEnabled();
+  await flush();
+  state.workspace = B;
+  state.projectConfig = S.normalizeProjectConfig(cfgOf(B, { enabled: true }));
+  release({ ok: true, projectConfig: cfgOf(A, { enabled: false }) });
+  await saving;
+  assert.equal(S.currentProjectConfig().workspace, B);
+  assert.equal(S.isProjectEnabled(), true);
 });

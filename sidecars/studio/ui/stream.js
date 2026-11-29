@@ -2,13 +2,55 @@
  * AgentTower Studio — Bootstrap、SSE / 轮询实时流与会话切换清理 (`ui/stream.js`)
  * 非重叠轮询 + SSE 断线重连；ingestStreamPayload / applySingleEvent 为实时事件唯一入口。
  */
-import { normalizeProjectPath, projectPathKey } from './format.js';
-import { applySpecCurationPayload, currentOrchestrationMode, currentProjectConfig, currentProjectKey, emptySpecCuration, getEffectiveConversationId, getHostConversationId, getScopedThreads, isConversationCollaborationEmpty, isStatusActive, isStatusPendingIntervention, normalizeModeId, normalizeStatus, recomputeScopedStats, resetBoardWindowState, state, syncActiveTargetThread } from './state.js';
+import { fileUriToPath, isWorktreeOrTempPath, normalizeProjectPath, projectPathKey } from './format.js';
+import { applySpecCurationPayload, currentOrchestrationMode, currentProjectConfig, currentProjectKey, emptySpecCuration, getEffectiveConversationId, getHostConversationId, getScopedThreads, isConversationCollaborationEmpty, isProjectEnabled, isStatusActive, isStatusPendingIntervention, normalizeModeId, normalizeProjectConfig, normalizeStatus, recomputeScopedStats, resetBoardWindowState, state, syncActiveTargetThread } from './state.js';
 import { resetBoardFollow, scheduleRender } from './render.js';
 import { checkAssetUpdate, httpGetJson, isEmbeddedHost, rpcCall, showToast } from './net.js';
 import { applySessionAndUpdatePayload, normalizeBoardMessage, normalizeCollaborationEdge, normalizeExtensionList, normalizeProvidersCatalog, normalizeQueueItem, normalizeRuntimeRequest, normalizeThread, normalizeTurnItem, normalizeWorktree, upsertLocalThread } from './normalize.js';
 import { applyActiveModePayload, mergeRemotePresets, syncCurrentProjectSpecFromGlobal } from './presets.js';
 import { syncComposerSelects } from './options.js';
+
+function pickFirstHostWorkspace(uris) {
+  if (!Array.isArray(uris)) return '';
+  for (const uri of uris) {
+    const resolved = normalizeProjectPath(fileUriToPath(uri));
+    if (resolved && !isWorktreeOrTempPath(resolved)) return resolved;
+  }
+  return '';
+}
+
+let hostWorkspaceSeq = 0;
+
+export function applyHostWorkspaceChange(uris) {
+  hostWorkspaceSeq++;
+  const workspace = pickFirstHostWorkspace(uris);
+  if (workspace === state.workspace) return;
+  state.workspace = workspace;
+  void loadBootstrap().catch(() => {});
+}
+
+export async function resolveEmbeddedHostWorkspace() {
+  if (typeof window === 'undefined' || !window.sidecar?.getWorkspaceUris) return state.workspace;
+  const seq = ++hostWorkspaceSeq;
+  const epoch = state.conversationEpoch;
+  const convId = getHostConversationId();
+  let timedOut = false;
+  let timer;
+  const query = Promise.resolve().then(() => window.sidecar.getWorkspaceUris()).then(uris => {
+    if (seq !== hostWorkspaceSeq || epoch !== state.conversationEpoch || convId !== getHostConversationId()) return;
+    const workspace = pickFirstHostWorkspace(uris);
+    if (workspace && workspace !== state.workspace) {
+      state.workspace = workspace;
+      if (timedOut) void loadBootstrap().catch(() => {});
+    }
+  }).catch(() => {});
+  try {
+    await Promise.race([query, new Promise(resolve => {
+      timer = setTimeout(() => { timedOut = true; resolve(); }, 800);
+    })]);
+  } finally { clearTimeout(timer); }
+  return state.workspace;
+}
 
 export async function loadBootstrap() {
   const convId = getEffectiveConversationId();
@@ -20,9 +62,12 @@ export async function loadBootstrap() {
     state.activeConversationId = convId;
   }
   const reqSeq = ++state.bootstrapSeq;
+  const workspaceParam = isEmbeddedHost()
+    ? (state.workspace || undefined)
+    : (!convId && state.workspace ? state.workspace : undefined);
   const task = httpGetJson('api/bootstrap', {
     conversationId: convId || undefined,
-    workspace: !convId && state.workspace ? state.workspace : undefined,
+    workspace: workspaceParam,
   }, { timeoutMs: 8000 });
   state.bootstrapPromise = task;
   state.bootstrapInFlight = true;
@@ -84,8 +129,13 @@ function applyBootstrapSnapshot(data, { requestConvId = getEffectiveConversation
   if (bound) {
     state.conversationUnbound = false;
     if (!state.activeConversationId && snapRoot) state.activeConversationId = snapRoot;
-    if (Object.hasOwn(data, 'workspace') && (!isEmbeddedHost() || !state.workspace)) {
-      state.workspace = normalizeProjectPath(data.workspace || '');
+    if (Object.hasOwn(data, 'workspace')) {
+      const nextWs = normalizeProjectPath(data.workspace || '');
+      if (!isEmbeddedHost()) {
+        state.workspace = nextWs;
+      } else if (nextWs && !isWorktreeOrTempPath(nextWs)) {
+        state.workspace = nextWs;
+      }
     }
     if (snapRoot) state.rootConversationId = snapRoot;
     if (typeof data.projectName === 'string' || data.projectName === null) state.projectName = data.projectName?.trim() || '';
@@ -122,6 +172,10 @@ function applyBootstrapSnapshot(data, { requestConvId = getEffectiveConversation
 
   // 串台快照（其他根会话）只吸收全局摘要，绝不切换 / 覆盖当前项目阵容
   mergeRemotePresets(data, { skipRoster: Boolean(foreignSnapshot) });
+  if (bound && typeof data.projectConfig?.enabled === 'boolean' && typeof data.conversationPolicy?.projectEnabled !== 'boolean') {
+    state.conversationPolicy.projectEnabled = data.projectConfig.enabled;
+    state.conversationPolicy.nativePassthrough = !data.projectConfig.enabled;
+  }
   applySessionAndUpdatePayload(foreignSnapshot ? { ...data, projectConfig: undefined } : data);
 
   if (bound) applySessionCollections(data);
@@ -374,14 +428,18 @@ function scheduleNextPoll(delayMs) {
       const convId = getEffectiveConversationId();
       if (!convId) return;
       const epoch = state.conversationEpoch;
+      const workspaceParam = isEmbeddedHost()
+        ? (state.workspace || undefined)
+        : (!convId && state.workspace ? state.workspace : undefined);
       const res = await httpGetJson('api/events', {
         sinceSeq: state.latestSeq,
         conversationId: convId || undefined,
-        workspace: !convId ? state.workspace || undefined : undefined,
+        workspace: workspaceParam,
         // 看板水位回传：后端签名未变时省略 boardMessages / collaborationEdges 大数组（boardUnchanged: true）
         boardSig: state.boardSig || undefined,
       });
-      if (epoch !== state.conversationEpoch || convId !== getEffectiveConversationId() || state.sse) return;
+      if (epoch !== state.conversationEpoch || convId !== getEffectiveConversationId() || state.sse ||
+          (isEmbeddedHost() && workspaceParam !== (state.workspace || undefined))) return;
       const recovered = !state.bootstrapLoaded || state.connMode === 'offline';
       state.connMode = 'poll';
       ingestStreamPayload(res);
@@ -404,8 +462,18 @@ function scheduleNextPoll(delayMs) {
 }
 
 /** 全局「新对话默认模式」：defaultOrchestrationMode 优先（simple → relay、custom:* → complex），旧版仅有布尔开关时 true→relay / false→direct。 */
+export function applyProjectDefault(enabled) {
+  if (state.defaultProjectEnabled === enabled) return;
+  state.defaultProjectEnabled = enabled;
+  const cfg = currentProjectConfig();
+  if (cfg?.workspace && cfg.enabledCustomized === false) void loadBootstrap().catch(() => {});
+}
+
 function applyDefaultModeSettings(src) {
   if (!src || typeof src !== 'object') return false;
+  if (typeof src.defaultProjectEnabled === 'boolean') {
+    state.defaultProjectEnabled = src.defaultProjectEnabled;
+  }
   let mode = null;
   if (typeof src.defaultOrchestrationMode === 'string' && src.defaultOrchestrationMode) mode = normalizeModeId(src.defaultOrchestrationMode);
   else if (typeof src.defaultDispatchEnabled === 'boolean') mode = src.defaultDispatchEnabled ? 'relay' : 'direct';
@@ -420,7 +488,7 @@ function applyDefaultModeSettings(src) {
 function followDefaultModeIfUnset() {
   if (state.conversationPolicy.source !== 'default') return;
   state.conversationPolicy.orchestrationMode = state.defaultOrchestrationMode;
-  state.conversationPolicy.dispatchEnabled = state.defaultOrchestrationMode !== 'direct';
+  state.conversationPolicy.dispatchEnabled = isProjectEnabled() && state.defaultOrchestrationMode !== 'direct';
 }
 
 export function applyConversationPolicyPayload(rawPolicy) {
@@ -435,11 +503,21 @@ export function applyConversationPolicyPayload(rawPolicy) {
     mode = rawPolicy.dispatchEnabled ? (prevMode !== 'direct' ? prevMode : 'relay') : 'direct';
   } else mode = normalizeModeId(prev.orchestrationMode);
   if (mode !== 'direct') state.lastNonDirectMode = mode;
+  const nextProjectEnabled = typeof rawPolicy.projectEnabled === 'boolean'
+    ? rawPolicy.projectEnabled
+    : typeof rawPolicy.nativePassthrough === 'boolean'
+      ? !rawPolicy.nativePassthrough
+      : prev.projectEnabled;
+  const nextNativePassthrough = typeof rawPolicy.nativePassthrough === 'boolean'
+    ? rawPolicy.nativePassthrough
+    : nextProjectEnabled === false;
   state.conversationPolicy = {
     conversationId: String(rawPolicy.conversationId || rawPolicy.rootConversationId || prev.conversationId || ''),
     rootConversationId: String(rawPolicy.rootConversationId || rawPolicy.conversationId || prev.rootConversationId || ''),
     orchestrationMode: mode,
-    dispatchEnabled: mode !== 'direct',
+    dispatchEnabled: nextProjectEnabled !== false && mode !== 'direct',
+    projectEnabled: nextProjectEnabled,
+    nativePassthrough: nextNativePassthrough,
     defaultOrchestrationMode: state.defaultOrchestrationMode,
     defaultDispatchEnabled: state.defaultDispatchEnabled,
     policyRevision: Number(rawPolicy.policyRevision ?? prev.policyRevision ?? 0),
@@ -448,10 +526,14 @@ export function applyConversationPolicyPayload(rawPolicy) {
     queuedCount: Number(rawPolicy.queuedCount ?? prev.queuedCount ?? 0),
     updatedAt: rawPolicy.updatedAt ?? prev.updatedAt ?? null,
   };
+  if (typeof nextProjectEnabled === 'boolean') {
+    const curCfg = currentProjectConfig();
+    if (curCfg) state.projectConfig = { ...curCfg, enabled: nextProjectEnabled };
+  }
 }
 
 export function isConversationDispatchEnabled() {
-  return currentOrchestrationMode() !== 'direct';
+  return isProjectEnabled() && currentOrchestrationMode() !== 'direct';
 }
 
 export const UNBOUND_CONVERSATION_HINT = '请先在顶栏选择要查看的宿主对话（或从 IDE 插件侧栏复制链接）';
@@ -459,6 +541,10 @@ export const UNBOUND_CONVERSATION_HINT = '请先在顶栏选择要查看的宿�
 export function ensureDispatchAllowedInteractive() {
   if (state.conversationUnbound) {
     showToast(`尚未绑定对话：${UNBOUND_CONVERSATION_HINT}`, 'error');
+    return false;
+  }
+  if (!isProjectEnabled()) {
+    showToast('当前项目处于 🍃 纯原生透传模式（未启用 AgentTower 接管），请先点击顶栏胶囊开启接管并选择编排模式', 'error');
     return false;
   }
   if (isConversationDispatchEnabled()) return true;
@@ -608,7 +694,10 @@ export function ingestStreamPayload(payload) {
   } else if (payload.type || payload.event) {
     applySingleEvent(payload);
   }
-  if (!singleType) applySessionAndUpdatePayload(payload);
+  if (!singleType) {
+    if (typeof payload.settings?.defaultProjectEnabled === 'boolean') state.defaultProjectEnabled = payload.settings.defaultProjectEnabled;
+    applySessionAndUpdatePayload(payload);
+  }
   if (sessionBound) reconcileThreadDigest(payload.threadDigest);
 
   // The poll snapshot is newer than the history page it accompanies.
@@ -736,8 +825,12 @@ function applySingleEvent(evt) {
       if (rawT.archived) {
         state.threadsMap.delete(tid);
       } else {
-        const updated = normalizeThread(rawT, state.threadsMap.get(tid));
-        state.threadsMap.set(tid, updated);
+        const enriched = rawT.rootConversationId == null && data.rootConversationId ? { ...rawT, rootConversationId: data.rootConversationId } : rawT;
+        const updated = normalizeThread(enriched, state.threadsMap.get(tid));
+        const activeRoot = (state.rootConversationId || state.activeConversationId || getHostConversationId() || '').toLowerCase();
+        if (activeRoot && updated.rootConversationId.toLowerCase() !== activeRoot) {
+          state.threadsMap.delete(tid);
+        } else state.threadsMap.set(tid, updated);
         syncActiveTargetThread();
       }
     }
@@ -789,6 +882,8 @@ function applySingleEvent(evt) {
   }
 
   if (type === 'settings_updated' || type === 'settings.updated' || type === 'providers_updated') {
+    const nextDefault = data.settings?.defaultProjectEnabled ?? data.defaultProjectEnabled;
+    if (typeof nextDefault === 'boolean') applyProjectDefault(nextDefault);
     if (applyDefaultModeSettings(data.settings)) followDefaultModeIfUnset();
     if (data.customProviders === undefined && Array.isArray(data.settings?.customProviders)) data.customProviders = data.settings.customProviders;
     if (data.customProviders !== undefined || data.extensionTemplates !== undefined) {
@@ -823,6 +918,12 @@ function applySingleEvent(evt) {
     const evtKey = String(data.projectKey || cfg.projectKey || '') || projectPathKey(data.workspace || cfg.workspace || '');
     if (state.conversationUnbound || !evtKey || evtKey !== currentProjectKey()) return;
     mergeRemotePresets(data.projectConfig ? data : { ...data, projectConfig: { workspace: data.workspace, projectKey: evtKey, rosterSource: 'project', rosterCustomized: true, rosterRevision: data.presetRevision } });
+    const nextEnabled = typeof cfg.enabled === 'boolean' ? cfg.enabled : (typeof data.projectEnabled === 'boolean' ? data.projectEnabled : undefined);
+    if (typeof nextEnabled === 'boolean') {
+      const curCfg = currentProjectConfig() || normalizeProjectConfig({ workspace: data.workspace || cfg.workspace, projectKey: evtKey, ...cfg });
+      if (curCfg) state.projectConfig = { ...curCfg, enabled: nextEnabled };
+      applyConversationPolicyPayload({ projectEnabled: nextEnabled });
+    }
     applySessionAndUpdatePayload(data);
     syncComposerSelects();
     return;
@@ -884,6 +985,7 @@ function applySingleEvent(evt) {
         title: data.title || '任务线程',
         provider: data.provider || 'kimi-code',
         isNativeHost: data.isNativeHost,
+        rootConversationId: data.rootConversationId || state.rootConversationId || state.activeConversationId || getHostConversationId() || '',
         workspace: data.workspace || state.workspace || '',
         projectRoot: data.projectRoot || '',
         status: 'running',
@@ -1232,6 +1334,7 @@ export function hasAnyActiveRun() {
 export async function resetForConversation(nextConvId) {
   for (const note of document.querySelectorAll?.('.worktree-preparation') || []) note.remove();
   state.conversationEpoch++;
+  state.bootstrapSeq++;
   state.archivedThreadIds.clear();
   state.hydratingThreadIds = new Set();
   state.manualTarget = false;
@@ -1241,16 +1344,14 @@ export async function resetForConversation(nextConvId) {
   state.rootConversationId = '';
   state.projectName = '';
   state.conversationTitle = '';
+  state.workspace = '';
+  state.projectConfig = null;
+  Object.assign(state.runtimeCache, { loadedForWorkspace: '', data: null, lastResult: null, error: '' });
+  Object.assign(state.projectSpecs, { loadedForWorkspace: '', data: null, error: '', openKey: '', bodies: {}, bodyLoading: '', bodyError: '' });
+  resetSpecCurationClientState();
   if (!isEmbeddedHost()) {
-    // 独立网页端切会话：旧会话工作区与按工作区缓存的运行缓存 / 项目规范一并作废，待新 Bootstrap 下发 data.workspace 后按需重拉
-    state.workspace = '';
-    state.projectConfig = null;
-    Object.assign(state.runtimeCache, { loadedForWorkspace: '', data: null, lastResult: null, error: '' });
-    Object.assign(state.projectSpecs, { loadedForWorkspace: '', data: null, error: '', openKey: '', bodies: {}, bodyLoading: '', bodyError: '' });
-    resetSpecCurationClientState();
+    // 独立网页端切会话：同步清除地址栏旧工作区，待新 Bootstrap 下发 data.workspace 后写回
     syncStandaloneUrl();
-  } else if (state.conversationUnbound) {
-    resetSpecCurationClientState();
   }
   state.threadsMap.clear();
   state.boardMessages = [];
@@ -1265,6 +1366,8 @@ export async function resetForConversation(nextConvId) {
     rootConversationId: String(nextConvId || ''),
     orchestrationMode: state.defaultOrchestrationMode,
     dispatchEnabled: state.defaultOrchestrationMode !== 'direct',
+    projectEnabled: undefined,
+    nativePassthrough: false,
     defaultOrchestrationMode: state.defaultOrchestrationMode,
     defaultDispatchEnabled: state.defaultDispatchEnabled,
     policyRevision: 0,
@@ -1304,11 +1407,16 @@ export async function resetForConversation(nextConvId) {
   closeMemberDrawer();
   recomputeScopedStats();
   scheduleRender();
+  const resetEpoch = state.conversationEpoch;
   try {
+    if (isEmbeddedHost() && nextConvId) {
+      await resolveEmbeddedHostWorkspace();
+      if (resetEpoch !== state.conversationEpoch) return;
+    }
     await loadBootstrap();
   } catch { /* Reconnect below to recover from a transient bootstrap failure. */ }
   finally {
-    if (getEffectiveConversationId() === nextConvId) connectRealtimeStream();
+    if (resetEpoch === state.conversationEpoch && getEffectiveConversationId() === nextConvId) connectRealtimeStream();
   }
 }
 
@@ -1416,11 +1524,17 @@ export async function refreshThreadsList() {
     const res = await rpcCall('listThreads', { conversationId: convId || undefined, includeSubagents: true, limit: 500 });
     if (epoch !== state.conversationEpoch || convId !== getEffectiveConversationId()) return;
     const list = Array.isArray(res) ? res : res?.threads || [];
+    const activeRoot = (state.rootConversationId || state.activeConversationId || getHostConversationId() || '').toLowerCase();
     for (const rawT of list) {
       const id = String(rawT.id || rawT.threadId || '');
       if (rawT.archived) state.archivedThreadIds.add(id);
       if (!id || state.archivedThreadIds.has(id)) continue;
-      state.threadsMap.set(id, normalizeThread(rawT, state.threadsMap.get(id)));
+      const normalized = normalizeThread(rawT, state.threadsMap.get(id));
+      if (activeRoot && normalized.rootConversationId.toLowerCase() !== activeRoot) {
+        state.threadsMap.delete(id);
+        continue;
+      }
+      state.threadsMap.set(id, normalized);
     }
     recomputeScopedStats();
     syncActiveTargetThread();

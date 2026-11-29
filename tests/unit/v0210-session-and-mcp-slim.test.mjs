@@ -96,10 +96,10 @@ test("v0.2.10 finalReport 直回、超长 itemId O(1) 续读、includeReport 关
   replies.push("x".repeat(9000));
   const long = await o.delegateTask({ ...params, task: "long report" });
   assert.equal(long.summary.length, 421);
-  assert.equal(long.finalReport.length, 8000);
+  assert.equal(long.finalReport.length, 4000);
   assert.equal(long.finalReportTruncated, true);
   assert.equal(long.finalReportTotalLength, 9000);
-  assert.equal(long.nextTextOffset, 8000);
+  assert.equal(long.nextTextOffset, 4000);
   assert.match(long.itemId, /^item_msg_/);
 
   // 2,000 条以外的末尾报告仍可按主键直接续读。
@@ -108,7 +108,7 @@ test("v0.2.10 finalReport 直回、超长 itemId O(1) 续读、includeReport 关
   }
   o.db.upsertTurnItem({ id: "item_tail_report", threadId: long.threadId, type: "assistant_message", role: "assistant", text: "y".repeat(100), status: "completed" });
   const rest = await o.readThread({ threadId: long.threadId, itemId: long.itemId, textOffset: long.nextTextOffset });
-  assert.equal(rest.item.text, "x".repeat(1000));
+  assert.equal(long.finalReport + rest.item.text, "x".repeat(9000));
   assert.equal(rest.item.nextTextOffset, null);
   const tailItem = await o.readThread({ threadId: long.threadId, itemId: "item_tail_report" });
   assert.equal(tailItem.item.text.length, 100);
@@ -126,10 +126,10 @@ test("v0.2.10 finalReport 直回、超长 itemId O(1) 续读、includeReport 关
   assert.ok(cursor.items.at(-1).ordinal < tail.items[0].ordinal, "带正向游标时不走 tail");
 
   const status = await o.getTaskStatus({ taskId: long.taskId });
-  assert.equal(status.finalReport.length, 8000);
+  assert.equal(status.finalReport.length, 4000);
   assert.equal((await o.getTaskStatus({ taskId: long.taskId, includeReport: false })).finalReport, undefined);
   const threadStatus = await o.getTaskStatus({ threadId: long.threadId });
-  assert.equal(typeof threadStatus.finalReport, "string");
+  assert.equal(threadStatus.finalReport.length, 4000);
 
   const quiet = await o.delegateTask({ ...params, task: "quiet", includeReport: false });
   assert.equal(quiet.status, "completed");
@@ -137,24 +137,39 @@ test("v0.2.10 finalReport 直回、超长 itemId O(1) 续读、includeReport 关
   const running = await o.delegateTask({ ...params, task: "async", mode: "async" });
   assert.equal("finalReport" in running, false);
 
+  const advisor = { presetKey: "advisor_codex", isolation: "shared" };
+  replies.push("a".repeat(9000));
+  const advisory = await o.delegateTask({ ...ctx, ...advisor, task: "advise" });
+  assert.equal(advisory.finalReport.length, 6000);
+  assert.equal(advisory.nextTextOffset, 6000);
+  assert.equal((await o.getTaskStatus({ taskId: advisory.taskId })).finalReport.length, 6000);
+
   replies.push("a".repeat(9000), "b".repeat(9000), "c".repeat(9000));
-  const batch = await o.delegateParallelBatch({ ...ctx, mode: "wait_all", tasks: ["one", "two", "three"].map(task => ({ task, presetKey: "executor_codex" })) });
+  const batch = await o.delegateParallelBatch({ ...ctx, mode: "wait_all", sharedTask: "  common  ", tasks: [
+    advisor,
+    { presetKey: "executor_codex", taskSuffix: "  verify  " },
+    { presetKey: "executor_codex", task: "override" },
+  ] });
   assert.equal(batch.count, 3);
+  assert.deepEqual(batch.tasks.map(t => o.db.getRun(t.runId).prompt), ["common", "common\n\nverify", "override"]);
   const total = batch.tasks.reduce((sum, t) => sum + t.finalReport.length, 0);
-  assert.ok(total <= 16000, `batch total ${total}`);
+  assert.equal(total, 12000);
   for (const t of batch.tasks) {
-    assert.equal(t.finalReport.length, 5333);
+    assert.equal(t.finalReport.length, 4000);
     assert.equal(t.finalReportTruncated, true);
     assert.equal(t.finalReportTotalLength, 9000);
-    assert.equal(t.nextTextOffset, 5333);
+    assert.equal(t.nextTextOffset, 4000);
+    assert.ok(t.itemId);
   }
   const nineTasks = Array.from({ length: 9 }, (_, index) => ({ task: `wide ${index}`, presetKey: "executor_codex" }));
   replies.push(...nineTasks.map(() => "x".repeat(9000)));
   const wide = await o.delegateParallelBatch({ ...ctx, mode: "wait_all", allowLargeBatch: true, tasks: nineTasks });
-  assert.ok(wide.tasks.reduce((sum, t) => sum + t.finalReport.length, 0) <= 16000);
+  assert.ok(wide.tasks.reduce((sum, t) => sum + t.finalReport.length, 0) <= 12000);
+  assert.ok(wide.tasks.every(t => t.nextTextOffset === 1333));
   assert.ok(wide.tasks.every(t => t.itemId && t.finalReportTotalLength === 9000));
   const silentBatch = await o.delegateParallelBatch({ ...ctx, mode: "wait_all", includeReport: false, tasks: [{ task: "s", presetKey: "executor_codex" }] });
   assert.equal("finalReport" in silentBatch.tasks[0], false);
+  await assert.rejects(o.delegateParallelBatch({ ...ctx, tasks: [{ presetKey: "executor_codex", taskSuffix: " " }] }), /sharedTask/);
   assert.deepEqual(clipFinalReport({ finalReport: "abc" }, 2), { finalReport: "ab", finalReportTruncated: true, finalReportTotalLength: 3, itemId: null, nextTextOffset: 2 });
 })));
 
@@ -275,6 +290,7 @@ test("v0.2.10 MCP Schema 去重纠偏与出口瘦身", () => {
   assert.deepEqual(delegate.readPaths.items, { type: "string" });
   assert.equal(delegate.continueSession.default, false);
   assert.equal(delegate.includeReport.default, true);
+  assert.match(delegate.includeReport.description, /军师 6,000 \/ 执行 4,000 \/ 批量合计 12,000 字/);
   for (const name of ["task_status", "review_code"]) assert.ok(tool(name).inputSchema.properties.includeReport, name);
   const reviewProps = tool("review_code").inputSchema.properties;
   assert.ok(reviewProps.continueSession);
@@ -283,24 +299,33 @@ test("v0.2.10 MCP Schema 去重纠偏与出口瘦身", () => {
   assert.equal(reviewProps.mode.default, "async");
   assert.equal(reviewProps.timeoutMs.type, "number");
   assert.ok(batch.readPaths && batch.includeReport);
+  assert.equal(batch.sharedTask.type, "string");
   assert.equal(MCP_TOOLS.length, 17);
   assert.deepEqual(tool("spec_curation").inputSchema.required, ["action", "cwd"]);
   assert.deepEqual(tool("spec_curation").inputSchema.properties.action.enum, ["begin", "submit"]);
 
   const items = batch.tasks.items.properties;
-  assert.deepEqual(Object.keys(items).sort(), Object.keys(delegate).sort());
+  assert.deepEqual(Object.keys(items).sort(), [...Object.keys(delegate), "taskSuffix"].sort());
+  assert.equal(items.taskSuffix.type, "string");
+  assert.ok(!batch.tasks.items.required?.includes("task"));
   for (const [key, schema] of Object.entries(delegate)) {
-    assert.equal(items[key].type, schema.type, key);
-    assert.deepEqual(items[key].enum, schema.enum, key);
-    assert.deepEqual(items[key].items, schema.items, key);
+    const { description, ...fields } = schema;
+    assert.deepEqual(items[key], fields, key);
   }
-  assert.equal(items.presetKey.description, "同 delegate_task 同名字段。");
-  assert.equal(items.task.description, delegate.task.description);
+  const hotTools = ["delegate_task", "delegate_parallel_batch", "review_code"];
+  const schemaBytes = hotTools.reduce((sum, name) => sum + bytes(JSON.stringify(tool(name))), 0);
+  assert.ok(schemaBytes <= 10500, `MCP tools use ${schemaBytes} B (limit 10500 B)`);
   for (const intent of [delegate.executionIntent, tool("thread_send").inputSchema.properties.executionIntent]) {
     assert.equal(intent.description, "relay 模式下本轮执行意图：省略时默认可写 write，仅显式传 read 才启用只读约束。");
   }
-  const capabilities = tool("orchestrator_capabilities").description;
-  assert.doesNotMatch(capabilities, /建议首次派单前调用|9 大角色/);
+  const capabilities = tool("orchestrator_capabilities");
+  assert.doesNotMatch(capabilities.description, /建议首次派单前调用|9 大角色/);
+  assert.deepEqual(capabilities.inputSchema.properties.scope.enum, ["roster", "full"]);
+  assert.equal(capabilities.inputSchema.properties.scope.default, "roster");
+  const worktreeDiff = tool("worktree_diff").inputSchema.properties;
+  assert.equal(worktreeDiff.includePatch.type, "boolean");
+  assert.equal(worktreeDiff.includePatch.default, false);
+  assert.deepEqual(worktreeDiff.expectedTargetPaths.items, { type: "string" });
 
   // thread_read 默认：最新 20 条 messages 正序；itemId / 游标 / 显式参数不被覆盖。
   assert.deepEqual(threadReadArgs({ threadId: "t" }), { threadId: "t", view: "messages", limit: 20, maxCharsPerItem: 8000, tail: true });
@@ -315,6 +340,10 @@ test("v0.2.10 MCP Schema 去重纠偏与出口瘦身", () => {
     stages: { advisor: true, executor: true, reviewer: false } };
   assert.deepEqual(slimMcpPayload("task_status", { status: "completed", activeMode }).activeMode, slimMode);
   assert.deepEqual(slimMcpPayload("studio_status", { activeMode }).activeMode, activeMode);
+  const studio = { memberPool: [1], modeProfiles: activeMode.modeProfiles, activeMode,
+    conversationPolicy: { activeMode, policyRevision: 3 } };
+  assert.deepEqual(slimMcpPayload("studio_status", studio), { activeMode, conversationPolicy: { policyRevision: 3 } });
+  assert.equal(studio.conversationPolicy.activeMode, activeMode);
   const read = slimMcpPayload("thread_read", { items: [], memberPool: [1], modeProfiles: {}, presetRevision: 2, activeMode });
   assert.equal("memberPool" in read, false);
   assert.equal("modeProfiles" in read, false);
@@ -322,12 +351,39 @@ test("v0.2.10 MCP Schema 去重纠偏与出口瘦身", () => {
   const bypass = { bypassed: true, mode: "host_direct_only", instruction: "请勿重试", activeMode };
   assert.equal(slimMcpPayload("delegate_task", bypass).instruction, "请勿重试");
 
-  const caps = { activeMode, providers: [{ id: "codex", models: [{ id: "m", optionDescriptors: [{ id: "effort" }],
-    capabilities: { optionDescriptors: [{ id: "effort" }] } }, { id: "n", optionDescriptors: [], capabilities: { optionDescriptors: [], vision: true } }] }] };
+  const projectConfig = { workspace: "repo" };
+  const projectSpecs = [{ key: "coding/testing" }];
+  const enabledPreset = { provider: "codex", model: "m" };
+  const caps = {
+    version: "0.3.6", studioUrl: "http://127.0.0.1", projectConfig, activeMode, projectSpecs,
+    presets: { executor_codex: enabledPreset, executor_kimi: { provider: "kimi-code" } },
+    settings: {}, globalTemplate: {}, extensionTemplates: [{}], customProviders: [{ id: "custom" }],
+    providers: [
+      { id: "codex", displayName: "Codex", installed: true, configDefaultModel: "m", models: [
+        { id: "m", optionDescriptors: [{ id: "effort" }], capabilities: { optionDescriptors: [{ id: "effort" }] } },
+        { id: "n", optionDescriptors: [], capabilities: { optionDescriptors: [], vision: true } },
+      ] },
+      { id: "custom", displayName: "Custom", available: false, installed: false },
+    ],
+  };
   const slimCaps = slimMcpPayload("orchestrator_capabilities", caps);
   assert.deepEqual(slimCaps.activeMode, activeMode, "capabilities 保留完整 activeMode.groups");
   assert.deepEqual(slimCaps.providers[0].models[0], { id: "m", optionDescriptors: [{ id: "effort" }] });
   assert.deepEqual(slimCaps.providers[0].models[1].capabilities, { vision: true });
+  assert.deepEqual(slimMcpPayload("orchestrator_capabilities", caps, { scope: "full" }), slimCaps);
+  assert.deepEqual(slimMcpPayload("orchestrator_capabilities", caps, { scope: "roster", search: "codex" }), slimCaps);
+  const builtIn = { providers: [{ id: "codex", configDefaultModel: "", models: [{ id: "m", isDefault: true }] }] };
+  assert.equal(slimMcpPayload("orchestrator_capabilities", builtIn, { scope: "roster" }).providersSummary[0].defaultModel, "m");
+  const { modeProfiles, ...rosterMode } = activeMode;
+  const roster = JSON.parse(formatToolSuccess(caps, "orchestrator_capabilities", { scope: "roster" }).content[0].text);
+  assert.deepEqual(roster, {
+    version: "0.3.6", studioUrl: "http://127.0.0.1", projectConfig, activeMode: rosterMode,
+    presets: { executor_codex: enabledPreset }, customProvidersCount: 1, projectSpecs,
+    providersSummary: [
+      { id: "codex", displayName: "Codex", available: true, defaultModel: "m", modelCount: 2 },
+      { id: "custom", displayName: "Custom", available: false, defaultModel: null, modelCount: 0 },
+    ],
+  });
 
   // 原生派遣卡：brief 在 MCP 出口只出现一次。
   const brief = "唯一任务正文".repeat(20);
@@ -353,6 +409,19 @@ test("v0.2.10 MCP Schema 去重纠偏与出口瘦身", () => {
   assert.equal(formatToolSuccess("plain").content[0].text, "plain");
   const mcpSource = fs.readFileSync(new URL("../../sidecars/studio/mcp-entry.mjs", import.meta.url), "utf8");
   assert.match(mcpSource, /case 'review_code':[\s\S]*args\.mode === undefined && args\.wait === undefined[\s\S]*mode: 'async'/);
+});
+
+test("MCP worktree_diff 摘要保留统计和范围核验，显式补丁只出现一次", () => {
+  const patch = "@@ -1 +1,2 @@\n-old\n+new\n+extra\n";
+  const file = { path: "src/a.mjs", fileName: "a.mjs", status: "modified", additions: 2, deletions: 1 };
+  const summary = { files: [file], touchesSpec: true, outsideTargetPaths: ["src/a.mjs"], stats: { additions: 2, deletions: 1 } };
+  const output = (payload, options) => JSON.parse(formatToolSuccess(payload, "worktree_diff", options).content[0].text);
+  assert.deepEqual(output({ ...summary, diff: "" }, { includePatch: false }), summary);
+  const full = { ...summary, diff: patch, files: [{ ...file, diff: patch }] };
+  assert.deepEqual(output(full, { includePatch: true }), { ...summary, diff: patch });
+  assert.equal(full.files[0].diff, patch, "保留 Studio 所用的底层补丁");
+  const list = { worktrees: [{ id: "wt_1" }] };
+  assert.deepEqual(output(list), list);
 });
 
 test("review_code 异步模式与有界 timeoutMs：不阻塞主会话、超时不中断终审且 task_status 精确回取终审报告（含 nativeReview）", () => withProjectSandbox("v0210-async-review", dir => tower(dir, async ({ o, cwd }) => {

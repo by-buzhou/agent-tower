@@ -1,9 +1,9 @@
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { inspectProjectRoot } from "../storage-paths.mjs";
-import { resolveProjectRootSync } from "../global-settings.mjs";
+import { inside, inspectProjectRoot } from "../storage-paths.mjs";
+import { projectEnabled as projectTakeoverEnabled, resolveProjectRootSync } from "../global-settings.mjs";
 import {
-  assembleSpecPrompt, hasCouncilsIndex, hasPlansIndex, inspectSpecPath, projectSpecFileStamps,
+  assembleSpecPrompt, hasActiveProjectSpecs, hasCouncilsIndex, hasPlansIndex, inspectSpecPath, projectSpecFileStamps,
   readOnlyGit, readPlanDocument, readProjectSpecs, resolveEvolutionIndexPath, resolveRoadmapDocPath, specSelection,
 } from "../spec-context.mjs";
 import { inferCallingHostConversation, readNativeSwarmSnapshot, resolveConversationRoot, resolveDefaultAppDataDir } from "../engines/agy-native.mjs";
@@ -11,6 +11,7 @@ import {
   ACTIVE_RUN_STATUSES,
   ROOT_REJECTION_TEXT,
   isIsolatedWorktreePath,
+  isTestRunPath,
   normalizeProjectPath,
   projectPathKey,
 } from "./helpers.mjs";
@@ -20,10 +21,12 @@ import {
   normalizeMemberPool,
   normalizeModeProfiles,
   normalizeOrchestrationMode,
+  nativeHostToolIdentity,
   swarmMemberName,
 } from "../catalog.mjs";
 
 const PROJECT_CONTEXT_LIMIT = 1536;
+const guardedHostTools = new Set(["invoke_subagent", "define_subagent", "run_workflow", "swarm"]);
 const SPEC_INDEX_LINK = ".agent-tower/spec/INDEX.md";
 const SPEC_MAINTENANCE = "【规范维护】主会话与干活成员只读消费项目规范，由专职规范维护官提案，经用户确认后落盘。";
 const singleLine = text => text.replace(/[<>]/g, char => char === "<" ? "&lt;" : "&gt;").replace(/[\r\n\t]+/g, " ");
@@ -92,7 +95,8 @@ export function createScopePolicyModule(ctx) {
     try {
       // Check the original path before inspectProjectRoot can resolve links.
       inspectSpecPath(path.resolve(candidate));
-      return inspectProjectRoot(candidate, ctx.dataDir);
+      const result = inspectProjectRoot(candidate, ctx.dataDir);
+      return isTestRunPath(result.root) ? {} : result;
     } catch { return {}; }
   }
 
@@ -103,15 +107,105 @@ export function createScopePolicyModule(ctx) {
     return marker ? inspectHostProjectRoot(root.slice(0, marker.index)).root || "" : root;
   }
 
+  function isUmbrellaContainer(dir) {
+    const root = inspectHostProjectRoot(dir).root;
+    if (!root) return false;
+    return !inspectSpecPath(path.join(root, ".git")) && !ctx.db.isProjectSpecEnabled(root) && !hasActiveProjectSpecs(root);
+  }
+
+  function uniqueInnerConversationWorkspace(root, umbrella) {
+    if (!root || !umbrella || !isUmbrellaContainer(umbrella)) return "";
+    const key = String(root).trim().toLowerCase();
+    const matches = new Map();
+    for (const thread of ctx.db.listThreads({ rootConversationId: root, includeSubagents: true, includeQueue: false, limit: 500 })) {
+      if (thread.isNativeHost || String(threadPolicyRoot(thread) || "").toLowerCase() !== key) continue;
+      const candidate = normalizeHostWorkspace(thread.meta?.projectRoot || thread.workspace || (!isIsolatedWorktreePath(thread.cwd) ? thread.cwd : ""));
+      if (!candidate || !inside(umbrella, candidate) || isUmbrellaContainer(candidate)) continue;
+      matches.set(projectPathKey(candidate), candidate);
+      if (matches.size > 1) return "";
+    }
+    return matches.size === 1 ? [...matches.values()][0] : "";
+  }
+
+  function refineUmbrellaWorkspace(root, candidate) {
+    const norm = normalizeHostWorkspace(candidate);
+    const cleanRoot = String(root || "").trim();
+    if (!cleanRoot || !norm) return norm;
+    const rawBound = policyWorkspaces.get(cleanRoot.toLowerCase()) || ctx.db.getConversationPolicyRecord(cleanRoot)?.workspace;
+    const normBound = normalizeHostWorkspace(rawBound);
+    if (normBound && normBound !== norm && inside(norm, normBound) && isUmbrellaContainer(norm) && !isUmbrellaContainer(normBound)) {
+      return normBound;
+    }
+    return uniqueInnerConversationWorkspace(cleanRoot, norm) || norm;
+  }
+
+  function promoteUmbrellaWorkspace(root, targetWorkspace) {
+    const cleanRoot = String(root || "").trim();
+    const inner = normalizeHostWorkspace(targetWorkspace);
+    if (!cleanRoot || !inner || isUmbrellaContainer(inner)) return "";
+    const key = cleanRoot.toLowerCase();
+    const currentBound = normalizeHostWorkspace(policyWorkspaces.get(key) || ctx.db.getConversationPolicyRecord(cleanRoot)?.workspace);
+    const recentWs = lastActiveHost.rootConversationId.toLowerCase() === key ? normalizeHostWorkspace(lastActiveHost.workspace) : "";
+    const hostThread = ctx.hostSync?.findThreadByHostConversationId?.(cleanRoot);
+    const hostWs = normalizeHostWorkspace(hostThread?.meta?.projectRoot || hostThread?.workspace || hostThread?.cwd);
+    const umbrella = [currentBound, recentWs, hostWs].find(cand => cand && inside(cand, inner) && isUmbrellaContainer(cand));
+    if (!umbrella) return "";
+    for (const thread of ctx.db.listThreads({ rootConversationId: cleanRoot, includeSubagents: true, includeQueue: false, limit: 500 })) {
+      if (thread.isNativeHost || String(threadPolicyRoot(thread) || "").toLowerCase() !== key) continue;
+      const other = normalizeHostWorkspace(thread.meta?.projectRoot || thread.workspace || (!isIsolatedWorktreePath(thread.cwd) ? thread.cwd : ""));
+      if (other && inside(umbrella, other) && !isUmbrellaContainer(other) && projectPathKey(other) !== projectPathKey(inner)) return "";
+    }
+    if (!currentBound || projectPathKey(currentBound) === projectPathKey(umbrella)) {
+      rememberPolicyWorkspace(key, inner);
+      const existingPolicy = ctx.db.getConversationPolicyRecord(cleanRoot);
+      if (existingPolicy && projectPathKey(existingPolicy.workspace) !== projectPathKey(inner)) {
+        ctx.db.setConversationPolicyRecord({
+          conversationId: cleanRoot,
+          orchestrationMode: existingPolicy.orchestrationMode,
+          dispatchEnabled: existingPolicy.dispatchEnabled,
+          source: existingPolicy.source || "explicit",
+          workspace: inner,
+        });
+      }
+    }
+    if (recentWs && projectPathKey(recentWs) === projectPathKey(umbrella)) {
+      lastActiveHost = { ...lastActiveHost, workspace: inner };
+    }
+    if (hostThread?.isNativeHost && hostWs && projectPathKey(hostWs) === projectPathKey(umbrella)) {
+      ctx.db.upsertThread({
+        id: hostThread.id,
+        workspace: inner,
+        cwd: hostThread.worktreePath ? hostThread.cwd : inner,
+        meta: { ...(hostThread.meta || {}), workspace: inner, projectRoot: inner },
+      });
+    }
+    return inner;
+  }
+
   function getBoundPolicyWorkspace(root) {
-    return policyWorkspaces.get(String(root || "").trim().toLowerCase()) || ctx.db.getConversationPolicyRecord(root)?.workspace;
+    const cleanRoot = String(root || "").trim();
+    if (!cleanRoot) return undefined;
+    const raw = policyWorkspaces.get(cleanRoot.toLowerCase()) || ctx.db.getConversationPolicyRecord(cleanRoot)?.workspace;
+    return raw ? refineUmbrellaWorkspace(cleanRoot, raw) || raw : undefined;
+  }
+
+  function rememberPolicyWorkspace(key, workspace) {
+    policyWorkspaces.delete(key);
+    policyWorkspaces.set(key, workspace);
+    if (policyWorkspaces.size > 256) policyWorkspaces.delete(policyWorkspaces.keys().next().value);
   }
 
   function recordActiveHost(root, params = {}, workspace) {
     if (params._standalone || !root || ctx.db.isManagedChildSession(root) || ctx.db.isManagedChildSession(params.conversationId)) return;
+    const key = root.toLowerCase();
+    const caller = String(params.conversationId || "").trim().toLowerCase();
+    if (params.syncHostPlaybook && caller && caller !== key) return;
+    const resolved = normalizeHostWorkspace(workspace === undefined ? hostProjectRoot(root, params) : workspace);
+    const refined = refineUmbrellaWorkspace(root, resolved) || resolved;
+    if (refined) rememberPolicyWorkspace(key, refined);
     lastActiveHost = {
       rootConversationId: root,
-      workspace: normalizeHostWorkspace(workspace === undefined ? hostProjectRoot(root, params) : workspace),
+      workspace: refined,
       updatedAt: Date.now(),
     };
   }
@@ -125,7 +219,7 @@ export function createScopePolicyModule(ctx) {
     const recent = getLastActiveHost();
     const recentKey = projectPathKey(recent?.workspace);
     const recentProject = ctx.repoRootCache.get(recentKey) || recent?.workspace;
-    if (recent && (!workspace || projectPathKey(recentProject) === projectPathKey(workspace))) {
+    if (recent && (!workspace || projectPathKey(recentProject) === projectPathKey(workspace) || inside(workspace, recentProject))) {
       const id = recent.rootConversationId.toLowerCase();
       if (availableConversations.some(c => c.rootConversationId.toLowerCase() === id)) return recent.rootConversationId;
     }
@@ -135,14 +229,14 @@ export function createScopePolicyModule(ctx) {
   function hostProjectRoot(root, params) {
     const record = ctx.db.getConversationPolicyRecord(root);
     const thread = ctx.db.getConversationThread(root) || ctx.db.getThread(root, { includeQueue: false });
-    for (const candidate of [policyWorkspaces.get(root.toLowerCase()), thread?.meta?.projectRoot, thread?.workspace,
-      record?.workspace !== ctx.db.defaultStudioRoot ? record?.workspace : undefined]) {
-      const result = inspectHostProjectRoot(candidate);
-      if (result.root) return result.root;
+    const reported = [...(Array.isArray(params.workspacePaths) ? params.workspacePaths : []), params.workspace, params.cwd];
+    const bound = [policyWorkspaces.get(root.toLowerCase()), thread?.meta?.projectRoot, thread?.workspace, thread?.cwd,
+      record?.workspace !== ctx.db.defaultStudioRoot ? record?.workspace : undefined];
+    const candidates = params.syncHostPlaybook ? [...reported, ...bound] : [...bound, ...reported];
+    for (const candidate of candidates) {
+      const workspace = normalizeHostWorkspace(candidate);
+      if (workspace) return refineUmbrellaWorkspace(root, workspace) || workspace;
     }
-    const workspace = inspectHostProjectRoot(params.workspace);
-    const cwd = inspectHostProjectRoot(params.cwd);
-    if (workspace.root || cwd.root) return workspace.root || cwd.root;
     return undefined;
   }
 
@@ -156,12 +250,16 @@ export function createScopePolicyModule(ctx) {
 
   function configWorkspace(params = {}, root = policyRoot(params)) {
     const explicit = normalizeHostWorkspace(params.workspace || params.cwd);
-    if (explicit) return resolveSyncWorkspace(explicit);
+    if (explicit) {
+      const resolved = resolveSyncWorkspace(explicit);
+      return root ? refineUmbrellaWorkspace(root, resolved) || resolved : resolved;
+    }
     const thread = ctx.db.getThread(params.threadId || params.parentThreadId || params.taskId || params.id, { includeQueue: false });
     const fallback = normalizeHostWorkspace(thread?.meta?.projectRoot || thread?.workspace || thread?.cwd) ||
       (root && (hostProjectRoot(root, params) || normalizeHostWorkspace(getBoundPolicyWorkspace(root)) ||
         (lastActiveHost.rootConversationId.toLowerCase() === root.toLowerCase() ? normalizeHostWorkspace(lastActiveHost.workspace) : ""))) || "";
-    return fallback ? resolveSyncWorkspace(fallback) : "";
+    const resolved = fallback ? resolveSyncWorkspace(fallback) : "";
+    return root && resolved ? refineUmbrellaWorkspace(root, resolved) || resolved : resolved;
   }
 
   async function resolveConfigWorkspace(params) {
@@ -174,8 +272,8 @@ export function createScopePolicyModule(ctx) {
   function assertUsableRoot(candidate, label = "cwd") {
     const { root, reason } = inspectProjectRoot(candidate, ctx.dataDir);
     if (root) return root;
-    throw Object.assign(new Error(`${label} 不可用（${ROOT_REJECTION_TEXT[reason] || reason}）：${candidate}；已拒绝执行，未回退到默认项目目录。`),
-      { code: "CWD_REJECTED", reason });
+    throw Object.assign(new Error(`${label} 不可用（${ROOT_REJECTION_TEXT[reason] || reason}），已拒绝执行。`),
+      { code: "CWD_REJECTED", reason, details: { reason } });
   }
 
   function explicitExecutionRoot(params = {}) {
@@ -199,6 +297,7 @@ export function createScopePolicyModule(ctx) {
     cwd = "",
     appDataDir = "",
     allowInfer = false,
+    strictIncomplete = false,
   } = {}) {
     const appDir = resolveDefaultAppDataDir(appDataDir || ctx.hostContext.appDataDir, ctx.hostSync.buildHostEnvForDriver());
 
@@ -206,7 +305,7 @@ export function createScopePolicyModule(ctx) {
       const pThread = ctx.db.getThread(parentThreadId, { includeQueue: false });
       const pRoot = pThread?.rootConversationId || pThread?.meta?.rootConversationId || pThread?.hostConversationId || "";
       if (pRoot) {
-        const resolvedParent = resolveConversationRoot(pRoot, appDir);
+        const resolvedParent = resolveConversationRoot(pRoot, appDir, { strictIncomplete });
         // Only overwrite pRoot with Swarm coordinator root if pRoot wasn't already an isolated synthetic conversation
         if (resolvedParent && resolvedParent !== pRoot) return resolvedParent;
         return pRoot;
@@ -215,13 +314,11 @@ export function createScopePolicyModule(ctx) {
 
     const rawConv = String(parentConversationId || conversationId || "").trim();
     if (rawConv) {
-      // Only resolve against Swarm/subagent brain dir when rawConv actually exists in brain/ or members.json;
-      // otherwise preserve rawConv verbatim so unrelated conversations never collide!
-      return resolveConversationRoot(rawConv, appDir);
+      return resolveConversationRoot(rawConv, appDir, { strictIncomplete });
     }
 
     if (allowInfer) {
-      return inferCallingHostConversation({ appDataDir: appDir, cwd, maxAgeMs: 60000 }) || "";
+      return inferCallingHostConversation({ appDataDir: appDir, cwd, maxAgeMs: 60000, strictIncomplete });
     }
 
     return "";
@@ -242,15 +339,22 @@ export function createScopePolicyModule(ctx) {
     return hostId;
   }
 
-  function policyRoot(params = {}) {
+  function policyRoot(params = {}, { strictIncomplete = false } = {}) {
     for (const id of [params.conversationId, params.parentConversationId, params.parentThreadId, params.threadId, params.taskId, params.id]) {
       if (!id) continue;
       const thread = ctx.db.getThread(id, { includeQueue: false }) || ctx.db.getConversationThread(id);
       const mapped = threadPolicyRoot(thread);
-      if (mapped) return mapped;
-      if ((id === params.conversationId || id === params.parentConversationId) && !thread) {
-        return resolveEffectiveRootConversationId({ conversationId: id, appDataDir: params.appDataDir });
+      // A self-binding can be created by passive UI sync while a parent transcript is incomplete.
+      const conversationKey = id === params.conversationId || id === params.parentConversationId;
+      if (strictIncomplete && mapped && (mapped.toLowerCase() === String(id).toLowerCase() ||
+          (thread.isNativeHost && !thread.parentThreadId && mapped.toLowerCase() === thread.hostConversationId.toLowerCase()))) {
+        return resolveEffectiveRootConversationId({ conversationId: mapped, appDataDir: params.appDataDir, strictIncomplete });
       }
+      if (mapped) return mapped;
+      if (conversationKey && !thread) {
+        return resolveEffectiveRootConversationId({ conversationId: id, appDataDir: params.appDataDir, strictIncomplete });
+      }
+      if (conversationKey && strictIncomplete) return null;
     }
     return "";
   }
@@ -261,7 +365,7 @@ export function createScopePolicyModule(ctx) {
     return conversationId ? { ...params, conversationId } : params;
   }
 
-  function readConversationPolicy(rootConversationId, settings = ctx.db.getSettings()) {
+  function readConversationPolicy(rootConversationId, settings = ctx.db.getSettings(), workspace = configWorkspace({}, rootConversationId), externalDispatch = false) {
     const defaultOrchestrationMode = normalizeOrchestrationMode(
       settings.defaultOrchestrationMode,
       settings.defaultDispatchEnabled ? "relay" : "direct",
@@ -269,6 +373,9 @@ export function createScopePolicyModule(ctx) {
     );
     const defaultDispatchEnabled = defaultOrchestrationMode !== "direct";
     const record = rootConversationId ? ctx.db.getConversationPolicyRecord(rootConversationId) : null;
+    const projectEnabled = projectTakeoverEnabled(settings, workspace);
+    const useDispatchDefault = externalDispatch && defaultDispatchEnabled &&
+      settings.projectProfiles?.[projectPathKey(resolveProjectRootSync(workspace, settings.projectProfiles))]?.enabled !== false;
     const orchestrationMode = normalizeOrchestrationMode(
       record?.orchestrationMode,
       rootConversationId === null ? "direct" : defaultOrchestrationMode,
@@ -277,7 +384,8 @@ export function createScopePolicyModule(ctx) {
     return {
       conversationId: rootConversationId, rootConversationId,
       orchestrationMode,
-      dispatchEnabled: record?.dispatchEnabled ?? orchestrationMode !== "direct",
+      projectEnabled, nativePassthrough: !projectEnabled,
+      dispatchEnabled: (projectEnabled || useDispatchDefault) && (record?.dispatchEnabled ?? orchestrationMode !== "direct"),
       defaultOrchestrationMode,
       defaultDispatchEnabled,
       policyRevision: record?.policyRevision ?? 0,
@@ -288,28 +396,39 @@ export function createScopePolicyModule(ctx) {
 
   function dispatchBypass(params, targetThread) {
     const thread = targetThread || (params.threadId && ctx.db.getThread(params.threadId, { includeQueue: false }));
-    if (thread?.role === "curator" && (params._manualCurationBypass === true || thread.meta?.triggerSource === "manual")) return null;
-    const root = policyRoot(params);
+    const manualCuration = thread?.role === "curator" &&
+      (params._manualCurationBypass === true || thread.meta?.triggerSource === "manual");
+    const strict = { strictIncomplete: true };
+    const root = policyRoot(params, strict);
     const related = [
       root,
       threadPolicyRoot(targetThread),
       params.parentThreadId && policyRoot({ parentThreadId: params.parentThreadId }),
-      params.parentConversationId && policyRoot({ conversationId: params.parentConversationId, appDataDir: params.appDataDir }),
-    ].filter(Boolean);
+      params.parentConversationId && policyRoot({ conversationId: params.parentConversationId, appDataDir: params.appDataDir }, strict),
+    ].filter(id => id || id === null);
     for (const id of new Set(related.length ? related : [root])) {
-      const policy = readConversationPolicy(id);
-      if (!policy.dispatchEnabled) {
-        const workspace = configWorkspace({
-          ...params,
-          workspace: params.workspace || thread?.meta?.projectRoot || thread?.workspace,
-          cwd: params.cwd || thread?.cwd,
-        }, id);
+      const workspace = configWorkspace({
+        ...params,
+        workspace: thread?.meta?.projectRoot || thread?.workspace || params.workspace,
+        cwd: thread?.cwd || params.cwd,
+      }, id);
+      const policy = readConversationPolicy(id, undefined, workspace, true);
+      if (!policy.projectEnabled && !policy.dispatchEnabled) {
+        return {
+          ok: true, bypassed: true, code: "project_disabled", mode: "project_disabled",
+          projectEnabled: false, nativePassthrough: true, dispatchEnabled: false, sideEffects: false,
+          summary: "本项目未启用 AgentTower 接管。",
+          instruction: "请直接在宿主会话中继续，使用宿主原生能力。",
+          activeMode: getActiveModeSummary({ conversationId: id, workspace }),
+        };
+      }
+      if (!policy.dispatchEnabled && (!manualCuration || id === null)) {
         return {
           ok: true, bypassed: true, code: "host_direct_only", mode: "host_direct_only",
           orchestrationMode: "direct", dispatchEnabled: false, sideEffects: false,
           conversationId: id, policyRevision: policy.policyRevision, status: "bypassed_by_policy",
           summary: "当前对话已关闭AgentTower子 Agent 派发开关（主会话直出模式）。",
-          instruction: "用户已关闭本对话的子 Agent 派发开关（含外部引擎与宿主原生 invoke_subagent）。请勿重试任何委派工具，直接在当前主会话内独立完成本轮任务。",
+          instruction: "当前对话已关闭编程编排派发，请勿重试派单。宿主内置功能型子 Agent 仍可使用。",
           activeMode: getActiveModeSummary({ conversationId: id, ...(workspace ? { workspace } : {}) }),
         };
       }
@@ -317,9 +436,10 @@ export function createScopePolicyModule(ctx) {
     return null;
   }
 
-  function hostToolGate(root, params, settings, readActiveMode, workspace) {
+  function hostToolGate(root, params, settings, policy, readActiveMode, workspace) {
     const toolName = params.hostToolName;
-    if (!["swarm", "invoke_subagent"].includes(toolName)) return {};
+    if (!toolName && params.hostToolArgs === undefined) return {};
+    if (toolName && !guardedHostTools.has(toolName)) return {};
     const args = params.hostToolArgs || {};
     const caller = String(params.conversationId || "").toLowerCase();
     const nativeKind = toolName === "swarm" ? "swarm" : "subagent";
@@ -328,32 +448,25 @@ export function createScopePolicyModule(ctx) {
       matchesToolArgs: action => action.tool === toolName && Object.entries(action.args).every(([key, value]) => args[key] === value) });
     if (curationTicket) {
       if (caller === root.toLowerCase() && !curationTicket.admittedAt &&
+          readConversationPolicy(root, settings, resolveSyncWorkspace(curationTicket.repoRoot || workspace)).projectEnabled &&
           ctx.specs.admitNativeCuration(curationTicket, root)) {
         return { hostToolAllowed: true, curationTicketAllowed: true, handoffId: curationTicket.handoffId };
       }
-      return { hostToolAllowed: false, hostToolReason: "规范维护票据仅可由对应主会话执行一次。" };
+      return { hostToolAllowed: false, curationTicketRequired: true, hostToolReason: "规范维护票据仅可由对应主会话执行一次。" };
     }
-    if ([args.Prompt, args.brief].some(value => typeof value === "string" &&
-        value.startsWith("[AgentTower Curation Ticket #"))) {
-      return { hostToolAllowed: false, hostToolReason: "规范维护需要有效的原生派遣票据。" };
+    const { name, presetKey, curator, builtin } = nativeHostToolIdentity(toolName, args, settings.presets);
+    if (curator) {
+      return { hostToolAllowed: false, curationTicketRequired: true, hostToolReason: "规范维护需要有效的原生派遣票据。" };
     }
-    const presets = settings.presets || {};
-    if (toolName === "invoke_subagent") {
-      const label = String(args.Role || "").trim().toLowerCase();
-      const curator = label && Object.entries(presets).some(([key, preset]) => preset.group === "curator" &&
-        preset.provider === "antigravity" && [key, preset.label, preset.title].some(value => String(value || "").toLowerCase() === label));
-      return curator ? { hostToolAllowed: false, hostToolReason: "规范维护需要有效的原生派遣票据。" } : {};
+    if (!toolName) return {};
+    if (policy.nativePassthrough) return { hostToolAllowed: true };
+    if (!policy.dispatchEnabled) {
+      if (builtin) {
+        return { hostToolAllowed: true, builtinSubagentAllowed: true };
+      }
+      return { hostToolAllowed: false, hostToolReason: "当前对话已关闭编程编排派发。请勿重试此工具，请在当前会话中继续。" };
     }
-    if (args.action !== "add") return { hostToolAllowed: true };
-    const name = String(args.name || "").trim().toLowerCase();
-    if (!name) return { hostToolAllowed: true };
-    const canonical = value => String(value || "").replace(/-/g, "_").toLowerCase();
-    const presetKey = Object.keys(presets).find(key => presets[key].provider === "antigravity" &&
-      [key, swarmMemberName(key)].some(value => canonical(value) === canonical(name)));
     if (!presetKey) return { hostToolAllowed: true };
-    if (presets[presetKey].group === "curator") {
-      return { hostToolAllowed: false, hostToolReason: "规范维护需要有效的原生派遣票据。" };
-    }
     const active = readActiveMode();
     const enabled = Object.values(active.groups).some(group => group.enabledKeys.includes(presetKey));
     const ticket = ctx.dispatch?.findNativeHandoff({ rootConversationId: root, presetKey, swarmName: name, nativeKind: "swarm" });
@@ -423,6 +536,9 @@ export function createScopePolicyModule(ctx) {
     if (!thread && !member && !ticket) return { ...base, playbookInject: null };
     const workspace = inspectHostProjectRoot(ticket?.cwd || ticket?.repoRoot).root || hostProjectRoot(root, params);
     if (!workspace) return { ...base, playbookInject: null };
+    if (!readConversationPolicy(root, undefined, resolveSyncWorkspace(workspace)).projectEnabled) {
+      return { ...base, playbookInject: null };
+    }
     const [gitTop, gitCommon] = (readOnlyGit(workspace, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]) || "")
       .trim().split(/\r?\n/);
     const hasOwnSpec = Boolean(inspectSpecPath(path.join(workspace, ".agent-tower/spec")));
@@ -473,18 +589,25 @@ export function createScopePolicyModule(ctx) {
   }
 
   function getConversationPolicy(params = {}) {
-    const root = typeof params === "string" ? params : policyRoot(params);
+    const guardedTool = guardedHostTools.has(params?.hostToolName) || (!params?.hostToolName && params?.hostToolArgs !== undefined);
+    const root = typeof params === "string" ? params : policyRoot(params, { strictIncomplete: guardedTool });
     const globalSettingsStamp = params?.syncHostPlaybook === true && ctx.dataDir ? fileStamp(path.join(ctx.dataDir, "global-settings.json")) : null;
     const scopeParams = typeof params === "string" ? {} : params;
-    const candidate = root && params?.syncHostPlaybook === true ? hostProjectRoot(root, scopeParams) : configWorkspace(scopeParams, root);
+    const hostWorkspaceId = (params?.syncHostPlaybook === true || guardedTool) && (root || params.conversationId);
+    const candidate = hostWorkspaceId ? hostProjectRoot(hostWorkspaceId, scopeParams) : configWorkspace(scopeParams, root);
     const workspace = normalizeProjectPath(resolveSyncWorkspace(candidate));
     const settings = ctx.db.getSettings(workspace);
-    const policy = readConversationPolicy(root, settings);
+    const policy = readConversationPolicy(root, settings, workspace);
     const counts = conversationWorkCounts(root);
     let activeMode;
     const readActiveMode = () => activeMode ??= getActiveModeSummary(root, { policy, settings, counts });
-    const responseBase = () => ({ ...policy, ...counts, ...hostToolGate(root, params || {}, settings, readActiveMode, workspace), activeMode: readActiveMode() });
+    const responseBase = () => ({ ...policy, ...counts, ...hostToolGate(root, params || {}, settings, policy, readActiveMode, workspace), activeMode: readActiveMode() });
     if (params?.syncHostPlaybook !== true) return responseBase();
+    if (!policy.projectEnabled) {
+      recordActiveHost(root, params, workspace || null);
+      if (root) ctx.playbookFingerprints.delete(root.toLowerCase());
+      return { ...responseBase(), playbookInject: null };
+    }
     if (params.confirmPlaybookToken) {
       const token = String(params.confirmPlaybookToken);
       const pending = pendingPlaybookCommits.get(token);
@@ -556,7 +679,7 @@ export function createScopePolicyModule(ctx) {
     const root = typeof paramsOrRoot === "string" ? paramsOrRoot : policyRoot(paramsOrRoot || {});
     const workspace = state?.settings ? "" : configWorkspace(typeof paramsOrRoot === "string" ? {} : paramsOrRoot, root);
     const settings = state?.settings ?? ctx.db.getSettings(workspace);
-    const policy = state?.policy ?? readConversationPolicy(root, settings);
+    const policy = state?.policy ?? readConversationPolicy(root, settings, workspace, state?.externalDispatch);
     const activePresets = settings.presets || settings.rolePresets || {};
     const modeProfiles = normalizeModeProfiles(settings.modeProfiles, activePresets, {
       memberPool: settings.memberPool,
@@ -579,14 +702,14 @@ export function createScopePolicyModule(ctx) {
       executor: emptyGroup("executor"),
       reviewer: emptyGroup("reviewer"),
     };
-    if (policy.orchestrationMode === "relay") {
+    if (policy.dispatchEnabled && policy.orchestrationMode === "relay") {
       stages = { advisor: false, executor: true, reviewer: false };
       groups = {
         advisor: emptyGroup("advisor", false),
         executor: profileGroup("executor", modeProfiles.relay.executor, true),
         reviewer: emptyGroup("reviewer", false),
       };
-    } else if (policy.orchestrationMode === "complex") {
+    } else if (policy.dispatchEnabled && policy.orchestrationMode === "complex") {
       stages = {
         advisor: Boolean(modeProfiles.complex.advisor.stageEnabled),
         executor: true,
@@ -614,17 +737,26 @@ export function createScopePolicyModule(ctx) {
   async function setConversationPolicy(params = {}) {
     const root = policyRoot(params);
     const currentSettings = ctx.db.getSettings();
-    const previous = readConversationPolicy(root);
     const hasConversationChange = params.orchestrationMode !== undefined || typeof params.dispatchEnabled === "boolean";
-    if (hasConversationChange && !root) throw new Error("需要提供 conversationId");
+    const hasProjectChange = typeof params.projectEnabled === "boolean";
+    if (root && (hasProjectChange || hasConversationChange) && inspectProjectRoot(params.workspace, ctx.dataDir).reason === "missing") {
+      const liveWorkspace = hostProjectRoot(root, {});
+      if (liveWorkspace) params = { ...params, workspace: liveWorkspace };
+    }
+    const explicitWorkspace = (hasProjectChange || hasConversationChange) && explicitExecutionRoot(params);
+    if (hasProjectChange && !explicitWorkspace) assertUsableRoot(undefined, "workspace");
+    const workspace = hasProjectChange || hasConversationChange ? await resolveConfigWorkspace(params) : "";
+    if (hasProjectChange && !workspace) assertUsableRoot(undefined, "workspace");
+    const disableProject = params.projectEnabled === false;
+    const changeProject = hasProjectChange || Boolean(explicitWorkspace && workspace);
+    if (hasConversationChange && !disableProject && !root) throw new Error("需要提供 conversationId");
+    const previous = readConversationPolicy(root, currentSettings, workspace || undefined);
     const requestedMode = params.orchestrationMode !== undefined
       ? normalizeOrchestrationMode(params.orchestrationMode, "direct", currentSettings.customPipelines)
       : typeof params.dispatchEnabled === "boolean"
         ? (params.dispatchEnabled ? (previous.orchestrationMode === "direct" ? "relay" : previous.orchestrationMode) : "direct")
         : undefined;
     const requestedDispatch = requestedMode !== undefined ? requestedMode !== "direct" : undefined;
-    const explicitWorkspace = hasConversationChange && normalizeHostWorkspace(params.workspace);
-    const workspace = hasConversationChange ? await resolveConfigWorkspace({ ...params, workspace: explicitWorkspace || undefined }) || undefined : undefined;
     const previousDefaultMode = currentSettings.defaultOrchestrationMode;
     const previousDefaultDispatch = currentSettings.defaultDispatchEnabled;
     const hasDefaultChange = params.defaultOrchestrationMode !== undefined || typeof params.defaultDispatchEnabled === "boolean";
@@ -637,7 +769,7 @@ export function createScopePolicyModule(ctx) {
         ...(typeof params.defaultDispatchEnabled === "boolean" ? { defaultDispatchEnabled: nextDefaultMode !== "direct" } : {}),
       });
     }
-    if (hasConversationChange) {
+    if (hasConversationChange && !disableProject) {
       const thread = ctx.db.getConversationThread(root);
       ctx.db.setConversationPolicyRecord({
         conversationId: root,
@@ -648,25 +780,31 @@ export function createScopePolicyModule(ctx) {
         workspace,
         threadId: thread?.id,
       });
-      if (workspace) policyWorkspaces.set(root.toLowerCase(), workspace);
     }
-    recordActiveHost(root, params);
+    if (changeProject) ctx.db.setProjectEnabled(workspace, !disableProject);
+    if (root && workspace) rememberPolicyWorkspace(root.toLowerCase(), workspace);
+    recordActiveHost(root, params, workspace || undefined);
     const nextSettings = ctx.db.getSettings();
+    if (changeProject) ctx.context.emitEvent({ type: "project_config_updated", scope: "project", workspace,
+      ...ctx.catalogSettings.configPayload(workspace, nextSettings) });
     if (hasDefaultChange && (previousDefaultMode !== nextSettings.defaultOrchestrationMode || previousDefaultDispatch !== nextSettings.defaultDispatchEnabled)) {
       ctx.context.emitEvent({ type: "settings_updated", scope: "global", ...ctx.catalogSettings.configPayload("", nextSettings) });
     }
     let cancelledCount = 0;
     let reconciledCount = 0;
-    if (requestedDispatch === false && params.cancelRunning === true) {
+    if ((disableProject || requestedDispatch === false) && params.cancelRunning === true) {
       // Same stop + orphan reaping path as cancelTask, but the frozen queue is preserved for when dispatch resumes.
-      const inRoot = thread => thread && String(threadPolicyRoot(thread)).toLowerCase() === String(root).toLowerCase();
+      const inScope = thread => thread && !thread.isNativeHost && !thread.meta?.isNativeHost &&
+        (disableProject
+          ? projectPathKey(resolveSyncWorkspace(thread.meta?.projectRoot || thread.workspace || thread.cwd)) === projectPathKey(workspace)
+          : String(threadPolicyRoot(thread)).toLowerCase() === String(root).toLowerCase());
       const live = [...ctx.activeRuns.values()].filter(entry => !entry.handle?.passiveHost && !entry.cancelRequested &&
-        inRoot(ctx.db.getThread(entry.threadId, { includeQueue: false })));
+        inScope(ctx.db.getThread(entry.threadId, { includeQueue: false })));
       const liveThreadIds = new Set([...live.map(entry => entry.threadId), ...ctx.pendingTurnStartLocks]);
       const starting = [...ctx.pendingTurnStartLocks].map(id => ctx.db.getThread(id, { includeQueue: false }))
-        .filter(t => inRoot(t) && !t.isNativeHost && !t.meta?.isNativeHost);
+        .filter(inScope);
       const orphans = ctx.db.listThreads({ statuses: ACTIVE_RUN_STATUSES, includeSubagents: true, limit: 500 })
-        .filter(t => !liveThreadIds.has(t.id) && inRoot(t) && ctx.cancellation.computeCancelCapability(t) === "reconcilable_orphan");
+        .filter(t => !liveThreadIds.has(t.id) && inScope(t) && ctx.cancellation.computeCancelCapability(t) === "reconcilable_orphan");
       const targets = [...new Map([...live.map(entry => ctx.db.getThread(entry.threadId, { includeQueue: false })), ...starting, ...orphans]
         .filter(Boolean).map(t => [t.id, t])).values()];
       const results = await Promise.allSettled(targets.map(t => ctx.cancellation.stopThreadExecution(t, { keepQueue: true })));
@@ -676,19 +814,20 @@ export function createScopePolicyModule(ctx) {
         if (r.value.reconciledOrphan) reconciledCount++;
       }
     }
-    const current = readConversationPolicy(root);
-    const switchedToEnabled = previous.orchestrationMode === "direct" && current.orchestrationMode !== "direct" && current.dispatchEnabled;
+    const current = readConversationPolicy(root, undefined, workspace || undefined);
+    const switchedToEnabled = root && !previous.dispatchEnabled && current.dispatchEnabled;
     if (switchedToEnabled) {
       for (const threadId of ctx.db.listThreadsWithQueuedRuns()) {
         const threadRoot = threadPolicyRoot(ctx.db.getThread(threadId, { includeQueue: false }));
         if (String(threadRoot || "").toLowerCase() === String(root || "").toLowerCase()) ctx.execution.drainNextQueuedRun(threadId);
       }
     }
-    const conversationPolicy = getConversationPolicy({ conversationId: root });
-    const activeMode = getActiveModeSummary({ conversationId: root });
-    if (root) ctx.context.emitEvent({ type: "conversation_policy_updated", rootConversationId: root, workspace: params.workspace,
+    const conversationPolicy = getConversationPolicy({ conversationId: root, workspace });
+    const { activeMode } = conversationPolicy;
+    if (root) ctx.context.emitEvent({ type: "conversation_policy_updated", rootConversationId: root, workspace: workspace || params.workspace,
       conversationPolicy, activeMode, cancelledCount, reconciledCount });
     return { ok: true, conversationPolicy, activeMode, cancelledCount, reconciledCount,
+      ...(changeProject ? { projectConfig: ctx.catalogSettings.configPayload(workspace, nextSettings).projectConfig } : {}),
       defaultOrchestrationMode: conversationPolicy.defaultOrchestrationMode,
       defaultDispatchEnabled: conversationPolicy.defaultDispatchEnabled };
   }
@@ -709,7 +848,9 @@ export function createScopePolicyModule(ctx) {
     getConversationPolicy,
     getActiveModeSummary,
     policyRoot,
+    promoteUmbrellaWorkspace,
     readConversationPolicy,
+    refineUmbrellaWorkspace,
     resolveEffectiveRootConversationId,
     setConversationPolicy,
     threadPolicyRoot,

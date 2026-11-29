@@ -3,7 +3,7 @@
  * 保持原 bindGlobalEvents 的注册顺序不变（同一元素同类事件的监听先后即行为契约）。
  */
 import { deriveInteractionMode, normalizePermissionForProvider } from './permissions.js';
-import { BOARD_PAGE_SIZES, EMPTY_MEMBER_FALLBACK, applyThreadToComposerConfig, boardLimitFor, currentOrchestrationMode, getEffectiveConversationId, getEffectiveCwd, getScopedWorktrees, fallbackGroupPreset, isStatusActive, preferredGroupPreset, state, storeBoardPageSize } from './state.js';
+import { BOARD_PAGE_SIZES, EMPTY_MEMBER_FALLBACK, applyThreadToComposerConfig, boardLimitFor, currentOrchestrationMode, getEffectiveConversationId, getEffectiveCwd, getScopedWorktrees, fallbackGroupPreset, isProjectEnabled, isStatusActive, preferredGroupPreset, state, storeBoardPageSize } from './state.js';
 import { resetBoardFollow, scheduleRender, scrollMainToBottom, updateJumpLatestButtonVisibility } from './render.js';
 import { copyPlainText, isEmbeddedHost, rpcCall, showToast } from './net.js';
 import { normalizeProvidersCatalog, normalizeThread, presetDispatchRoute, shortMemberName } from './normalize.js';
@@ -13,11 +13,11 @@ import { cancelCustomModelModal, confirmCustomModelModal, handleModelSelectChang
 import { UNBOUND_CONVERSATION_HINT, closeMemberDrawer, hydrateOrderRunItems, isConversationDispatchEnabled, loadBootstrap, resetForConversation } from './stream.js';
 import { applySystemUpdate, cancelSystemUpdate, checkSystemUpdates, dismissSystemUpdate, handleTwoStageCancel, respondToRequest, rollbackSystemUpdate, setProjectExternalSessionMode, toggleAutoCheckUpdates, toggleDefaultExternalSessionVisible } from './actions.js';
 import { handleCleanupWorktree, handleIntegrateWorktree, loadSelectedWorktreeDiff, refreshWorktreesList, selectWorktree } from './worktree-view.js';
-import { applyCatalogFilter, applyExtLibState, cancelAddGlobalMember, cancelAddMember, cancelSpecCurationTicket, confirmAddGlobalMember, confirmAddMember, confirmSpecProposal, copyText, deleteCustomMember, deleteGlobalCustomMember, dismissSpecProposal, editGlobalRolePreset, editRolePreset, editingGlobalModeProfile, editingModeProfile, gotoProjectSpecsSection, gotoRolePreset, handleArchiveProjectSpecs, handleCleanRuntimeCache, handleInitProjectSpecs, handleResetRosterToGlobal, handleRestoreProjectSpecs, handleSyncPluginSpecTemplates, handleSyncRosterToGlobal, openProjectSpecInEditor, quickEnableTemplateProvider, refreshExtensionProviders, refreshRuntimeCacheStatus, reloadProjectSpecs, removeOrDisableExtension, revealSpecCurationPanel, saveSpecCurationLimits, setEditingModeProfile, setGlobalEditingModeProfile, setGlobalMemberDraftGroup, setGlobalMemberLabel, setGlobalModePreferred, setMemberDraftGroup, setMemberLabel, setModePreferred, setSettingsPane, setSpecCurationDetailOpen, startAddGlobalMember, startAddMember, submitSpecCurationTrigger, submitSpecProposalRevise, toggleCatalogProvider, toggleDefaultSpecEnabled, toggleGlobalMemberDrawer, toggleGlobalModeMember, toggleGlobalModeStage, toggleGlobalPoolGroup, toggleMemberDrawer, toggleModeMember, toggleModeStage, togglePoolGroup, toggleProjectSpec, toggleProjectSpecEnabled, toggleSpecCurationAuto, toggleSpecCurationTriggerBar, toggleSpecProposalRevise, updateGlobalMemberDraftField, updateMemberDraftField, updateSpecCurationDraft } from './config-view.js';
+import { applyCatalogFilter, applyExtLibState, cancelAddGlobalMember, cancelAddMember, cancelSpecCurationTicket, confirmAddGlobalMember, confirmAddMember, confirmSpecProposal, copyText, deleteCustomMember, deleteGlobalCustomMember, dismissSpecProposal, editGlobalRolePreset, editRolePreset, editingGlobalModeProfile, editingModeProfile, gotoProjectSpecsSection, gotoRolePreset, handleArchiveProjectSpecs, handleCleanRuntimeCache, handleInitProjectSpecs, handleResetRosterToGlobal, handleRestoreProjectSpecs, handleSyncPluginSpecTemplates, handleSyncRosterToGlobal, openProjectSpecInEditor, quickEnableTemplateProvider, refreshExtensionProviders, refreshRuntimeCacheStatus, reloadProjectSpecs, removeOrDisableExtension, revealSpecCurationPanel, saveSpecCurationLimits, setEditingModeProfile, setGlobalEditingModeProfile, setGlobalMemberDraftGroup, setGlobalMemberLabel, setGlobalModePreferred, setMemberDraftGroup, setMemberLabel, setModePreferred, setSettingsPane, setSpecCurationDetailOpen, startAddGlobalMember, startAddMember, submitSpecCurationTrigger, submitSpecProposalRevise, toggleCatalogProvider, toggleDefaultProjectEnabled, toggleDefaultSpecEnabled, toggleGlobalMemberDrawer, toggleGlobalModeMember, toggleGlobalModeStage, toggleGlobalPoolGroup, toggleMemberDrawer, toggleModeMember, toggleModeStage, togglePoolGroup, toggleProjectEnabled, toggleProjectSpec, toggleProjectSpecEnabled, toggleSpecCurationAuto, toggleSpecCurationTriggerBar, toggleSpecProposalRevise, updateGlobalMemberDraftField, updateMemberDraftField, updateSpecCurationDraft } from './config-view.js';
 import { openFileInHostOrInspector, setActiveView } from './nav.js';
 import { handleArchiveIdleMembers, handleDeleteThread, jumpToNativeHostConversation, openMemberDrawer } from './members-view.js';
 import { renderBoardView, revealBoardSeq } from './board-view.js';
-import { closeModePopover, focusThreadInComposer, handleChangeDefaultOrchestrationMode, handleComposerSubmit, handleDismissHealthIncident, handleQueueAction, handleSetOrchestrationMode, handleToggleConversationDispatch, openModePopover, positionModePopover, renderComposerState } from './composer.js';
+import { closeModePopover, focusThreadInComposer, handleChangeDefaultOrchestrationMode, handleComposerSubmit, handleDismissHealthIncident, handleQueueAction, handleSetOrchestrationMode, handleSetProjectEnabled, handleToggleConversationDispatch, openModePopover, positionModePopover, renderComposerState } from './composer.js';
 import { applyPresetToDispatchForm, batchRowFromPreset, closeCodeReviewModal, closeCouncilModal, executeRetry, fillBatchTemplate, handleReviewPoolAction, openCouncilModal, openDispatchDrawer, openExtensionWizard, openRetryModal, probeWizardExtension, renderBatchDraftRows, renderDispatchDrawerMode, renderDispatchPermSelect, renderReviewModalState, saveWizardExtension, selectReviewMember, submitCodeReviewModal, submitCouncilSummon, submitDispatchDrawer, triggerAstraCodeReview } from './modals.js';
 import { setThemeMode, toggleStudioTheme } from './theme.js';
 import { toggleSpecBadge } from './widgets.js';
@@ -153,12 +153,22 @@ export function bindGlobalEvents() {
       setSettingsPane('roles');
       return;
     }
+    if (item.dataset.projectPassthrough) {
+      const act = item.dataset.projectPassthrough;
+      closeModePopover(true);
+      if (act === 'disable') void handleSetProjectEnabled(false);
+      else if (act === 'enable') void handleSetProjectEnabled(true);
+      return;
+    }
     const mode = item.dataset.modeOption;
+    const needsEnable = !isProjectEnabled();
     closeModePopover(true);
-    if (mode && mode !== currentOrchestrationMode()) void handleSetOrchestrationMode(mode);
+    if (mode && (mode !== currentOrchestrationMode() || needsEnable)) {
+      void handleSetOrchestrationMode(mode, needsEnable ? { projectEnabled: true } : undefined);
+    }
   };
   modePop?.addEventListener('click', (e) => {
-    chooseModeItem(e.target.closest('[data-mode-option], [data-mode-goto-config], [data-mode-goto-roster]'));
+    chooseModeItem(e.target.closest('[data-mode-option], [data-mode-goto-config], [data-mode-goto-roster], [data-project-passthrough]'));
   });
   modePop?.addEventListener('keydown', (e) => {
     const items = [...modePop.querySelectorAll('[role^="menuitem"]')];
@@ -172,7 +182,7 @@ export function bindGlobalEvents() {
       items[e.key === 'Home' ? 0 : items.length - 1]?.focus({ preventScroll: true });
     } else if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      chooseModeItem(document.activeElement?.closest?.('[data-mode-option], [data-mode-goto-config], [data-mode-goto-roster]'));
+      chooseModeItem(document.activeElement?.closest?.('[data-mode-option], [data-mode-goto-config], [data-mode-goto-roster], [data-project-passthrough]'));
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -186,6 +196,9 @@ export function bindGlobalEvents() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && state.modePopoverOpen && !modePop?.contains(e.target) && e.target !== modePill) closeModePopover(true);
   });
+  document.getElementById('btn-project-enabled')?.addEventListener('click', () => {
+    void toggleProjectEnabled();
+  });
   document.getElementById('btn-settings-toggle-dispatch')?.addEventListener('click', () => {
     void handleToggleConversationDispatch(!isConversationDispatchEnabled());
   });
@@ -193,6 +206,12 @@ export function bindGlobalEvents() {
     void handleChangeDefaultOrchestrationMode(e.target.value);
   });
   document.getElementById('dispatch-paused-strip')?.addEventListener('click', (e) => {
+    const passBtn = e.target.closest('[data-project-passthrough]');
+    if (passBtn) {
+      if (passBtn.dataset.projectPassthrough === 'enable') void handleSetProjectEnabled(true);
+      else if (passBtn.dataset.projectPassthrough === 'disable') void handleSetProjectEnabled(false);
+      return;
+    }
     const btn = e.target.closest('[data-paused-action]');
     if (!btn) return;
     const act = btn.dataset.pausedAction;
@@ -753,7 +772,8 @@ export function bindGlobalEvents() {
   document.getElementById('btn-rollback-system-update')?.addEventListener('click', () => void rollbackSystemUpdate());
   document.getElementById('btn-dismiss-update')?.addEventListener('click', () => void dismissSystemUpdate());
 
-  // v0.3.0 全局「新项目默认开启项目规范（Spec）」/ 项目阵容「同步为全局默认」「恢复为全局默认」（均二次确认）
+  // v0.3.0 全局「新项目默认启用接管」「新项目默认开启项目规范（Spec）」/ 项目阵容「同步为全局默认」「恢复为全局默认」（均二次确认）
+  document.getElementById('btn-default-project-enabled')?.addEventListener('click', () => void toggleDefaultProjectEnabled());
   document.getElementById('btn-default-spec-enabled')?.addEventListener('click', () => void toggleDefaultSpecEnabled());
   document.getElementById('btn-sync-roster-to-global')?.addEventListener('click', () => void handleSyncRosterToGlobal());
   document.getElementById('btn-reset-roster-to-global')?.addEventListener('click', () => void handleResetRosterToGlobal());

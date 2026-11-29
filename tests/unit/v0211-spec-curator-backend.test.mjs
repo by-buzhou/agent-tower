@@ -29,7 +29,7 @@ const specTest = (name, fn, { sequential = false } = {}) => cases.push({ name, f
 
 function open(dir, root) {
   const tower = createOrchestrator({ dataDir: path.join(dir, "control"), defaultStudioRoot: root, catalogLoader: offlineCatalog });
-  tower.db.saveSettings({ defaultSpecEnabled: true });
+  tower.db.saveSettings({ defaultSpecEnabled: true, defaultProjectEnabled: true });
   return tower;
 }
 
@@ -659,7 +659,7 @@ specTest("锁模维护官从 Swarm 黑板结算，驻留成员再派只认新一
   const wakes = [];
   const o = createOrchestrator({ dataDir: path.join(dir, "control"), defaultStudioRoot: cwd, catalogLoader: offlineCatalog,
     hostWakeSender: async message => { wakes.push(message); return { ok: true }; } });
-  o.db.saveSettings({ defaultSpecEnabled: true });
+  o.db.saveSettings({ defaultSpecEnabled: true, defaultProjectEnabled: true });
   o.updateHostContext({ appDataDir });
   const conversationId = "de300000-1111-4111-8111-111111111111";
   const child = "de400000-1111-4111-8111-111111111111";
@@ -763,6 +763,148 @@ specTest("动态配额全链路贯通：单次内联预算直接跟随 totalMaxK
 
   const probe = buildCuratorStaticProbe(root, { specLimits: { singleMaxKb: 4, totalMaxKb: 32 } });
   assert.match(probe, /单篇上限 4096B，总正文 \d+B \/ 32768B/);
+}));
+
+specTest("双层伞目录工作区（外层无 .git 容器 + 内层 Git 子仓）：外部 CLI 自动维护、原生 Stop Hook 续跑与多子仓扇出结算均不死锁", () => withProjectSandbox("c-umbrella", async dir => {
+  const umbrella = plainProject(dir, "umbrella");
+  const innerA = project(umbrella, "repo-a");
+  const innerB = project(umbrella, "repo-b");
+  const appDataDir = plainProject(dir, "appdata");
+  const o = createOrchestrator({ dataDir: path.join(dir, "control"), defaultStudioRoot: umbrella, catalogLoader: offlineCatalog });
+  o.updateHostContext({ appDataDir });
+  const step = (type, step_index, extra) => JSON.stringify({ type, step_index, created_at: new Date().toISOString(), ...extra }) + "\n";
+
+  try {
+    // 1) 单内层子仓：先用外层伞目录切到 complex，子任务落入 innerA，宿主在外层收尾后准时触发 innerA 外部自动维护并收敛 Bootstrap 项目根
+    const convSingle = "f1111111-1111-4111-8111-111111111111";
+    const transcriptSingle = `brain/${convSingle}/.system_generated/logs/transcript.jsonl`;
+    write(appDataDir, transcriptSingle, step("USER_INPUT", 1, { content: "fix inner repo" }) +
+      step("PLANNER_RESPONSE", 2, { status: "DONE", tool_calls: [{ name: "read_file", args: { path: "x" } }] }));
+    await o.specCuration({ action: "setEnabled", cwd: innerA, enabled: true });
+    await o.specCuration({ action: "setAuto", cwd: innerA, autoTrigger: true });
+    assert.equal(o.db.isProjectSpecEnabled(umbrella), false);
+
+    const calls = driver(o, options => completed(options.prompt.includes("[ROLE: SPEC CURATOR]") ? none : "work done"));
+    await o.setConversationPolicy({ conversationId: convSingle, workspace: umbrella, cwd: umbrella, orchestrationMode: "complex" });
+    await o.getBootstrap({ conversationId: convSingle, workspace: umbrella, appDataDir });
+    await o.delegateTask({ cwd: innerA, conversationId: convSingle, presetKey: "executor_codex", task: "implement feature", mode: "wait" });
+    await delay(260);
+    assert.equal(calls.length, 1, "宿主回合未收尾前不得抢跑自动维护");
+
+    fs.appendFileSync(path.join(appDataDir, transcriptSingle), step("GENERIC", 3, { status: "DONE", content: "ok" }) +
+      step("PLANNER_RESPONSE", 4, { status: "DONE", content: "all settled", tool_calls: [] }));
+    const autoSingle = new Promise(resolve => {
+      const stop = o.subscribe(ev => {
+        if (ev.type === "spec_curation_updated" && ev.curation.lastNoChange?.triggerSource === "auto") {
+          stop();
+          resolve(ev);
+        }
+      });
+    });
+    const bootAfter = await o.getBootstrap({ conversationId: convSingle, workspace: umbrella, appDataDir });
+    const settledEv = await within(autoSingle, 5000, "umbrella settled host auto-curation");
+    assert.equal(calls.length, 2);
+    assert.equal(path.resolve(calls[1].cwd), path.resolve(innerA));
+    assert.equal(path.resolve(settledEv.workspace), path.resolve(innerA));
+    assert.equal(path.resolve(bootAfter.workspace), path.resolve(innerA), "Bootstrap 应从空壳外层自动收敛至内层真实仓库");
+    assert.equal(bootAfter.specCuration.specEnabled, true);
+    assert.equal(bootAfter.specCuration.autoTrigger, true);
+    assert.equal(fs.existsSync(path.join(umbrella, specRoot)), false, "外层伞目录严禁污染生成 spec 目录");
+
+    // 2) 原生维护官 Stop Hook：Hook 传入外层 umbrella cwd 时仍定位 innerA 单次续跑，且 PreToolUse 门禁凭外层 cwd 放行票据
+    await o.saveSettings({
+      workspace: innerA,
+      presets: { curator_agy: { group: "curator", provider: "antigravity", model: "flash" } },
+      modeProfiles: { complex: { curator: { enabledKeys: ["curator_agy"], preferredKey: "curator_agy" } } },
+    });
+    await o.delegateTask({ cwd: innerA, conversationId: convSingle, presetKey: "executor_codex", task: "second work", mode: "wait" });
+    const stopRes = await o.specCuration({ action: "stopHookCheck", conversationId: convSingle, cwd: umbrella, appDataDir });
+    assert.equal(stopRes.decision, "continue");
+    assert.match(stopRes.reason, /\[AgentTower Auto-Curation\][\s\S]*invoke_subagent/);
+    const dupStop = await o.specCuration({ action: "stopHookCheck", conversationId: convSingle, cwd: umbrella, appDataDir });
+    assert.deepEqual(dupStop, {}, "同一干活水位下重复 Stop Hook 严禁二次放行");
+    const handoff = (await o.specCuration({ action: "status", cwd: innerA })).curation.activeHandoffId;
+    assert.ok(handoff);
+    const parsedArgs = JSON.parse(/参数 (\{.*\})。严禁调用/.exec(stopRes.reason)[1]);
+    const gate = o.getConversationPolicy({
+      conversationId: convSingle, cwd: umbrella, workspace: umbrella, appDataDir,
+      hostToolName: "invoke_subagent", hostToolArgs: parsedArgs,
+    });
+    assert.equal(gate.curationTicketAllowed, true, "外层 cwd 触发的 PreToolUse 门禁必须认领通过内层原生维护官票据");
+
+    // 3) 同一会话横跨两个平行内层子仓（innerA + innerB）：不强行塌缩绑定，且宿主收尾后两子仓各自独立触发外部自动维护
+    await o.saveSettings({
+      workspace: innerA,
+      modeProfiles: { complex: { curator: { enabledKeys: ["curator_codex"], preferredKey: "curator_codex" } } },
+    });
+    await o.specCuration({ action: "cancelTicket", cwd: innerA });
+    await o.specCuration({ action: "setEnabled", cwd: innerB, enabled: true });
+    await o.specCuration({ action: "setAuto", cwd: innerB, autoTrigger: true });
+
+    const convMulti = "f2222222-2222-4222-8222-222222222222";
+    const transcriptMulti = `brain/${convMulti}/.system_generated/logs/transcript.jsonl`;
+    write(appDataDir, transcriptMulti, step("USER_INPUT", 1, { content: "touch both repos" }) +
+      step("PLANNER_RESPONSE", 2, { status: "DONE", tool_calls: [{ name: "read_file", args: { path: "y" } }] }));
+    await o.setConversationPolicy({ conversationId: convMulti, workspace: umbrella, cwd: umbrella, orchestrationMode: "complex" });
+    await o.getBootstrap({ conversationId: convMulti, workspace: umbrella, appDataDir });
+    await o.delegateTask({ cwd: innerA, conversationId: convMulti, presetKey: "executor_codex", task: "work A", mode: "wait" });
+    await o.delegateTask({ cwd: innerB, conversationId: convMulti, presetKey: "executor_codex", task: "work B", mode: "wait" });
+
+    const seenWorkspaces = new Set();
+    const bothAuto = new Promise(resolve => {
+      const stop = o.subscribe(ev => {
+        if (ev.type === "spec_curation_updated" && ev.curation.lastNoChange?.triggerSource === "auto") {
+          seenWorkspaces.add(path.resolve(ev.workspace));
+          if (seenWorkspaces.has(path.resolve(innerA)) && seenWorkspaces.has(path.resolve(innerB))) {
+            stop();
+            resolve();
+          }
+        }
+      });
+    });
+    fs.appendFileSync(path.join(appDataDir, transcriptMulti), step("GENERIC", 3, { status: "DONE", content: "ok" }) +
+      step("PLANNER_RESPONSE", 4, { status: "DONE", content: "both done", tool_calls: [] }));
+    await o.getBootstrap({ conversationId: convMulti, workspace: umbrella, appDataDir });
+    await within(bothAuto, 5000, "multi-repo umbrella fan-out auto-curation");
+    assert.equal(seenWorkspaces.size, 2);
+
+    // 4) 守护进程热切/冷重启后（nativeWatchers 与 hostSettlement 为空）且外层伞目录未接管（defaultProjectEnabled: false）：
+    //    顶层主会话 Stop Hook 传入外层 umbrella cwd 时，仍能静默唤醒内层已接管子仓的外部 CLI 自动维护
+    const convRestart = "f3333333-3333-4333-8333-333333333333";
+    const transcriptRestart = `brain/${convRestart}/.system_generated/logs/transcript.jsonl`;
+    write(appDataDir, transcriptRestart, step("USER_INPUT", 1, { content: "work before daemon cutover" }) +
+      step("PLANNER_RESPONSE", 2, { status: "DONE", content: "cutover finished", tool_calls: [] }));
+    await o.saveSettings({ workspace: umbrella, projectEnabled: false });
+    await o.setConversationPolicy({ conversationId: convRestart, workspace: innerA, cwd: innerA, orchestrationMode: "complex" });
+    await o.delegateTask({ cwd: innerA, conversationId: convRestart, presetKey: "executor_codex", task: "pre-cutover work", mode: "wait" });
+    await o.shutdown();
+
+    const restarted = createOrchestrator({ dataDir: path.join(dir, "control"), defaultStudioRoot: umbrella, catalogLoader: offlineCatalog });
+    restarted.updateHostContext({ appDataDir });
+    try {
+      assert.equal(restarted.db.isProjectEnabled(umbrella), false, "外层伞目录保持纯原生未接管状态");
+      assert.equal(restarted.db.isProjectEnabled(innerA), true);
+      const restartCalls = driver(restarted, options => completed(options.prompt.includes("[ROLE: SPEC CURATOR]") ? none : "noop"));
+      const postCutoverAuto = new Promise(resolve => {
+        const stop = restarted.subscribe(ev => {
+          if (ev.type === "spec_curation_updated" && ev.curation.lastNoChange?.triggerSource === "auto" &&
+              path.resolve(ev.workspace) === path.resolve(innerA)) {
+            stop();
+            resolve(ev);
+          }
+        });
+      });
+      const stopCheckRes = await restarted.specCuration({ action: "stopHookCheck", conversationId: convRestart, cwd: umbrella, appDataDir });
+      assert.deepEqual(stopCheckRes, {}, "外部 CLI 维护官在 Stop Hook 中仅静默排程，不向宿主返回 continue");
+      await within(postCutoverAuto, 5000, "post-cutover stopHookCheck wakes external auto-curation");
+      assert.equal(restartCalls.length, 1);
+      assert.equal(path.resolve(restartCalls[0].cwd), path.resolve(innerA));
+    } finally {
+      await restarted.shutdown();
+    }
+  } finally {
+    await o.shutdown().catch(() => {});
+  }
 }));
 
 test("v0.2.11 后端规范维护契约", { concurrency: 8 }, async t => {

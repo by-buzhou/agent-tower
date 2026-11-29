@@ -342,6 +342,18 @@
                 <div class="set-row">
                   <div class="set-row-main">
                     <div class="set-row-title">
+                      <span id="lbl-project-enabled">在本项目启用 AgentTower 接管</span>
+                      <span id="project-enabled-badge" class="set-source-badge is-template">未启用 · 原生透传</span>
+                    </div>
+                    <p id="project-enabled-desc" class="set-row-desc">关闭时零注入、不建目录，原生子 Agent 全部放行</p>
+                  </div>
+                  <button type="button" id="btn-project-enabled" class="set-switch" role="switch" aria-checked="false" aria-labelledby="lbl-project-enabled" aria-describedby="project-enabled-desc">
+                    <span class="set-switch-track" aria-hidden="true"><span class="set-switch-thumb"></span></span>
+                  </button>
+                </div>
+                <div class="set-row">
+                  <div class="set-row-main">
+                    <div class="set-row-title">
                       <span id="lbl-conv-dispatch">当前对话子 Agent 派发</span>
                       <span id="settings-conv-dispatch-badge" class="health-mini-badge warn">直出 · 已关闭</span>
                     </div>
@@ -433,6 +445,15 @@
                     <option value="relay">简单模式</option>
                     <option value="complex">复杂自定义</option>
                   </select>
+                </div>
+                <div class="set-row">
+                  <div class="set-row-main">
+                    <div class="set-row-title"><span id="lbl-default-project-enabled">新项目默认启用 AgentTower 接管</span> <span id="default-project-save-status" class="set-inline-status" role="status" aria-live="polite"></span></div>
+                    <p id="default-project-enabled-desc" class="set-row-desc">关闭时新项目默认纯原生透传</p>
+                  </div>
+                  <button type="button" id="btn-default-project-enabled" class="set-switch" role="switch" aria-checked="false" aria-labelledby="lbl-default-project-enabled" aria-describedby="default-project-enabled-desc">
+                    <span class="set-switch-track" aria-hidden="true"><span class="set-switch-thumb"></span></span>
+                  </button>
                 </div>
                 <div class="set-row">
                   <div class="set-row-main">

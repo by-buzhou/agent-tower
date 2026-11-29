@@ -8,7 +8,6 @@
  * 本文件只做组合：安装 DOM 护栏与自绘下拉 → 写入环境相关初始状态 → 注册视图 → 绑定全局事件 →
  * 首屏同步渲染与秒表 → window.load 后延迟网络同步。各子模块位于 ./ui/*.js，顶层零副作用。
  */
-import { fileUriToPath, normalizeProjectPath } from './ui/format.js';
 import { installInnerHtmlNoopGuard } from './ui/dom-guards.js';
 import { FALLBACK_PROVIDERS, ROLE_SLOT_META, STUDIO_FRONTEND_BUILD, getHostConversationId, getInitialQueryConversationId, getInitialQueryWorkspace, boardLimitFor, readStoredBoardPageSize, readStoredSettingsPane, seedPreset, settingsScopeOf, state } from './ui/state.js';
 import { registerViews, renderApp, scheduleRender } from './ui/render.js';
@@ -16,7 +15,7 @@ import { isEmbeddedHost, showToast } from './ui/net.js';
 import { normalizeProvidersCatalog } from './ui/normalize.js';
 import { hasPendingGlobalPresetChanges, hasPendingPresetChanges, restorePresetDrafts, saveAllGlobalRolePresets, saveAllRolePresets } from './ui/presets.js';
 import { presetOptions, syncComposerSelects } from './ui/options.js';
-import { connectRealtimeStream, loadBootstrap, recoverBootstrap, resetForConversation } from './ui/stream.js';
+import { applyHostWorkspaceChange, connectRealtimeStream, loadBootstrap, recoverBootstrap, resolveEmbeddedHostWorkspace, resetForConversation } from './ui/stream.js';
 import { renderDiffView } from './ui/worktree-view.js';
 import { editGlobalRolePreset, editRolePreset, refreshExtensionProviders, renderGlobalSettingsView, renderSettingsView } from './ui/config-view.js';
 import { renderBoardView } from './ui/board-view.js';
@@ -29,26 +28,10 @@ import { bindGlobalEvents } from './ui/events.js';
 /* ========================================================================
  * 15. 零阻塞首屏启动入口：同步完成首屏渲染后异步建连与宿主工作区对齐
  * ======================================================================== */
-async function resolveInitialHostWorkspace() {
-  if (state.workspace) return state.workspace;
-  if (!window.sidecar?.getWorkspaceUris) return '';
-  try {
-    const uris = await Promise.race([
-      window.sidecar.getWorkspaceUris(),
-      new Promise((resolve) => setTimeout(() => resolve([]), 250)),
-    ]);
-    if (Array.isArray(uris) && uris.length > 0) {
-      const resolved = normalizeProjectPath(fileUriToPath(uris[0]));
-      if (resolved) state.workspace = resolved;
-    }
-  } catch {}
-  return state.workspace;
-}
-
 function checkHostConversationChange() {
   if (!isEmbeddedHost()) return false;
   const liveHostConv = getHostConversationId();
-  if (!liveHostConv || liveHostConv === state.activeConversationId) return false;
+  if (liveHostConv === state.activeConversationId) return false;
   void resetForConversation(liveHostConv);
   return true;
 }
@@ -61,18 +44,9 @@ function flushPendingAllPresets() {
 }
 
 function startDeferredNetworkSync() {
-  // 严格单会话隔离：工作区变更仅更新新建外部任务默认 cwd 提示，严禁跨对话切换项目或混入数据
-  if (window.sidecar?.onWorkspaceChange) {
-    window.sidecar.onWorkspaceChange((uris) => {
-      const nextWs = Array.isArray(uris) && uris.length > 0 ? normalizeProjectPath(fileUriToPath(uris[0])) : '';
-      if (nextWs) {
-        state.workspace = nextWs;
-      }
-    });
-  }
-
-  const workspaceReady = resolveInitialHostWorkspace();
-  const bootstrap = getHostConversationId() ? loadBootstrap() : workspaceReady.then(() => loadBootstrap());
+  window.sidecar?.onWorkspaceChange?.(applyHostWorkspaceChange);
+  const workspaceReady = resolveEmbeddedHostWorkspace();
+  const bootstrap = workspaceReady.then(() => loadBootstrap());
   bootstrap
     .then(() => flushPendingAllPresets())
     .then(() => void refreshExtensionProviders(true))

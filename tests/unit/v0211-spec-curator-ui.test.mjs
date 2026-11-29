@@ -503,6 +503,13 @@ test("服务端 invalid / conflict 提案（pendingProposal 为空）仍展示�
   assert.equal(S.currentSpecCuration().pendingProposal, null);
   state.workspace = WORKSPACE;
   S.applySpecCurationPayload(curation({ autoTrigger: true, pendingProposal: proposal({ id: "sprop_ok" }) }));
+  // 外层伞目录曾缓存过 projectSpecs.data，一旦当前会话出现内层子仓线程，specCurationWorkspace 立即跟随内层子仓并接纳内层快照
+  state.projectSpecs.data = { workspace: "F:/umbrella", specs: [] };
+  state.threadsMap.set("thr_inner", { id: "thr_inner", rootConversationId: "conv-curator", projectRoot: "F:/umbrella/inner-repo", status: "completed", updatedAt: 10 });
+  assert.equal(S.specCurationWorkspace(), "F:/umbrella/inner-repo");
+  assert.equal(S.applySpecCurationPayload({ workspace: "F:/umbrella/inner-repo", specEnabled: true, autoTrigger: true, pendingProposal: proposal({ id: "sprop_inner" }) }), true);
+  assert.equal(S.currentSpecCuration().pendingProposal.id, "sprop_inner");
+  state.threadsMap.delete("thr_inner");
   state.conversationUnbound = true;
   assert.equal(S.currentSpecCuration().autoTrigger, false);
   assert.equal(S.currentSpecCuration().pendingProposal, null);

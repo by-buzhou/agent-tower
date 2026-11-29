@@ -45,6 +45,24 @@ export function swarmMemberName(key) {
   return `${name.slice(0, 15)}-${createHash("sha256").update(name).digest("hex").slice(0, 8)}`;
 }
 
+const BUILTIN_HOST_SUBAGENTS = new Set(["browser", "research", "image-generator", "firestore-rules-author"]);
+export function nativeHostToolIdentity(toolName, args = {}, presets = {}) {
+  const type = String(args.TypeName ?? args.typeName ?? args.subagent_type ?? "").trim().toLowerCase();
+  const role = args.Role || args.role || (toolName === "invoke_subagent" && (args.SubagentName || args.name || args.agent));
+  const label = String(role || "").trim().toLowerCase();
+  const curatorRole = label === "curator" || (label && Object.entries(presets).some(([key, preset]) =>
+    preset.group === "curator" && preset.provider === "antigravity" &&
+    [key, preset.label, preset.title].some(value => String(value || "").toLowerCase() === label)));
+  const name = toolName === "swarm" && args.action === "add" ? String(args.name || "").trim().toLowerCase() : "";
+  const canonical = value => value.replace(/-/g, "_").toLowerCase();
+  const presetKey = name && Object.keys(presets).find(key => presets[key].provider === "antigravity" &&
+    [key, swarmMemberName(key)].some(value => canonical(value) === canonical(name)));
+  const ticketMarker = [args.Prompt, args.prompt, args.Task, args.brief].some(value =>
+    typeof value === "string" && value.trimStart().startsWith("[AgentTower Curation Ticket #"));
+  return { name, presetKey, builtin: toolName === "invoke_subagent" && BUILTIN_HOST_SUBAGENTS.has(type),
+    curator: ticketMarker || curatorRole || name === "curator" || presets[presetKey]?.group === "curator" };
+}
+
 export const DEFAULT_ROLE_PRESETS = Object.freeze({
   curator_codex: Object.freeze({
     key: "curator_codex", group: "curator", label: "规范维护官 · GPT-6.2 Astra",
@@ -2019,10 +2037,11 @@ export function normalizeMemberPool(rawPool = {}, activePresets = DEFAULT_ROLE_P
   }
   return result;
 }
-export const MODE_PLAYBOOK_REVISION = 5;
-export const INLINE_PLAIN_REPORT_RULE = "自然融合白话汇报（取代段末白话解读）：每点用人话讲清直观效果并顺畅带出关键机制、文件与真实结果/风险，禁机械复读口头禅。简短确认与子 Agent 汇报豁免。";
+export const MODE_PLAYBOOK_REVISION = 6;
+export const INLINE_PLAIN_REPORT_RULE = "自然融合白话汇报取代段末白话:先讲效果,带机制/文件/结果/风险,禁口头禅,简答/子Agent豁免。";
 export function modeRosterSummary(profile, activePresets, { preferred = false, descriptionLimit = 20, compact = false } = {}) {
   const keys = Array.isArray(profile?.enabledKeys) ? profile.enabledKeys : [];
+  const sep = compact ? "," : "、";
   return keys.map(key => {
     const preset = activePresets?.[key];
     const star = preferred && key === profile?.preferredKey ? "★" : "";
@@ -2037,44 +2056,44 @@ export function modeRosterSummary(profile, activePresets, { preferred = false, d
       const model = String(preset?.model || ROUTER_DEFAULT_MODEL).trim() || ROUTER_DEFAULT_MODEL;
       const target = provider && !model.toLowerCase().startsWith(`${provider.toLowerCase()}/`) ? `${provider}/${model}` : model;
       const effort = String(preset?.effort || "").trim() || "inherit";
-      route = `${key} · ${target}(${effort})`;
+      route = compact ? `${key}:${target}(${effort})` : `${key} · ${target}(${effort})`;
     }
     const body = `${route}${shortDesc ? `｜${shortDesc}` : ""}`;
     // Compact mode drops the label, so the brackets would only delimit nothing; omit them to save budget.
     return compact ? `${star}${body}` : `${star}${label}[${body}]`;
-  }).join("、") || "无可用成员";
+  }).join(sep) || "无可用成员";
 }
 export function buildModePlaybook({ orchestrationMode, presetRevision = 0, presets, modeProfiles, memberPool, relayTargetPresetKey = "executor_codex", customPipelines = {} } = {}) {
   const mode = normalizeOrchestrationMode(orchestrationMode, "direct", customPipelines);
   const header = `<agent_tower_mode mode="${mode}" rev="${Number(presetRevision) || 0}">`;
   const end = "</agent_tower_mode>";
-  if (mode === "direct") return [header, "[当前模式：⚡ 直出模式（派发总闸已关闭）]",
-    "1. 严禁调用 delegate_task / delegate_parallel_batch / thread_launch / review_code 及宿主委派工具。",
-    "2. 即使用户在对话中点名某成员，也必须直接回复「当前处于直出模式已拦截派发，如需调用请在AgentTower顶栏切换模式」，并由主会话独立完成任务。",
+  if (mode === "direct") return [header, "[⚡ 直出模式（派发总闸已关闭）]",
+    "1. 请勿调用 delegate_task / delegate_parallel_batch / thread_launch / review_code 或宿主编程编排工具。内置 browser、research、image-generator、firestore-rules-author 可用。",
+    "2. 即使用户在对话中点名某成员，须回复「当前处于直出模式已拦截派发，请在AgentTower顶栏切换模式」并独立完成。",
     "3. 当前会话待出队队列已冻结，切勿重试派单。", `4. ${INLINE_PLAIN_REPORT_RULE}`, end].join("\n");
 
   const activePresets = mergeActivePresets(presets, [], { rosterVersion: presets === undefined ? 1 : 2 });
   const profile = normalizeModeProfiles(modeProfiles, activePresets, { memberPool, relayTargetPresetKey })[mode];
-  const intent = "勾选名单与阶段开关为可用上限池。L0 问答、拍板或核心<=4文件(不含单测)明确改动：0 派直答。L1 单域强耦合(含单测)选 1 人 shared，禁拆源码与单测；L2 多独立低耦合模块读 agent-tower-plan 选 2～4 人用独立 Worktree（原生 swarm 用 workspace:\"share\"，禁绕开★原生成员）。按点名→★首选（单兵默认选★；并派主力轨必含★，余轨按专长/空闲复用补位）选人。";
+  const intent = "可用上限池 L0 问答/拍板/明确改动<=4核心文件(不含单测)0派直答;L1 强耦合1人shared禁拆单测;L2 独立低耦合读agent-tower-plan,2~4轨Worktree(原生workspace:\"share\"禁绕开★);点名→★(单兵/并派主力) ";
   function render(group) {
-    const lines = mode === "relay" ? ["[当前模式：⚡ 简单模式]", `1. ${intent}`, `2. 执行官单派或并发派发：${group("executor")}。只读须传 executionIntent:\"read\"，默认可写。禁调军师团与 review_code。`,
-      "3. 有 Worktree 成果才检查 worktree_diff、合入并验证。"] : ["[当前模式：⚡ 复杂自定义模式]", `1. ${intent} 执行官：${group("executor")}`,
-      profile.advisor.stageEnabled ? `2. L3 军师阶段开启：仅用户要求讨论或有方案分歧时读 agent-tower-council 技能盲评。军师：${group("advisor")}` : "2. 军师阶段已关闭，不调军师。",
-      profile.reviewer.stageEnabled ? `3. L3 审核阶段开启：仅实质代码/配置改动合入后调 review_code。纯问答/讨论跳过。审核官：${group("reviewer")}` : "3. 独立审核阶段已关闭，不调 review_code。改码由主会话自审并标注。"];
+    const lines = mode === "relay" ? ["[⚡ 简单模式]", `1. ${intent}`, `2. 执行官单派或并发派发:${group("executor")}。只读传 executionIntent:"read",默认可写;禁调军师团与 review_code。`,
+      "3. 有 Worktree 成果才查 worktree_diff、合入并验证。"] : ["复杂自定义模式", `1. ${intent}执行:${group("executor")}`,
+      profile.advisor.stageEnabled ? `2. L3军师开(应邀讨论/分歧才读agent-tower-council盲评):${group("advisor")}` : "2. 军师阶段已关闭，不调军师。",
+      profile.reviewer.stageEnabled ? `3. L3审核开(代码/配置合入后调review_code,讨论跳过):${group("reviewer")}` : "3. 独立审核阶段已关闭，不调 review_code，主会话自审。"];
     return [header, ...lines, `4. ${INLINE_PLAIN_REPORT_RULE}`, end].join("\n");
   }
   const summary = (descriptionLimit, compact = false) => render(name => modeRosterSummary(profile[name], activePresets, {
     preferred: name !== "advisor", descriptionLimit, compact,
   }));
   const full = summary(20);
-  if (Buffer.byteLength(full) <= 1536) return full;
+  if (Buffer.byteLength(full) <= 1024) return full;
   for (const length of [8, 0]) {
     const compact = summary(length, true);
-    if (Buffer.byteLength(compact) <= 1536) return compact;
+    if (Buffer.byteLength(compact) <= 1024) return compact;
   }
   // Even IDs alone can exceed the budget. Refer to the complete authorized roster, never a partial ID.
   const digest = createHash("sha256").update(full).digest("hex").slice(0, 12);
-  return render(name => `见 orchestrator_capabilities 的 activeMode.groups.${name}.enabledKeys 与 presets（${digest}）`);
+  return render(name => `见 orchestrator_capabilities 的 activeMode.groups.${name}.enabledKeys (${digest})`);
 }
 export function roleMemberGroup(role) {
   if (String(role || "").trim().toLowerCase() === "curator") return "curator";

@@ -380,7 +380,7 @@ export function createExecutionModule(ctx) {
 
     if (!preparation) runEntry.handle = handle;
     const root = ctx.scopePolicy.threadPolicyRoot(updatedThread);
-    const curPolicy = root ? ctx.scopePolicy.readConversationPolicy(root) : null;
+    const curPolicy = root ? ctx.scopePolicy.readConversationPolicy(root, undefined, thread.workspace, true) : null;
     if (root && curPolicy?.dispatchEnabled && !ctx.db.getConversationPolicyRecord(root)) {
       ctx.db.setConversationPolicyRecord({ conversationId: root, orchestrationMode: curPolicy.orchestrationMode, dispatchEnabled: curPolicy.dispatchEnabled, source: 'latched', threadId });
       ctx.context.emitEvent({ type: 'conversation_policy_updated', rootConversationId: root, threadId,

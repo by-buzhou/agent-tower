@@ -47,7 +47,8 @@ const SENSITIVE_PATTERNS = [
   /^[a-z]:\/users\/[^/]+\/?$/, // a user's home root itself (its sub-folders stay allowed)
   /^\/(?:home|users)\/[^/]+\/?$/, // POSIX home roots
   /^\/(?:home|users)\/?$/,
-  /^(?:[a-z]:\/users|\/(?:home|users))\/[^/]+\/(?:appdata\/local\/temp|desktop)(?:\/|$)/, // per-user roots only
+  /^(?:[a-z]:\/users|\/(?:home|users))\/[^/]+\/appdata\/local\/temp(?:\/|$)/,
+  /^(?:[a-z]:\/users|\/(?:home|users))\/[^/]+\/desktop\/?$/,
   /^\/(?:private\/etc|system|library|applications|etc|usr|bin|sbin|dev|proc|sys|root|(?:private\/)?var\/root)(?:\/|$)/,
   /^\/volumes\/?$/,
 ];
@@ -151,6 +152,9 @@ export function inspectProjectRoot(p, control) {
   }
 }
 export function rootRejection(p, control) { return inspectProjectRoot(p, control).reason; }
+export function recoverDefaultStudioRoot(root, control) {
+  return process.env.AGENT_TOWER_TEST_ROOT || rootRejection(root, control) !== "missing" ? root : ensureMainRoot();
+}
 export function safeRoot(p, fallback, control) {
   return inspectProjectRoot(p, control).root ?? (fallback === MAIN_ROOT ? ensureMainRoot() : fallback);
 }
@@ -343,7 +347,9 @@ export function atomicJson(file, obj) {
   }
 }
 export function rotateLog(root, name, message) {
-  const dir = studioDir(root, "logs");
+  rotateLogFile(studioDir(root, "logs"), name, message);
+}
+function rotateLogFile(dir, name, message) {
   const file = child(dir, name);
   const line = `[${new Date().toISOString()}] ${message}\n`;
   if (

@@ -601,42 +601,31 @@ async function withShadowIndex(worktreePath, readIndex, { repoRoot = "", preserv
   }
 }
 
+async function readDiff(cwd, revisions, filePath, includePatch, env) {
+  const args = ["--no-optional-locks", "--literal-pathspecs", "diff", ...(env ? ["--cached"] : []), "--no-ext-diff", "--submodule=short"];
+  const read = (options, file = filePath) => runGit(
+    [...args, ...options, ...revisions, "--", ...(file ? [file] : [])], { cwd, env });
+  // Wait for every Git reader before allowing the shadow index to be removed.
+  const results = await Promise.allSettled([
+    read(["--numstat", "-z"]),
+    read(["--name-status", "-z"]),
+    includePatch ? read(["--no-color", "--src-prefix=a/", "--dst-prefix=b/"]) : null,
+    // Scope indicators describe the entire checkout, even while inspecting a single file.
+    filePath ? read(["--name-only", "--no-renames", "-z"], null) : null,
+  ]);
+  const [numstat, nameStatus, patch, allNames] = results.map(result => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value?.stdout ?? "";
+  });
+  return { diff: patch, numstatRaw: numstat, nameStatusRaw: nameStatus, allNames };
+}
+
 /**
  * Capture the combined branch and working-tree diff using temporary Git storage.
  */
-export async function buildShadowUnifiedDiff(worktreePath, compareBaseSha, filePath) {
-  return withShadowIndex(worktreePath, async shadowEnv => {
-    const diffArgs = [
-      "diff",
-      "--cached",
-      "--no-color",
-      "--no-ext-diff",
-      "--src-prefix=a/",
-      "--dst-prefix=b/",
-      compareBaseSha,
-    ];
-    const numstatArgs = ["diff", "--cached", "--numstat", compareBaseSha];
-    const nameStatusArgs = ["diff", "--cached", "--name-status", compareBaseSha];
-
-    if (filePath) {
-      diffArgs.push("--", filePath);
-      numstatArgs.push("--", filePath);
-      nameStatusArgs.push("--", filePath);
-    }
-
-    const results = await Promise.allSettled([diffArgs, numstatArgs, nameStatusArgs]
-      .map(args => runGit(["--no-optional-locks", ...args], { cwd: worktreePath, env: shadowEnv })));
-    const [diffRes, numRes, statusRes] = results.map(result => {
-      if (result.status === "rejected") throw result.reason;
-      return result.value;
-    });
-
-    return {
-      diff: diffRes.stdout,
-      numstatRaw: numRes.stdout,
-      nameStatusRaw: statusRes.stdout,
-    };
-  });
+export async function buildShadowUnifiedDiff(worktreePath, compareBaseSha, filePath, includePatch = true) {
+  return withShadowIndex(worktreePath, env => readDiff(worktreePath, compareBaseSha ? [compareBaseSha] : [], filePath, includePatch, env),
+    { preserveBlankRepo: true });
 }
 
 function summarizeNumstat(stdout) {
@@ -664,22 +653,8 @@ async function resolveDiffBase(cwd, headSha, baseRef) {
   }
 }
 
-function splitDiffByFile(unifiedDiff) {
-  const byFile = new Map();
-  if (!unifiedDiff) return byFile;
-  const chunks = unifiedDiff.split(/(?=^diff --git )/m);
-  for (const chunk of chunks) {
-    if (!chunk.startsWith("diff --git ")) continue;
-    const headerMatch = /^diff --git a\/(.+?) b\/(.+?)$/m.exec(chunk);
-    if (headerMatch) {
-      byFile.set(headerMatch[2], chunk);
-    }
-  }
-  return byFile;
-}
-
 /**
- * Extract full Unified Diff and per-file +/- statistics for a worktree.
+ * Extract per-file statistics and optionally a Unified Diff for a worktree.
  */
 export async function getWorktreeDiff({
   worktreePath,
@@ -688,16 +663,18 @@ export async function getWorktreeDiff({
   mode = "working_tree",
   baseRef,
   filePath,
+  includePatch = true,
 } = {}) {
-  const targetPath = normalizeFsPath(worktreePath || altPath || cwd || "");
-  if (!targetPath || !existsSync(targetPath)) {
-    throw new Error(`Worktree 路径不存在: ${targetPath}`);
+  const requestedPath = normalizeFsPath(worktreePath || altPath || cwd || "");
+  if (!requestedPath || !existsSync(requestedPath)) {
+    throw new Error(`Worktree 路径不存在: ${requestedPath}`);
   }
 
-  const status = await getRepoStatus(targetPath);
+  const status = await getRepoStatus(requestedPath);
   if (!status.isGitRepo) {
-    throw new Error(`目标目录不是有效的 Git Worktree: ${targetPath}`);
+    throw new Error(`目标目录不是有效的 Git Worktree: ${requestedPath}`);
   }
+  const targetPath = status.worktreeRoot;
 
   // Resolve comparison base SHA:
   // If baseRef is specified, use merge-base(HEAD, baseRef); else if main repo HEAD differs from worktree HEAD,
@@ -709,56 +686,62 @@ export async function getWorktreeDiff({
   }
   const compareSha = await resolveDiffBase(targetPath, status.headSha, comparisonRef);
 
-  // If mode explicitly asks only committed branch range without working tree
+  const withPatch = includePatch !== false || Boolean(filePath);
   let diffData;
   if (mode === "committed_only" || mode === "branch_range") {
-    const argsBase = [compareSha, "HEAD", ...(filePath ? ["--", filePath] : [])];
-    const [dRes, nRes, sRes] = await Promise.all([
-      runGit(["--no-optional-locks", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", ...argsBase], { cwd: targetPath }),
-      runGit(["--no-optional-locks", "diff", "--numstat", ...argsBase], { cwd: targetPath }),
-      runGit(["--no-optional-locks", "diff", "--name-status", ...argsBase], { cwd: targetPath }),
-    ]);
-    diffData = { diff: dRes.stdout, numstatRaw: nRes.stdout, nameStatusRaw: sRes.stdout };
+    diffData = status.headSha
+      ? await readDiff(targetPath, [compareSha, status.headSha], filePath, withPatch)
+      : { diff: "", nameStatusRaw: "", numstatRaw: "" };
   } else {
-    diffData = await buildShadowUnifiedDiff(targetPath, compareSha, filePath);
+    diffData = await buildShadowUnifiedDiff(targetPath, compareSha, filePath, withPatch);
   }
 
   const statusByFile = new Map();
-  for (const line of diffData.nameStatusRaw.split(/\r?\n/).filter(Boolean)) {
-    const parts = line.split("\t");
-    const code = parts[0] || "M";
-    const fPath = parts[parts.length - 1];
-    const kind =
-      code.startsWith("A")
-        ? "added"
-        : code.startsWith("D")
-          ? "deleted"
-          : code.startsWith("R")
-            ? "renamed"
-            : "modified";
-    if (fPath) statusByFile.set(fPath, kind);
+  const changedPaths = new Set();
+  const statusRecords = diffData.nameStatusRaw.split("\0");
+  const kinds = { A: "added", D: "deleted", R: "renamed" };
+  for (let i = 0; i < statusRecords.length - 1;) {
+    const code = statusRecords[i++][0];
+    let file = statusRecords[i++];
+    if (code === "R") changedPaths.add(file);
+    if (code === "R" || code === "C") file = statusRecords[i++];
+    changedPaths.add(file);
+    statusByFile.set(file, kinds[code] || "modified");
   }
 
-  const perFileDiffs = splitDiffByFile(diffData.diff);
+  // A type change has one numstat entry but two adjacent patch sections with the same Git header.
+  const perFileDiffs = [];
+  let previousHeader;
+  for (const chunk of diffData.diff.split(/(?<=\n)(?=diff --git )/)) {
+    if (!chunk) continue;
+    const header = chunk.slice(0, chunk.indexOf("\n"));
+    if (header === previousHeader) perFileDiffs[perFileDiffs.length - 1] += chunk;
+    else perFileDiffs.push(chunk);
+    previousHeader = header;
+  }
   const files = [];
   let totalAdditions = 0;
   let totalDeletions = 0;
 
-  for (const line of diffData.numstatRaw.split(/\r?\n/).filter(Boolean)) {
-    const [addRaw, delRaw, ...rest] = line.split("\t");
-    const fPath = rest.join("\t");
-    if (!fPath) continue;
-    const additions = addRaw === "-" ? 0 : Number.parseInt(addRaw, 10) || 0;
-    const deletions = delRaw === "-" ? 0 : Number.parseInt(delRaw, 10) || 0;
+  const statRecords = diffData.numstatRaw.split("\0");
+  for (let i = 0; i < statRecords.length - 1; i++) {
+    let [, addRaw, delRaw, file] = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(statRecords[i]);
+    // For a rename or copy, the two following records hold the source and destination.
+    if (!file) {
+      i += 2;
+      file = statRecords[i];
+    }
+    const additions = Number(addRaw) || 0;
+    const deletions = Number(delRaw) || 0;
     totalAdditions += additions;
     totalDeletions += deletions;
     files.push({
-      path: fPath,
-      fileName: fPath,
-      status: statusByFile.get(fPath) || "modified",
+      path: file,
+      fileName: file,
+      status: statusByFile.get(file) || "modified",
       additions,
       deletions,
-      diff: perFileDiffs.get(fPath) || "",
+      ...(withPatch ? { diff: perFileDiffs[files.length] || "" } : {}),
     });
   }
 
@@ -776,6 +759,7 @@ export async function getWorktreeDiff({
     additions: totalAdditions,
     deletions: totalDeletions,
     files,
+    changedPaths: filePath ? (diffData.allNames || "").split("\0").filter(Boolean) : [...changedPaths],
     diff: diffData.diff,
     summary: `${files.length} file(s) changed, +${totalAdditions} / -${totalDeletions}`,
   };

@@ -39,7 +39,7 @@ async function openSandbox(dir, name, mode = "complex") {
     defaultStudioRoot: cwd,
     catalogLoader: offlineCatalog,
   });
-  await o.saveSettings({ defaultOrchestrationMode: mode });
+  await o.saveSettings({ defaultOrchestrationMode: mode, defaultProjectEnabled: true });
   return { o, cwd };
 }
 
@@ -89,7 +89,7 @@ test("activeMode 返回三档统一结构并保留关闭阶段的勾选", () => 
   const { o, cwd } = await openSandbox(dir, "repo", "complex");
   try {
     await o.saveSettings({ modeProfiles: { complex: { advisor: { stageEnabled: false, enabledKeys: ["advisor_kimi"] }, reviewer: { stageEnabled: false, enabledKeys: ["reviewer"], preferredKey: "reviewer" } } } });
-    const active = o.getConversationPolicy({ conversationId: "active-mode" }).activeMode;
+    const active = o.getConversationPolicy({ conversationId: "active-mode", workspace: cwd }).activeMode;
     assert.equal(active.orchestrationMode, "complex");
     assert.deepEqual(active.stages, { advisor: false, executor: true, reviewer: false });
     assert.deepEqual(Object.keys(active.groups).sort(), ["advisor", "executor", "reviewer"]);
@@ -101,7 +101,7 @@ test("activeMode 返回三档统一结构并保留关闭阶段的勾选", () => 
     const bootstrap = await o.getBootstrap({ conversationId: "active-mode", workspace: cwd });
     assert.deepEqual(bootstrap.modeProfiles, active.modeProfiles);
     await o.saveSettings({ defaultOrchestrationMode: "relay" });
-    const relay = o.getConversationPolicy({ conversationId: "active-mode" }).activeMode;
+    const relay = o.getConversationPolicy({ conversationId: "active-mode", workspace: cwd }).activeMode;
     assert.deepEqual(relay.stages, { advisor: false, executor: true, reviewer: false });
     assert.equal(relay.groups.executor.preferredKey, relay.modeProfiles.relay.executor.preferredKey);
   } finally {

@@ -88,14 +88,14 @@ export function createHostSyncModule(ctx) {
     const given = validWorkspace(rawWorkspace);
     const fits = bound => bound && (!given || bound === given || inside(given, bound));
     const policy = validWorkspace(ctx.scopePolicy.getBoundPolicyWorkspace(rootConvId));
-    if (policy) return policy;
+    if (fits(policy)) return policy;
     const nearby = threadWorkspaces.map(validWorkspace).find(fits);
     if (nearby && nearby !== given) return nearby;
     const fromRoot = ctx.db.listThreads({ rootConversationId: rootConvId, includeSubagents: true, includeQueue: false, limit: 500 })
       .filter(thread => !thread.worktreePath && String(thread.rootConversationId || thread.meta?.rootConversationId || "").toLowerCase() === String(rootConvId || "").toLowerCase())
       .map(thread => validWorkspace(thread.meta.projectRoot || thread.meta.workspace || thread.workspace))
       .find(bound => fits(bound) && bound !== given);
-    return fromRoot || given || nearby || policy || "";
+    return fromRoot || given || nearby || "";
   }
 
   function matchSwarmPreset(name, presets) {
@@ -423,26 +423,19 @@ export function createHostSyncModule(ctx) {
       const existingThread = findThreadByHostConversationId(convId);
       const startOffset = Number(existingThread?.meta?.nativeTranscriptOffset || 0);
       const rootConvId = ctx.scopePolicy.policyRoot({ conversationId: convId, appDataDir: resolvedAppData }) || convId;
-      const policy = ctx.scopePolicy.readConversationPolicy(rootConvId);
-      const swarmSnap = readNativeSwarmSnapshot({ conversationId: convId, appDataDir: resolvedAppData });
       const normWs = nativeWorkspace(rootConvId, workspace);
-      const hasInitializedDb = Boolean(normWs && existsSync(path.join(normWs, ".agent-tower", "conversations", "tower.sqlite")));
-      if (!existingThread && !hasInitializedDb && policy.source !== "explicit" && policy.orchestrationMode === "direct" && !swarmSnap?.found &&
-          !ctx.dispatch.findNativeHandoff({ rootConversationId: rootConvId, role: "curator", includeClaimed: true })) {
+      if (!existingThread && !ctx.db.hasProjectDb(normWs) && !ctx.db.isProjectEnabled(normWs)) {
         const passiveKey = `${resolvedAppData}\0${convId.toLowerCase()}`;
         const passiveSnap = await readNativeTranscriptSnapshot({
           appDataDir: resolvedAppData,
           conversationId: convId,
           fromByteOffset: passiveDirectOffsets.get(passiveKey) || 0,
         });
-        if (!(passiveSnap?.discoveredSubagents?.length > 0)) {
-          if (passiveSnap?.nextByteOffset >= 0) {
-            passiveDirectOffsets.set(passiveKey, passiveSnap.nextByteOffset);
-            if (passiveDirectOffsets.size > 256) passiveDirectOffsets.delete(passiveDirectOffsets.keys().next().value);
-          }
-          return passiveSnap;
+        if (passiveSnap?.nextByteOffset >= 0) {
+          passiveDirectOffsets.set(passiveKey, passiveSnap.nextByteOffset);
+          if (passiveDirectOffsets.size > 256) passiveDirectOffsets.delete(passiveDirectOffsets.keys().next().value);
         }
-        passiveDirectOffsets.delete(passiveKey);
+        return passiveSnap;
       }
 
       const catchup = convId.toLowerCase() === rootConvId.toLowerCase() && !existingThread?.parentThreadId

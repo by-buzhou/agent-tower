@@ -594,7 +594,7 @@ function isConversationInvokedAsSubagentSync(targetConvId, rootDir) {
  * - If it is a Swarm worker listed in any `brain/<root>/.system_generated/swarm/members.json` -> returns `<root>`.
  * - If it was launched via `invoke_subagent` from a parent conversation -> walks up to the root conversationId.
  */
-export function resolveConversationRoot(conversationId, appDataDir) {
+export function resolveConversationRoot(conversationId, appDataDir, { strictIncomplete = true } = {}) {
   const convId = String(conversationId || "").trim();
   if (!convId) return "";
   const rootDir = resolveDefaultAppDataDir(appDataDir);
@@ -609,7 +609,7 @@ export function resolveConversationRoot(conversationId, appDataDir) {
   const visited = new Set([current.toLowerCase()]);
   for (let hop = 0; hop < 10; hop++) {
     const parent = isConversationInvokedAsSubagentSync(current, rootDir);
-    if (parent === null) return null; // Incomplete transcript evidence cannot establish a top-level conversation.
+    if (parent === null && strictIncomplete) return null;
     if (!parent || visited.has(parent.toLowerCase())) break;
     visited.add(parent.toLowerCase());
     current = parent;
@@ -633,6 +633,7 @@ export function inferCallingHostConversation({
   cwd = "",
   maxAgeMs = 60000,
   allowBlindLatest = false,
+  strictIncomplete = true,
 } = {}) {
   const rootDir = resolveDefaultAppDataDir(appDataDir);
   const brainDir = path.join(rootDir, "brain");
@@ -671,7 +672,7 @@ export function inferCallingHostConversation({
       tail.includes("review_code") ||
       tail.includes("agent-tower")
     ) {
-      return resolveConversationRoot(item.convId, rootDir);
+      return resolveConversationRoot(item.convId, rootDir, { strictIncomplete });
     }
   }
 
@@ -679,12 +680,12 @@ export function inferCallingHostConversation({
     for (const item of top) {
       const tail = readTailTextSync(item.trPath, 16384).replace(/\\\\/g, "/").toLowerCase();
       if (tail.includes(normalizedCwd)) {
-        return resolveConversationRoot(item.convId, rootDir);
+        return resolveConversationRoot(item.convId, rootDir, { strictIncomplete });
       }
     }
   }
 
-  return allowBlindLatest && top[0] ? resolveConversationRoot(top[0].convId, rootDir) : "";
+  return allowBlindLatest && top[0] ? resolveConversationRoot(top[0].convId, rootDir, { strictIncomplete }) : "";
 }
 
 export function peekCachedHostConversationTitle(conversationId, appDataDir) {
@@ -876,6 +877,30 @@ export function resolveTranscriptPath(conversationId, appDataDir) {
   return path.join(root, "brain", String(conversationId || "").trim(), ".system_generated", "logs", "transcript.jsonl");
 }
 
+export function userWorkspaceHints(text) {
+  const hints = [];
+  // Host metadata follows the request. Quoted examples in the user's prompt are not workspace reports.
+  const metadata = String(text || "").replace(/<USER_REQUEST\b[^>]*>[\s\S]*?<\/USER_REQUEST>/gi, "");
+  for (const [, block] of metadata.matchAll(/<user_information\b[^>]*>([\s\S]*?)<\/user_information>/gi)) {
+    let activeWorkspaces = false;
+    let nextLineIsCwd = false;
+    for (const rawLine of block.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const active = /^Active Workspaces:\s*(.*)$/i.exec(line);
+      const cwd = /^Command Working Directory:\s*(.*)$/i.exec(line);
+      const entry = /^[-*]\s+(.+)$/.exec(line);
+      if (active?.[1]) hints.push(active[1]);
+      else if (cwd?.[1]) hints.push(cwd[1]);
+      else if (activeWorkspaces && entry) hints.push(entry[1]);
+      else if (nextLineIsCwd && !active && !cwd) hints.push(entry?.[1] || line);
+      activeWorkspaces = Boolean(active || (activeWorkspaces && entry));
+      nextLineIsCwd = Boolean(cwd && !cwd[1]);
+    }
+  }
+  return hints.map(hint => hint.trim().replace(/^(["'`])([\s\S]*)\1$/, "$2"));
+}
+
 function extractCleanUserText(rawContent = "") {
   const str = String(rawContent || "");
   const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(str);
@@ -946,6 +971,7 @@ export async function readNativeTranscriptSnapshot({
   appDataDir,
   conversationId,
   fromByteOffset = 0,
+  includeWorkspaceHints = false,
   initialUsage,
   initialTurnStartedAt = 0,
   initialTurnSettled = false,
@@ -1085,6 +1111,7 @@ export async function readNativeTranscriptSnapshot({
 
   const events = [];
   const turnItems = [];
+  let workspaceHints;
   const discoveredSubagents = [];
   const seenSubagentIds = new Set();
 
@@ -1148,6 +1175,10 @@ export async function readNativeTranscriptSnapshot({
       lastStepWasFinalResponse = false;
       pendingToolsQueue = [];
       openReasoning = null;
+      if (includeWorkspaceHints) {
+        const hints = userWorkspaceHints(step.content);
+        if (hints.length) workspaceHints = hints;
+      }
       const userText = extractCleanUserText(step.content);
       if (userText) {
         if (!title) {
@@ -1395,6 +1426,7 @@ export async function readNativeTranscriptSnapshot({
     stepsParsed,
     usage,
     events,
+    ...(workspaceHints ? { workspaceHints } : {}),
     turnItems,
     items: turnItems,
     discoveredSubagents,

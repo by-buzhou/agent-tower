@@ -215,16 +215,128 @@ test("worktree totals include local and committed changes against the common bas
     assert.deepEqual([working.changedFilesCount, working.additions, working.deletions], [4, 4, 1]);
     assert.ok(working.files.some(file => file.path === "新文件.txt"));
     assert.ok(working.files.every(file => !["main-only.txt", "ignored.txt"].includes(file.path)));
+    assert.match(working.diff, /diff --git /);
+    assert.match(working.files.find(file => file.path === "新文件.txt").diff, /\+untracked/);
+    const traceFile = path.join(dir, "summary-git.log").replaceAll("\\", "/");
+    const previousTrace = process.env.GIT_TRACE;
+    process.env.GIT_TRACE = traceFile;
+    try {
+      const summary = await getWorktreeDiff({ worktreePath, includePatch: false });
+      assert.equal(summary.diff, "");
+      assert.deepEqual(summary.files, working.files.map(({ diff, ...file }) => file));
+      const trace = fs.readFileSync(traceFile, "utf8");
+      const diffCommands = trace.split(/\r?\n/).filter(line => line.includes("built-in: git diff "));
+      assert.equal(diffCommands.length, 2);
+      assert.ok(diffCommands.some(line => line.includes("--numstat")));
+      assert.ok(diffCommands.some(line => line.includes("--name-status")));
+    } finally {
+      if (previousTrace === undefined) delete process.env.GIT_TRACE;
+      else process.env.GIT_TRACE = previousTrace;
+    }
+    const single = await getWorktreeDiff({ worktreePath, filePath: "branch.txt", includePatch: false });
+    assert.deepEqual(single.files.map(file => file.path), ["branch.txt"]);
+    assert.match(single.diff, /\+unstaged/);
+    assert.equal(single.files[0].diff, single.diff);
     for (const mode of ["branch_range", "committed_only"]) {
       const changed = await getWorktreeDiff({ worktreePath, mode });
       assert.equal(changed.baseSha, base);
       assert.deepEqual(changed.files.map(f => f.path), ["branch.txt"]);
       assert.deepEqual([changed.additions, changed.deletions], [1, 0]);
+      const summary = await getWorktreeDiff({ worktreePath, mode, includePatch: false });
+      assert.equal(summary.diff, "");
+      assert.deepEqual(summary.files, changed.files.map(({ diff, ...file }) => file));
     }
     assert.equal(readGit(worktreePath, "ls-files", "--stage"), indexBefore);
     assert.equal(readGit(worktreePath, "diff", "--cached"), stagedBefore);
     assert.equal(readGit(cwd, "count-objects", "-v"), objectsBefore);
     await assert.rejects(getWorktreeDiff({ worktreePath: path.join(dir, "missing") }), /Worktree 路径不存在/);
+  }));
+
+test("worktree diff checks declared directories, globs and both ends of a rename", () =>
+  orchestratorFixture("v032-worktree-scope", async (o, params, dir) => {
+    const { cwd } = params;
+    const write = (root, file, content = "line\n") => {
+      const target = path.join(root, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    };
+    const oldSpec = ".Agent-Tower/Spec/rule.md";
+    write(cwd, oldSpec, "the renamed rule\n");
+    git(cwd, "add", "-f", "--", oldSpec);
+    git(cwd, "-c", "user.name=Fixture", "-c", "user.email=test@invalid.local", "commit", "-m", "add rule");
+    const worktreePath = path.join(dir, "isolated");
+    git(cwd, "worktree", "add", "-b", "isolated", worktreePath);
+    fs.mkdirSync(path.join(worktreePath, "src"));
+    git(worktreePath, "mv", "--", oldSpec, "src/moved.md");
+    const renamed = await o.getWorktreeDiff({ worktreePath });
+    assert.equal(renamed.touchesSpec, true);
+    assert.match(renamed.files[0].diff, /rename to src\/moved\.md/);
+    const archivedSpec = ".Agent-Tower/spec-archive/INDEX.md";
+    const runtimeFile = ".Agent-Tower/logs/runtime.txt";
+    write(worktreePath, archivedSpec);
+    write(worktreePath, runtimeFile);
+    git(worktreePath, "add", "-f", "--", archivedSpec, runtimeFile);
+    for (const file of ["src/入口.js", "src-extra/other.js", "lib/top.js", "lib/nested/deep.js", "lib/nested/deep.txt", "exact.txt", "notes/readme.md"]) {
+      write(worktreePath, file);
+    }
+
+    const unscoped = await o.getWorktreeDiff({ worktreePath, includePatch: false });
+    assert.equal(unscoped.touchesSpec, true);
+    assert.deepEqual(unscoped.outsideTargetPaths, []);
+    assert.ok(unscoped.files.some(file => file.path === runtimeFile));
+    assert.deepEqual(unscoped.files.find(file => file.path === "src/moved.md"),
+      { path: "src/moved.md", fileName: "src/moved.md", status: "renamed", additions: 0, deletions: 0 });
+    const threadId = "worktree-diff-thread";
+    o.db.upsertThread({ id: threadId, workspace: cwd, cwd: worktreePath, worktreePath, worktreeId: unscoped.worktreeId,
+      meta: { targetPaths: ["src", "lib/**/*.js", "exact.txt", ".\\notes\\"] } });
+    const outside = [oldSpec, archivedSpec, "lib/nested/deep.txt", "src-extra/other.js"].sort();
+    for (const target of [{ threadId }, { threadId, cwd }, { worktreePath }, { worktreeId: unscoped.worktreeId, workspace: cwd }]) {
+      const scoped = await o.getWorktreeDiff({ ...target, expectedTargetPaths: [], includePatch: false });
+      assert.deepEqual(scoped.outsideTargetPaths.sort(), outside);
+    }
+    const overridden = await o.getWorktreeDiff({ threadId, expectedTargetPaths: ["**"], includePatch: false });
+    assert.deepEqual(overridden.outsideTargetPaths, []);
+    for (const root of [".", cwd, worktreePath]) {
+      assert.deepEqual((await o.getWorktreeDiff({ threadId, expectedTargetPaths: [root], includePatch: false })).outsideTargetPaths, []);
+    }
+    const mainPaths = await o.getWorktreeDiff({ threadId, expectedTargetPaths: [path.join(cwd, "src")], includePatch: false });
+    assert.ok(!mainPaths.outsideTargetPaths.includes("src/入口.js"));
+    assert.ok(mainPaths.outsideTargetPaths.includes("src-extra/other.js"));
+    write(worktreePath, ".Agent-Tower/custom.md");
+    git(worktreePath, "add", "-f", "--", ".Agent-Tower/custom.md");
+    assert.ok((await o.getWorktreeDiff({ threadId, includePatch: false })).outsideTargetPaths.includes(".Agent-Tower/custom.md"));
+    const single = await o.getWorktreeDiff({ threadId, filePath: "src/入口.js", includePatch: false });
+    assert.equal(single.touchesSpec, true);
+    assert.deepEqual(single.outsideTargetPaths.sort(), [...outside, ".Agent-Tower/custom.md"].sort());
+    assert.deepEqual(single.files.map(file => file.path), ["src/入口.js"]);
+    assert.match(single.files[0].diff, /\+line/);
+    await assert.rejects(o.getWorktreeDiff({ worktreePath: path.join(dir, "missing"), includePatch: false }), { code: "CWD_REJECTED" });
+  }));
+
+test("single-file patches use literal paths and file type changes keep both patch sections together", () =>
+  withProjectSandbox("v032-literal-type", async dir => {
+    const cwd = project(dir, "repo");
+    const commit = message => git(cwd, "-c", "user.name=Fixture", "-c", "user.email=test@invalid.local", "commit", "-m", message);
+    fs.writeFileSync(path.join(cwd, "a.txt"), "target\n");
+    git(cwd, "add", "a.txt");
+    commit("regular file");
+    const baseRef = git(cwd, "rev-parse", "HEAD");
+    const blob = git(cwd, "rev-parse", "HEAD:a.txt");
+    // Build the symlink in Git's index so Windows does not need symlink privileges.
+    git(cwd, "update-index", "--cacheinfo", `120000,${blob},a.txt`);
+    fs.writeFileSync(path.join(cwd, "z.txt"), "unique final file\n");
+    git(cwd, "add", "z.txt");
+    commit("type change followed by a regular addition");
+    const committed = await getWorktreeDiff({ cwd, baseRef, mode: "committed_only" });
+    assert.match(committed.files[0].diff, /deleted file mode 100644[\s\S]*new file mode 120000/);
+    assert.match(committed.files[1].diff, /^diff --git a\/z.txt b\/z.txt[\s\S]*\+unique final file/);
+    assert.equal(committed.files.map(file => file.diff).join(""), committed.diff);
+
+    for (const name of ["[id].js", "i.js"]) fs.writeFileSync(path.join(cwd, name), name);
+    const single = await getWorktreeDiff({ cwd, filePath: "[id].js", includePatch: false });
+    assert.deepEqual(single.files.map(file => file.path), ["[id].js"]);
+    assert.equal(single.diff, single.files[0].diff);
+    assert.equal(fs.existsSync(path.join(cwd, ".agent-tower")), false);
   }));
 
 test("review gates block before Git snapshot and an enabled review still captures changes", () =>

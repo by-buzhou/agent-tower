@@ -74,8 +74,7 @@ test("direct 首轮只发索引，按内容和模式分别去重，压缩补发�
     assert.match(sync({ initialNumSteps: 1 }), /<\/agent_tower_mode>\s+<agent_tower_project_context/);
     o.db.saveSettings({ defaultOrchestrationMode: "relay" });
     const firstRelay = sync({ conversationId: "first-relay", initialNumSteps: 1, workspace: undefined });
-    assert.match(firstRelay, /^<agent_tower_mode mode="relay"/);
-    assert.doesNotMatch(firstRelay, /agent_tower_project_context|default-only/);
+    assert.equal(firstRelay, null, "未绑定项目的会话保持原生透传");
     assert.equal(exists(blank, ".agent-tower"), false);
     assert.equal(exists(blank, ".gitignore"), false);
     assert.equal(exists(cwd, indexPath), false);
@@ -253,8 +252,11 @@ test("ROADMAP 与 evolution 独立探测，角色卡元数据和正文按需返�
   const linked = path.join(dir, "linked");
   fs.symlinkSync(roadmap, linked, process.platform === "win32" ? "junction" : "dir");
   assert.equal(hasRoadmapDoc(linked), false);
-  await withOrchestrator(dir, roadmap, o => {
+  await withOrchestrator(dir, roadmap, async o => {
     const query = (conversationId, workspace) => o.getConversationPolicy({ conversationId, workspace, syncHostPlaybook: true }).playbookInject;
+    assert.equal(query("roadmap-only", roadmap), null, "只有文档的项目须先启用接管");
+    await o.saveSettings({ scope: "project", workspace: roadmap, projectEnabled: true });
+    await o.saveSettings({ scope: "project", workspace: evolution, projectEnabled: true });
     const roadmapContext = query("roadmap-only", roadmap);
     const evolutionContext = query("evolution-only", evolution);
     assert.match(roadmapContext, /docs\/ROADMAP\.md/);

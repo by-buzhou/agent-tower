@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { startCoreDaemon } from "../../core/daemon.mjs";
 import { createOrchestrator } from "../../core/orchestrator.mjs";
 import { globalSettings, resolveProjectRootSync } from "../../core/global-settings.mjs";
-import { projectPathKey } from "../../core/orchestrator/helpers.mjs";
+import { isTempTestPath, projectPathKey } from "../../core/orchestrator/helpers.mjs";
 import { assembleSpecPrompt, readProjectSpecs } from "../../core/spec-context.mjs";
 import { createIsolatedWorktree } from "../../core/worktree.mjs";
 import { git, offlineCatalog, project } from "../helpers/fixtures.mjs";
@@ -31,6 +31,86 @@ function open(dir, root) {
   return tower;
 }
 
+test("PreInvocation 记住各会话的首个存活工作区并修复失效的缓存路径", () => withProjectSandbox("v030-host-workspaces", async dir => {
+  const base = project(dir, "default");
+  const fresh = project(dir, "fresh");
+  const other = project(dir, "other");
+  const missing = path.join(dir, "removed");
+  const tower = open(dir, base);
+  try {
+    const conversationId = "first-window";
+    const passive = tower.getConversationPolicy({
+      conversationId, workspace: missing, workspacePaths: [missing, fresh, other], syncHostPlaybook: true,
+    });
+    assert.equal(passive.nativePassthrough, true);
+    assert.equal(passive.playbookInject, null);
+    tower.getConversationPolicy({ conversationId: "second-window", workspace: other, syncHostPlaybook: true });
+    assert.equal(projectPathKey((await tower.getBootstrap({ conversationId })).workspace), projectPathKey(fresh));
+    assert.equal(projectPathKey((await tower.getBootstrap({ conversationId, workspace: missing })).workspace), projectPathKey(fresh));
+    assert.equal(projectPathKey((await tower.getBootstrap({ conversationId: "second-window" })).workspace), projectPathKey(other));
+    assert.equal(fs.existsSync(path.join(fresh, ".agent-tower")), false);
+
+    const result = await tower.setConversationPolicy({ conversationId, workspace: missing, orchestrationMode: "relay" });
+    assert.equal(result.conversationPolicy.dispatchEnabled, true);
+    assert.equal(projectPathKey(tower.db.getConversationPolicyRecord(conversationId).workspace), projectPathKey(fresh));
+    await assert.rejects(tower.setConversationPolicy({ conversationId: "unbound", workspace: missing, orchestrationMode: "relay" }),
+      { code: "CWD_REJECTED", reason: "missing" });
+    await assert.rejects(tower.setConversationPolicy({ conversationId, workspace: "relative", orchestrationMode: "relay" }),
+      { code: "CWD_REJECTED", reason: "not_absolute" });
+  } finally {
+    await tower.shutdown();
+  }
+}));
+
+test("被动读取宿主输入时只选存活目录，并过滤历史测试沙盒线程", () => withProjectSandbox("v030-passive-workspace", async dir => {
+  const base = project(dir, "default");
+  const fresh = project(dir, "fresh project");
+  const other = project(dir, "other");
+  const missing = path.join(dir, "removed");
+  const sandbox = path.join(base, ".agent-tower", "test-runs", "zombie", "checkout");
+  fs.mkdirSync(sandbox, { recursive: true });
+  assert.equal(isTempTestPath(sandbox.replace(/\\/g, "/")), true);
+  assert.equal(isTempTestPath(sandbox.replace(/\//g, "\\")), true);
+  assert.equal(isTempTestPath(fresh), false);
+
+  const conversationId = "passive-window";
+  const transcript = [
+    "<USER_REQUEST>Workspace metadata only</USER_REQUEST>",
+    "<ADDITIONAL_METADATA><user_information>",
+    "Active Workspaces:", "", "- " + missing, "- " + sandbox, "- " + fresh,
+    "</user_information></ADDITIONAL_METADATA>",
+  ].join("\r\n");
+  const file = write(dir, "brain/passive-window/.system_generated/logs/transcript.jsonl",
+    JSON.stringify({ type: "USER_INPUT", content: transcript, step_index: 1 }) + "\n");
+  const tower = open(dir, base);
+  try {
+    const params = { conversationId };
+    // A workspace can be removed after the last host heartbeat and before the next Bootstrap.
+    const retired = project(dir, "retired");
+    tower.getConversationPolicy({ ...params, workspace: retired, syncHostPlaybook: true });
+    fs.renameSync(retired, path.join(dir, "moved"));
+    const bootstrap = await tower.getBootstrap(params);
+    assert.equal(projectPathKey(bootstrap.workspace), projectPathKey(fresh));
+    assert.equal(bootstrap.conversationTitle, "Workspace metadata only");
+    assert.equal(projectPathKey((await tower.getEvents(params)).projectConfig.workspace), projectPathKey(fresh));
+    assert.equal(fs.existsSync(path.join(fresh, ".agent-tower")), false);
+
+    const nextInput = "<USER_REQUEST>Changed directory</USER_REQUEST>\n<user_information>\nCommand Working Directory: " + other + "\n</user_information>";
+    fs.appendFileSync(file, JSON.stringify({ type: "USER_INPUT", content: nextInput, step_index: 2 }) + "\n");
+    assert.equal(projectPathKey((await tower.getBootstrap(params)).workspace), projectPathKey(other));
+
+    tower.db.upsertThread({ id: "zombie-thread", rootConversationId: conversationId, workspace: base, cwd: sandbox, status: "completed" });
+    tower.db.appendEvent({ type: "thread_updated", threadId: "zombie-thread", thread: tower.db.getThread("zombie-thread") });
+    assert.deepEqual((await tower.listThreads(params)).threads, []);
+    assert.deepEqual((await tower.getBootstrap(params)).threads, []);
+    assert.deepEqual((await tower.getEvents(params)).threadDigest, []);
+    assert.ok(!(await tower.getEvents(params)).events.some(event => event.threadId === "zombie-thread"));
+    assert.ok((await tower.listThreads({ ...params, includeTemp: true })).threads.some(thread => thread.id === "zombie-thread"));
+  } finally {
+    await tower.shutdown();
+  }
+}));
+
 test("v3 迁移冻结旧项目的阵容和规范状态，新项目纯读继承模板", () => withProjectSandbox("v030-migrate", dir => {
   const active = project(dir, "active");
   const legacy = project(dir, "legacy");
@@ -47,15 +127,88 @@ test("v3 迁移冻结旧项目的阵容和规范状态，新项目纯读继承�
   assert.equal(settings.read().specCurationByProject, undefined);
   assert.equal(settings.getProjectRoster(active).rosterRevision, 7);
   assert.equal(settings.isProjectSpecEnabled(active), true);
+  assert.equal(settings.isProjectEnabled(active), true);
+  assert.equal(settings.isProjectEnabled(legacy), true);
   assert.deepEqual(settings.getProjectSpec(legacy), { enabled: true, autoTrigger: true, singleMaxKb: 3, totalMaxKb: 24 });
   assert.equal(settings.getProjectRoster(blank).source, "global_template");
   assert.equal(settings.isProjectSpecEnabled(blank), false);
+  assert.equal(settings.isProjectEnabled(blank), false);
   assert.equal(fs.existsSync(path.join(blank, ".agent-tower")), false);
 
   settings.save({ presets: { executor_test: preset("after") }, defaultSpecEnabled: true });
   assert.equal(settings.getProjectRoster(active).presets.executor_test.label, "before");
   assert.equal(settings.getProjectRoster(blank).presets.executor_test.label, "after");
   assert.equal(settings.isProjectSpecEnabled(blank), true);
+  assert.equal(settings.isProjectEnabled(blank), false, "全局 Spec 默认值不会接管空白项目");
+}));
+
+test("新项目仅只读绑定原生会话，显式停用覆盖旧策略与全局派发默认", () => withProjectSandbox("v030-optin", async dir => {
+  const base = project(dir, "daemon-default");
+  const fresh = project(dir, "fresh");
+  const passive = project(dir, "passive");
+  const curated = project(dir, "curated");
+  const conversationId = "a1111111-1111-4111-8111-111111111111";
+  write(dir, `brain/${conversationId}/.system_generated/logs/transcript.jsonl`, [
+    { type: "USER_INPUT", content: "Native-only title", step_index: 1 },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { Cwd: fresh } }], step_index: 2 },
+  ].map(step => JSON.stringify(step)).join("\n") + "\n");
+  const tower = open(dir, base);
+  const events = [];
+  const unsubscribe = tower.subscribe(event => events.push(event));
+  try {
+    tower.db.upsertThread({ id: "thr_native_passive", hostConversationId: "passive-conversation", workspace: passive });
+    const bootstrap = await tower.getBootstrap({ conversationId, appDataDir: dir });
+    assert.equal(projectPathKey(bootstrap.workspace), projectPathKey(fresh));
+    assert.equal(bootstrap.conversationTitle, "Native-only title");
+    assert.equal(bootstrap.projectConfig.enabled, false);
+    assert.equal(bootstrap.projectConfig.enabledCustomized, false);
+    assert.equal(bootstrap.settings.defaultProjectEnabled, false);
+    assert.equal(bootstrap.conversationPolicy.nativePassthrough, true);
+    assert.equal(projectPathKey((await tower.getEvents({ conversationId, appDataDir: dir })).projectConfig.workspace), projectPathKey(fresh));
+    assert.equal(tower.getConversationPolicy({ conversationId, workspace: fresh, syncHostPlaybook: true }).playbookInject, null);
+    assert.deepEqual(await tower.specCuration({ action: "stopHookCheck", conversationId, workspace: fresh }), { decision: "allow" });
+    assert.equal((await tower.getEvents({ conversationId, workspace: fresh })).conversationPolicy.projectEnabled, false);
+    const bypass = await tower.delegateTask({ conversationId, cwd: fresh, task: "pure native" });
+    assert.deepEqual([bypass.code, bypass.mode, bypass.sideEffects, bypass.nativePassthrough], ["project_disabled", "project_disabled", false, true]);
+    await tower.setConversationPolicy({ conversationId, workspace: fresh, projectEnabled: false });
+    assert.equal(fs.existsSync(path.join(fresh, ".agent-tower")), false);
+    assert.equal((await tower.getBootstrap({ workspace: passive })).projectConfig.enabled, false);
+
+    await tower.specCuration({ action: "setEnabled", workspace: curated, enabled: true });
+    assert.equal((await tower.getCapabilities({ workspace: curated })).projectConfig.enabledCustomized, true);
+    const enabled = await tower.setConversationPolicy({ conversationId, workspace: fresh, orchestrationMode: "relay" });
+    assert.equal(enabled.conversationPolicy.projectEnabled, true);
+    assert.equal(enabled.conversationPolicy.dispatchEnabled, true);
+    assert.match(tower.getConversationPolicy({ conversationId, workspace: fresh, syncHostPlaybook: true }).playbookInject, /mode="relay"/);
+
+    await tower.setConversationPolicy({ defaultDispatchEnabled: true });
+    const passivePolicy = tower.getConversationPolicy({ conversationId: "passive-conversation", workspace: passive, syncHostPlaybook: true });
+    assert.deepEqual([passivePolicy.projectEnabled, passivePolicy.dispatchEnabled, passivePolicy.playbookInject], [false, false, null]);
+    const disabled = await tower.setConversationPolicy({ conversationId, workspace: fresh, projectEnabled: false });
+    assert.equal(disabled.conversationPolicy.nativePassthrough, true);
+    assert.equal(disabled.conversationPolicy.dispatchEnabled, false);
+    assert.equal(disabled.conversationPolicy.orchestrationMode, "relay");
+    assert.ok(events.some(event => event.type === "project_config_updated" &&
+      event.projectConfig.projectKey === projectPathKey(fresh) && event.projectConfig.enabled === false));
+    assert.ok(events.some(event => event.type === "conversation_policy_updated" && event.conversationPolicy.nativePassthrough));
+    assert.equal((await tower.delegateTask({ conversationId, cwd: fresh, task: "still disabled" })).code, "project_disabled");
+    assert.equal(tower.getConversationPolicy({ conversationId, workspace: fresh, syncHostPlaybook: true }).playbookInject, null);
+    assert.equal((await tower.saveSettings({ scope: "project", workspace: fresh, presets: { executor_test: preset("saved") } })).projectConfig.enabled, true);
+    await tower.saveSettings({ scope: "project", workspace: fresh, projectEnabled: false });
+    await tower.specCuration({ action: "setEnabled", workspace: fresh, enabled: true });
+    assert.equal((await tower.getCapabilities({ workspace: fresh })).projectConfig.enabled, true);
+    await tower.specCuration({ action: "setEnabled", workspace: fresh, enabled: true, projectEnabled: false });
+
+    await tower.setConversationPolicy({ defaultDispatchEnabled: false });
+    await tower.saveSettings({ scope: "global", defaultProjectEnabled: true });
+    assert.equal((await tower.getCapabilities({ workspace: passive })).projectConfig.enabled, true);
+    assert.equal((await tower.getCapabilities({ workspace: fresh })).projectConfig.enabled, false);
+    assert.equal((await tower.saveSettings({ scope: "project", workspace: fresh, projectEnabled: true })).projectConfig.enabled, true);
+    await assert.rejects(tower.setConversationPolicy({ projectEnabled: false }), { code: "CWD_REJECTED", details: { reason: "not_absolute" } });
+  } finally {
+    unsubscribe();
+    await tower.shutdown();
+  }
 }));
 
 test("按项目的设置响应、阵容 CAS、批次路由与模板同步相互隔离", () => withProjectSandbox("v030-roster", async dir => {
@@ -90,7 +243,8 @@ test("按项目的设置响应、阵容 CAS、批次路由与模板同步相互�
     assert.equal(tower.matchesEventConversation(aEvt, "conv-bound-a"), true);
     assert.equal(tower.matchesEventConversation(aEvt, "conv-bound-b"), false);
     assert.equal(tower.matchesEventConversation(aEvt, "conv-unbound"), false);
-    assert.ok(!(await tower.getEvents({ workspace: b })).events.some(event => event.type === "project_config_updated"));
+    assert.ok(!(await tower.getEvents({ workspace: b })).events.some(event =>
+      event.type === "project_config_updated" && event.projectConfig.projectKey === projectPathKey(a)));
     assert.ok((await tower.getEvents({ workspace: a, conversationId: "config-view" })).events.some(event => event.type === "project_config_updated"));
     const sub = path.join(a, "src");
     fs.mkdirSync(sub);

@@ -1,6 +1,7 @@
 import * as fsp from "node:fs/promises";
 import { existsSync } from "node:fs";
 import * as path from "node:path";
+import { matchSpecGlob, normalizeTargetPath } from "../spec-context.mjs";
 import { canonicalFsPath, child, inside } from "../storage-paths.mjs";
 import { resolveDefaultAppDataDir, resolveTranscriptPath } from "../engines/agy-native.mjs";
 import {
@@ -150,13 +151,44 @@ export function createWorktreesModule(ctx) {
 
   async function getWorktreeDiff(params = {}) {
     ctx.scopePolicy.explicitExecutionRoot(params);
-    const targetPath = await resolveWorktreeTargetPath(params);
-    return gitGetWorktreeDiff({
+    const requestedThread = params.threadId ? ctx.db.getThread(params.threadId, { includeQueue: false }) : null;
+    const targetPath = await resolveWorktreeTargetPath({
+      ...params, worktreePath: params.worktreePath || params.path || requestedThread?.worktreePath,
+    });
+    const { changedPaths, ...diff } = await gitGetWorktreeDiff({
       worktreePath: targetPath,
       mode: params.mode || "working_tree",
       baseRef: params.baseRef,
       filePath: params.filePath,
+      includePatch: params.includePatch,
     });
+    let targetPaths = params.expectedTargetPaths;
+    if ((!Array.isArray(targetPaths) || !targetPaths.length) && changedPaths.length) {
+      const thread = requestedThread && sameKey(requestedThread.worktreePath || requestedThread.cwd, targetPath)
+        ? requestedThread
+        : ctx.db.listThreads({ workspace: diff.worktreePath, includeArchived: true, includeQueue: false, limit: 500 })
+          .find(t => t.worktreeId === diff.worktreeId || sameKey(t.worktreePath, diff.worktreePath));
+      if (thread) {
+        // Older delegations stored their declared paths on the original run only.
+        const originalRun = thread.meta?.targetPaths === undefined && thread.taskId
+          ? ctx.db.listRuns({ threadId: thread.id, taskId: thread.taskId, limit: 1 })[0] : null;
+        targetPaths = thread.meta?.targetPaths ?? originalRun?.meta?.targetPaths;
+      }
+    }
+    const paths = changedPaths.map(file => file.replaceAll("\\", "/"));
+    const touchesSpec = paths.some(file => /^\.agent-tower\/spec(?:-archive)?(?:\/|$)/i.test(file));
+    let outsideTargetPaths = [];
+    if (Array.isArray(targetPaths) && targetPaths.length) {
+      const patterns = targetPaths.map(target => normalizeTargetPath(diff.worktreePath, target, { allowRoot: true }) ??
+        normalizeTargetPath(diff.repoRoot, target, { allowRoot: true })).filter(Boolean);
+      outsideTargetPaths = paths.filter(file => {
+        // Keep durable project documents in the check even when they live in the control directory.
+        if (/^\.agent-tower\/(?:conversations|logs|test-runs|tmp|worktrees)(?:\/|$)/i.test(file)) return false;
+        return !patterns.some(pattern => pattern === "." || matchSpecGlob(file, pattern) ||
+          (!/[*?]/.test(pattern) && matchSpecGlob(file, `${pattern}/**`)));
+      });
+    }
+    return { ...diff, touchesSpec, outsideTargetPaths };
   }
 
   // Threads bound to a worktree path (any state) and whether one of them is still executing there.
@@ -382,7 +414,9 @@ export function createWorktreesModule(ctx) {
       const thread = (params.threadId && ctx.db.getThread(params.threadId, { includeQueue: false })) ||
         (params.conversationId && (ctx.db.getConversationThread(params.conversationId) ||
           ctx.hostSync.findThreadByHostConversationId(params.conversationId))) || null;
-      root = ctx.scopePolicy.assertUsableRoot(thread?.meta?.projectRoot || thread?.workspace || thread?.cwd || ctx.db.defaultStudioRoot, "workspace");
+      const candidate = thread?.meta?.projectRoot || thread?.workspace || thread?.cwd ||
+        ctx.db.defaultStudioRoot;
+      root = ctx.scopePolicy.assertUsableRoot(candidate, "workspace");
     }
     // A linked worktree root shares its primary project's runtime storage.
     try {

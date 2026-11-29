@@ -78,6 +78,32 @@ test("v0.3.6 format.js：POSIX / Windows / UNC file:// 互转、路径键大小�
   assert.doesNotMatch(mdHtml, /data-open-file="[^"]*\\/);
 });
 
+test("v0.3.6+ format.js 加固：#/? 预转义、%25 双重编码与裸 % 安全解码、单字母盘符防误判 UNC、test-runs 沙盒识别", () => {
+  // 1. test-runs 沙盒路径识别（Windows 与 POSIX）
+  assert.equal(isWorktreeOrTempPath("F:\\repo\\.agent-tower\\test-runs\\run-1"), true);
+  assert.equal(isWorktreeOrTempPath("/Users/alice/repo/.agent-tower/test-runs/run-2"), true);
+  assert.equal(isWorktreeOrTempPath("/Users/alice/repo/.agent-tower/test-runs"), true);
+
+  // 2. 字面量 # 与 ? 不被 URL 解析腰斩
+  assert.equal(fileUriToPath("file:///D:/%E7%A4%BA%E4%BE%8B%E7%9B%AE%E5%BD%95/C#app/dir?v=1"), "D:\\示例目录\\C#app\\dir?v=1");
+  assert.equal(fileUriToPath("file:///Users/alice/C#app/foo?bar=1"), "/Users/alice/C#app/foo?bar=1");
+
+  // 3. 最多 2 层 %25 双重编码 + 含裸 % 与非法百分号段安全解码不抛异常
+  assert.equal(
+    fileUriToPath("file:///D%253A/%25E7%25A4%25BA%25E4%25BE%258B%25E7%259B%25AE%25E5%25BD%2595/%25E5%25AD%2590%25E9%25A1%25B9%25E7%259B%25AE"),
+    "D:\\示例目录\\子项目"
+  );
+  assert.equal(fileUriToPath("file:///Users/alice/my%2520project/demo"), "/Users/alice/my project/demo");
+  assert.equal(fileUriToPath("file:///D:/100% done/100%25%20ok/file%ZZ.txt"), "D:\\100% done\\100% ok\\file%ZZ.txt");
+
+  // 4. 单字母盘符落入 host 位时还原为 Windows 盘符路径而非 UNC；多字符主机名仍保持 UNC
+  assert.equal(fileUriToPath("file://d:/%E7%A4%BA%E4%BE%8B%E7%9B%AE%E5%BD%95/demo/%E5%AD%90%E9%A1%B9%E7%9B%AE"), "D:\\示例目录\\demo\\子项目");
+  assert.equal(fileUriToPath("file://d%3A/%E7%A4%BA%E4%BE%8B%E7%9B%AE%E5%BD%95/demo/%E5%AD%90%E9%A1%B9%E7%9B%AE"), "D:\\示例目录\\demo\\子项目");
+  assert.equal(fileUriToPath("file://d%253A/work/demo"), "D:\\work\\demo");
+  assert.equal(fileUriToPath("file://d/work/demo"), "D:\\work\\demo");
+  assert.equal(fileUriToPath("file://fileserver/share/demo/my%20file.js"), "\\\\fileserver\\share\\demo\\my file.js");
+});
+
 test("v0.3.6 edge.mjs：三平台浏览器探测优先级与 AGENT_TOWER_REQUIRE_BROWSER=1 硬失败门禁", async () => {
   const makeExists = (paths) => {
     const set = new Set(paths);

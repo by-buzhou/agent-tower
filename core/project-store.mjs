@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { openOrchestratorDb, inspectSqliteHeaderFile, probeSpecCuration } from "./db.mjs";
 import { globalSettings } from "./global-settings.mjs";
-import { safeRoot, inside, child, studioDir, rotateLog } from "./storage-paths.mjs";
+import { safeRoot, inside, child, studioDir, rotateLog, recoverDefaultStudioRoot } from "./storage-paths.mjs";
 
 /** One daemon owns writes. All ID assignment, SQLite writes and event publication are synchronous. */
 export function openProjectStore(controlDir, specifiedRoot) {
@@ -23,7 +23,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
   const managedSessions = new Set();
   const managedSessionIdsByThread = new Map();
   let seq = 0;
-  const resolveRoot = (p) => safeRoot(p, settings.root, controlDir);
+  const resolveRoot = (p) => safeRoot(p, null, controlDir) ?? recoverDefaultStudioRoot(settings.root, controlDir);
   const policyKey = (id) => String(id || "").trim().toLowerCase();
   function indexThread(record, store) {
     indexes.threads.set(record.id, store);
@@ -83,7 +83,8 @@ export function openProjectStore(controlDir, specifiedRoot) {
       throw e;
     }
   }
-  const base = open(settings.root);
+  // The event clock and unscoped configuration events stay in memory until an active project store persists seq.
+  const controlEvents = openOrchestratorDb(":memory:");
   for (const root of settings.read().knownProjects) {
     if (
       resolveRoot(root) === root &&
@@ -91,13 +92,21 @@ export function openProjectStore(controlDir, specifiedRoot) {
     )
       open(root);
   }
-  seq = base.eventClock(seq);
+  seq = controlEvents.eventClock(Math.max(seq, controlEvents.getLatestSeq()));
+  function stores() {
+    // Another live client can initialize the previously empty default project after startup.
+    if (!projects.has(settings.root) && safeRoot(settings.root, null, controlDir) &&
+        fs.existsSync(child(settings.root, ".agent-tower", "conversations", "tower.sqlite"))) {
+      open(settings.root);
+    }
+    return projects.values();
+  }
   const byThread = (id) => indexes.threads.get(id) || indexes.tasks.get(id);
   // Index misses (rows written by another daemon sharing the same project database, or projects opened after the
   // row was created) fall back to scanning every opened project store, then backfill the index.
   function scanThread(id, opts) {
     if (!id) return null;
-    for (const s of projects.values()) {
+    for (const s of stores()) {
       const row = s.getThread(id, opts);
       if (row) {
         indexThread(row, s);
@@ -108,7 +117,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
   }
   function scanRun(id) {
     if (!id) return null;
-    for (const s of projects.values()) {
+    for (const s of stores()) {
       const run = s.getRun(id);
       if (run) {
         indexes.runs.set(run.id, s);
@@ -125,7 +134,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
       resolveRoot(p.meta?.projectRoot || p.projectRoot || p.workspace || p.cwd),
     );
   const aggregate = (name, ...args) =>
-    Array.from(projects.values()).flatMap((s) => s[name](...args));
+    Array.from(stores()).flatMap((s) => s[name](...args));
   const recent = (a, b) =>
     b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
   const indexedWrite = (key, method, p) => {
@@ -138,7 +147,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
     const conversationId = String(id || "").trim();
     if (!conversationId) return null;
     let latest = null;
-    for (const store of projects.values()) {
+    for (const store of stores()) {
       const record = store.getConversationPolicyRecord(conversationId);
       if (!record || (latest && record.policyRevision <= latest.policyRevision)) continue;
       latest = { ...record, workspace: store.root };
@@ -147,9 +156,18 @@ export function openProjectStore(controlDir, specifiedRoot) {
   }
 
   return {
-    defaultStudioRoot: settings.root,
+    get defaultStudioRoot() { return recoverDefaultStudioRoot(settings.root, controlDir); },
+    logRoot() {
+      const preferred = recoverDefaultStudioRoot(settings.root, controlDir);
+      if (preferred && (projects.has(preferred) || fs.existsSync(child(preferred, ".agent-tower", "conversations", "tower.sqlite")))) {
+        return preferred;
+      }
+      return projects.keys().next().value || "";
+    },
     resolveRoot,
     getProjectRoster: settings.getProjectRoster,
+    isProjectEnabled: settings.isProjectEnabled,
+    setProjectEnabled: settings.setProjectEnabled,
     getProjectSpec: settings.getProjectSpec,
     getProjectExternalSessions: settings.getProjectExternalSessions,
     isProjectExternalSessionVisible: settings.isProjectExternalSessionVisible,
@@ -180,7 +198,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
     getConversationPolicyRecord: findPolicy,
     listConversationPolicies() {
       const policies = new Map();
-      for (const store of projects.values()) {
+      for (const store of stores()) {
         for (const record of store.listConversationPolicyRecords()) {
           const key = policyKey(record.conversationId);
           const previous = policies.get(key);
@@ -194,9 +212,9 @@ export function openProjectStore(controlDir, specifiedRoot) {
     setConversationPolicyRecord(p) {
       const conversationId = String(p.conversationId || "").trim();
       const workspace = safeRoot(p.workspace, null, controlDir);
-      const target = workspace && workspace !== settings.root ? open(resolveRoot(workspace)) : null;
+      const target = workspace ? open(resolveRoot(workspace)) : null;
       const previous = findPolicy(conversationId);
-      const store = target || projects.get(previous?.workspace) || byThread(p.threadId) || base;
+      const store = target || projects.get(previous?.workspace) || byThread(p.threadId) || open(resolveRoot());
       return store.setConversationPolicyRecord({ ...p, conversationId }, previous?.workspace !== store.root ? previous : null);
     },
     isManagedChildSession(id) {
@@ -206,7 +224,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
     getHealthIncident(id) {
       const hit = indexes.incidents.get(id)?.getHealthIncident(id);
       if (hit) return hit;
-      for (const s of projects.values()) {
+      for (const s of stores()) {
         const row = s.getHealthIncident(id);
         if (row) {
           indexes.incidents.set(id, s);
@@ -222,7 +240,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
       if (!p.incidentId) return 0;
       const indexed = indexes.incidents.get(p.incidentId);
       if (indexed?.getHealthIncident(p.incidentId)) return indexed.dismissHealthIncident(p) || 0;
-      for (const s of projects.values()) {
+      for (const s of stores()) {
         if (!s.getHealthIncident(p.incidentId)) continue;
         indexes.incidents.set(p.incidentId, s);
         return s.dismissHealthIncident(p) || 0;
@@ -234,7 +252,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
       const s =
         byThread(p.id || p.threadId) ||
         (root ? open(resolveRoot(root)) : byThread(p.parentThreadId)) ||
-        base;
+        open(resolveRoot());
       const previousTask = p.taskId !== undefined && s.getThread(p.id || p.threadId, { includeQueue: false })?.taskId;
       const row = s.upsertThread(p);
       if (previousTask && previousTask !== row.taskId) indexes.tasks.delete(previousTask);
@@ -258,7 +276,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
     },
     listRoleThreads(workspace, role, rootConversationId) {
       const resolved = safeRoot(workspace, null, controlDir);
-      if (!resolved) return base.listRoleThreads(base.root, role, rootConversationId);
+      if (!resolved) return projects.get(resolveRoot())?.listRoleThreads(resolveRoot(), role, rootConversationId) || [];
       let store = projects.get(resolved);
       if (!store) {
         let file;
@@ -359,17 +377,19 @@ export function openProjectStore(controlDir, specifiedRoot) {
       indexes.commands.set(id, s);
     },
     appendEvent(p) {
+      const projectEvent = ["spec_curation_updated", "project_config_updated", "conversation_policy_updated"].includes(p.type);
+      const workspace = p.meta?.projectRoot || p.projectRoot || p.workspace || p.cwd;
       const s =
         byThread(p.threadId) ||
         indexes.runs.get(p.runId) ||
         indexes.requests.get(p.requestId) ||
         indexes.tasks.get(p.taskId) ||
         indexes.commands.get(p.commandId) ||
-        (["spec_curation_updated", "project_config_updated"].includes(p.type) ? projects.get(resolveRoot(p.workspace)) || base : byPatch(p));
-      const event = s.appendEvent(p, (seq = base.eventClock(seq, 1)));
+        (workspace && (projectEvent ? projects.get(resolveRoot(workspace)) : byPatch(p))) || controlEvents;
+      const event = s.appendEvent(p, (seq = controlEvents.eventClock(seq, 1)));
       // Batch trim (every 200 events) instead of a full-table DELETE subquery on every append.
       if (s.shouldTrimEvents()) s.trimEvents();
-      if (
+      if (s.root &&
         [
           "run_started",
           "run_completed",
@@ -382,7 +402,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
       return event;
     },
     listEvents: (p = {}) =>
-      aggregate("listEvents", p)
+      controlEvents.listEvents(p).concat(aggregate("listEvents", p))
         .sort((a, b) => a.seq - b.seq)
         .slice(0, Math.max(1, Math.min(2000, Number(p.limit) || 300))),
     getLatestSeq: () => seq,
@@ -424,13 +444,14 @@ export function openProjectStore(controlDir, specifiedRoot) {
       return opts.allowPhysicalVacuum === true ? { ...result, vacuumed: false, vacuumSkippedReason: "active_tasks" } : result;
     },
     getStats(p) {
-      const total = {};
-      for (const s of projects.values())
+      const total = controlEvents.getStats(p);
+      for (const s of stores())
         for (const [key, value] of Object.entries(s.getStats(p)))
           total[key] = (total[key] || 0) + value;
       return total;
     },
     close() {
+      controlEvents.close();
       for (const s of projects.values()) s.close();
       projects.clear();
     },

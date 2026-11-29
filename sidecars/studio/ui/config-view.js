@@ -4,7 +4,7 @@
 import { deriveInteractionMode } from './permissions.js';
 import { escapeHtml, formatCatalogSourceLabel, formatTimeShort, normalizeProjectPath, pathToFileUri, projectPathKey, shortenModelName, shortenPath } from './format.js';
 import { isUserInteractingWithin, setText } from './dom-guards.js';
-import { CUSTOM_MODEL_PROMPT_VALUE, GLOBAL_SETTINGS_PANES, MEMBER_DRAFT_KEY, MEMBER_GROUPS, MEMBER_GROUP_IDS, MODE_PROFILE_GROUPS, MODE_PROFILE_IDS, MODE_PROFILE_LABELS, ORCHESTRATION_MODE_META, PRESET_FIELD_LABELS, PROJECT_SETTINGS_PANES, ROLE_SHORT_TITLES, SETTINGS_PANES, SETTINGS_SCOPES, SETTINGS_SCOPE_DEFAULT_PANE, SPEC_CURATION_CHANGE_LABELS, actionableSpecProposal, applySpecCurationPayload, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, currentSpecCuration, getEffectiveConversationId, getEffectiveCwd, isCuratorBlockedProvider, isModeStageEnabled, isProjectSpecEnabled, isStatusActive, listPoolMembers, modeEnabledMembers, modeGroupProfile, modeProfileIssues, normalizeModeId, normalizeSpecArchive, orchestrationModeMeta, preferredCuratorMember, presetDisplayLabel, settingsPaneKey, settingsScopeOf, specCurationWorkspace, state } from './state.js';
+import { CUSTOM_MODEL_PROMPT_VALUE, GLOBAL_SETTINGS_PANES, MEMBER_DRAFT_KEY, MEMBER_GROUPS, MEMBER_GROUP_IDS, MODE_PROFILE_GROUPS, MODE_PROFILE_IDS, MODE_PROFILE_LABELS, ORCHESTRATION_MODE_META, PRESET_FIELD_LABELS, PROJECT_SETTINGS_PANES, ROLE_SHORT_TITLES, SETTINGS_PANES, SETTINGS_SCOPES, SETTINGS_SCOPE_DEFAULT_PANE, SPEC_CURATION_CHANGE_LABELS, actionableSpecProposal, applySpecCurationPayload, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, currentSpecCuration, getEffectiveConversationId, getEffectiveCwd, isCuratorBlockedProvider, isModeStageEnabled, isProjectEnabled, isProjectSpecEnabled, isStatusActive, listPoolMembers, modeEnabledMembers, modeGroupProfile, modeProfileIssues, normalizeModeId, normalizeProjectConfig, normalizeSpecArchive, orchestrationModeMeta, preferredCuratorMember, presetDisplayLabel, settingsPaneKey, settingsScopeOf, specCurationWorkspace, state } from './state.js';
 import { scheduleRender } from './render.js';
 import { armOrConfirm, copyPlainText, describeRpcError, relayToHostConversation, rpcCall, showToast } from './net.js';
 import { isSystemUpdateTransitionState, normalizeExtensionList, normalizeModelTokenLimit, normalizeProviderId, normalizeProvidersCatalog } from './normalize.js';
@@ -12,7 +12,7 @@ import { SPEC_KIND_LABELS, SPEC_WARNING_LABELS, engClass, formatCtx, formatModel
 import { applyCuratorLocks, commitGlobalMemberDraft, commitMemberDraft, ensurePresetsSaved, isValidCustomPresetKey, markGlobalModeProfileDirty, markGlobalPresetDirty, markModeProfileDirty, markPresetDirty, mergeRemotePresets, newCustomPresetBase, queueGlobalPresetDelete, queuePresetDelete, roleForMemberGroup, suggestCustomPresetKey, syncCurrentProjectSpecFromGlobal, syncGlobalSavePillVisibility, syncSavePillVisibility } from './presets.js';
 import { presetOptions, presetTrigger, reconcileModelSelection, remapPermissionOnProviderChange, syncComposerSelects } from './options.js';
 import { openCustomModelModal } from './custom-model.js';
-import { isConversationDispatchEnabled } from './stream.js';
+import { applyConversationPolicyPayload, applyProjectDefault, isConversationDispatchEnabled } from './stream.js';
 import { refreshWorktreesList } from './worktree-view.js';
 
 /* ========================================================================
@@ -1263,20 +1263,87 @@ function renderProjectPane() {
 }
 
 /* ----- 【项目配置】子页 3：当前对话编排派发 + 运行缓存安全清理 ----- */
+function renderProjectEnabledRow() {
+  const projWorkspace = currentProjectWorkspace();
+  const projBound = Boolean(projWorkspace);
+  const projSaving = state.projectEnabledSaving;
+  const shownProjOn = typeof projSaving === 'boolean' ? projSaving : projBound && isProjectEnabled();
+  const projBadge = document.getElementById('project-enabled-badge');
+  if (projBadge) {
+    projBadge.textContent = !projBound ? '未绑定项目' : shownProjOn ? '已接管 · 生效中' : '未启用 · 原生透传';
+    projBadge.className = `set-source-badge ${!projBound ? 'is-unbound' : shownProjOn ? 'is-project' : 'is-template'}`;
+  }
+  const projSwitch = document.getElementById('btn-project-enabled');
+  if (projSwitch) {
+    projSwitch.setAttribute('aria-checked', String(shownProjOn));
+    projSwitch.classList.toggle('is-on', shownProjOn);
+    projSwitch.disabled = !projBound || typeof projSaving === 'boolean';
+    projSwitch.setAttribute('aria-busy', String(typeof projSaving === 'boolean'));
+    projSwitch.title = !projBound
+      ? '未绑定项目目录'
+      : shownProjOn
+        ? '已在本项目启用 AgentTower 接管（点击停用并恢复纯原生透传）'
+        : '本项目当前处于纯原生透传（点击开启 AgentTower 接管）';
+  }
+}
+
+export async function toggleProjectEnabled() {
+  const ws = currentProjectWorkspace();
+  if (!ws || state.conversationUnbound || typeof state.projectEnabledSaving === 'boolean') return false;
+  const next = !isProjectEnabled();
+  const epoch = state.conversationEpoch;
+  state.projectEnabledSaving = next;
+  renderProjectEnabledRow();
+  try {
+    const res = await rpcCall('saveSettings', { scope: 'project', workspace: ws, projectEnabled: next });
+    if (epoch !== state.conversationEpoch || ws !== currentProjectWorkspace()) return false;
+    if (res?.projectConfig) {
+      state.projectConfig = normalizeProjectConfig(res.projectConfig);
+    } else {
+      const curCfg = currentProjectConfig() || normalizeProjectConfig({ workspace: ws, rosterSource: 'global_template', rosterRevision: 0 });
+      if (curCfg) state.projectConfig = { ...curCfg, enabled: next, enabledCustomized: true };
+    }
+    applyConversationPolicyPayload({ projectEnabled: res?.projectConfig?.enabled ?? next });
+    showToast(
+      next ? '已在本项目启用 AgentTower 接管' : '已停用本项目接管，恢复纯原生透传模式',
+      'success'
+    );
+    return true;
+  } catch (err) {
+    showToast(describeRpcError(err), 'error');
+    return false;
+  } finally {
+    state.projectEnabledSaving = null;
+    renderCachePane();
+    scheduleRender();
+  }
+}
+
 function renderCachePane() {
+  renderProjectEnabledRow();
+  const projEnabled = isProjectEnabled();
   const dispEnabled = isConversationDispatchEnabled();
   const modeMeta = orchestrationModeMeta(currentOrchestrationMode());
   const convBadge = document.getElementById('settings-conv-dispatch-badge');
   if (convBadge) {
-    convBadge.className = dispEnabled ? 'health-mini-badge ok' : 'health-mini-badge warn';
-    setText('settings-conv-dispatch-badge', dispEnabled ? `${modeMeta.name} · 已开启` : '直出 · 已关闭');
+    convBadge.className = !projEnabled ? 'health-mini-badge' : dispEnabled ? 'health-mini-badge ok' : 'health-mini-badge warn';
+    setText('settings-conv-dispatch-badge', !projEnabled ? '原生透传 · 未接管' : dispEnabled ? `${modeMeta.name} · 已开启` : '直出 · 已关闭');
   }
+  setText(
+    'settings-conv-dispatch-desc',
+    !projEnabled ? '本项目未启用接管，当前处于纯原生透传（宿主内置子 Agent 全部放行）' : '关闭后仅当前对话暂停派发子 Agent'
+  );
   const convSwitch = document.getElementById('btn-settings-toggle-dispatch');
   if (convSwitch) {
     // 只改属性与类名，不写 textContent，否则会清掉内部轨道 / 滑块节点
-    convSwitch.setAttribute('aria-checked', String(dispEnabled));
-    convSwitch.classList.toggle('is-on', dispEnabled);
-    convSwitch.title = dispEnabled ? '切为直出模式（关闭当前对话的子 Agent 派发）' : `恢复「${orchestrationModeMeta(state.lastNonDirectMode).name}」模式`;
+    convSwitch.setAttribute('aria-checked', String(projEnabled && dispEnabled));
+    convSwitch.classList.toggle('is-on', projEnabled && dispEnabled);
+    convSwitch.disabled = !projEnabled;
+    convSwitch.title = !projEnabled
+      ? '请先在上方开启「在本项目启用 AgentTower 接管」'
+      : dispEnabled
+        ? '切为直出模式（关闭当前对话的子 Agent 派发）'
+        : `恢复「${orchestrationModeMeta(state.lastNonDirectMode).name}」模式`;
   }
   renderProjectExternalSessionSection();
   ensureRuntimeCacheLoaded();
@@ -1295,6 +1362,7 @@ function renderGeneralPane() {
     btn.setAttribute('aria-checked', String(on));
     btn.tabIndex = on ? 0 : -1;
   });
+  renderDefaultProjectSwitch();
   renderDefaultSpecSwitch();
   renderDefaultExternalSessionSwitch();
   renderSystemUpdateSection();
@@ -1499,6 +1567,49 @@ export function renderSystemUpdateSection() {
     const text = update?.hasUpdate ? String(update.releaseNotes || '') : '';
     if (notes.textContent !== text) notes.textContent = text;
     notes.hidden = !text;
+  }
+}
+
+/** 全局「新项目默认启用 AgentTower 接管」开关：只改属性与类名，不覆盖轨道节点。 */
+function renderDefaultProjectSwitch() {
+  const sw = document.getElementById('btn-default-project-enabled');
+  if (!sw) return;
+  const saving = state.defaultProjectSaving;
+  const on = typeof saving === 'boolean' ? saving : state.defaultProjectEnabled === true;
+  sw.setAttribute('aria-checked', String(on));
+  sw.classList.toggle('is-on', on);
+  sw.disabled = typeof saving === 'boolean';
+  sw.setAttribute('aria-busy', String(typeof saving === 'boolean'));
+  sw.title = on ? '新项目默认启用 AgentTower 接管（点击关闭）' : '新项目默认纯原生透传（点击开启）';
+}
+
+export async function toggleDefaultProjectEnabled() {
+  if (typeof state.defaultProjectSaving === 'boolean') return false;
+  const next = !(state.defaultProjectEnabled === true);
+  const statusEl = document.getElementById('default-project-save-status');
+  state.defaultProjectSaving = next;
+  if (statusEl) statusEl.textContent = '保存中…';
+  renderDefaultProjectSwitch();
+  try {
+    const res = await rpcCall('saveSettings', { scope: 'global', defaultProjectEnabled: next });
+    const saved = res?.settings?.defaultProjectEnabled ?? res?.defaultProjectEnabled;
+    applyProjectDefault(typeof saved === 'boolean' ? saved : next);
+    if (statusEl) statusEl.textContent = '已保存 ✓';
+    showToast(
+      state.defaultProjectEnabled
+        ? '跟随全局默认的项目已启用 AgentTower 接管'
+        : '跟随全局默认的项目已恢复纯原生透传',
+      'success'
+    );
+    return true;
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `保存失败：${describeRpcError(err)}`;
+    showToast(describeRpcError(err), 'error');
+    return false;
+  } finally {
+    state.defaultProjectSaving = null;
+    renderDefaultProjectSwitch();
+    scheduleRender();
   }
 }
 

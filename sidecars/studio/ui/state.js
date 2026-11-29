@@ -580,6 +580,9 @@ export const state = {
   defaultDispatchEnabled: false,
   defaultOrchestrationMode: 'direct',
   // v0.3.0 全局「新项目默认开启项目规范（Spec）」（出厂 false）；defaultSpecSaving 为保存中的乐观值
+  defaultProjectEnabled: false,
+  defaultProjectSaving: null,
+  projectEnabledSaving: null,
   defaultSpecEnabled: false,
   defaultSpecSaving: null,
   defaultExternalSessionVisible: false,
@@ -600,6 +603,8 @@ export const state = {
     rootConversationId: '',
     orchestrationMode: 'direct',
     dispatchEnabled: false,
+    projectEnabled: undefined,
+    nativePassthrough: false,
     defaultOrchestrationMode: 'direct',
     defaultDispatchEnabled: false,
     policyRevision: 0,
@@ -850,18 +855,34 @@ export function getEffectiveConversationId() {
 }
 
 export function getEffectiveCwd() {
+  const embedded = Boolean(typeof window !== 'undefined' && window.sidecar);
+  if (embedded && state.activeConversationId && getHostConversationId() !== state.activeConversationId) return '';
+  const hostWorkspace = state.workspace ? normalizeProjectPath(state.workspace) : '';
+  if (embedded && hostWorkspace && !isWorktreeOrTempPath(hostWorkspace)) {
+    const hostPrefix = `${projectPathKey(hostWorkspace)}/`;
+    for (const t of getScopedThreads()) {
+      const sub = normalizeProjectPath(
+        (t.projectRoot && !isWorktreeOrTempPath(t.projectRoot) ? t.projectRoot : '') ||
+          (t.cwd && !isWorktreeOrTempPath(t.cwd) ? t.cwd : '')
+      );
+      if (sub && projectPathKey(sub).startsWith(hostPrefix)) return sub;
+    }
+    return hostWorkspace;
+  }
   for (const t of getScopedThreads()) {
-    const candidate = t.projectRoot || (!isWorktreeOrTempPath(t.cwd) ? t.cwd : '');
+    const rootCand = t.projectRoot && !isWorktreeOrTempPath(t.projectRoot) ? t.projectRoot : '';
+    const cwdCand = t.cwd && !isWorktreeOrTempPath(t.cwd) ? t.cwd : '';
+    const candidate = rootCand || cwdCand;
     if (candidate) return normalizeProjectPath(candidate);
   }
-  return state.workspace ? normalizeProjectPath(state.workspace) : '';
+  return isWorktreeOrTempPath(hostWorkspace) ? '' : hostWorkspace;
 }
 
 export function getScopedThreads() {
   const activeRoot = state.rootConversationId || state.activeConversationId || getHostConversationId();
   const all = Array.from(state.threadsMap.values()).filter((t) => {
     if (t.archived) return false;
-    if (activeRoot && t.rootConversationId && t.rootConversationId.toLowerCase() !== activeRoot.toLowerCase()) return false;
+    if (activeRoot && (!t.rootConversationId || t.rootConversationId.toLowerCase() !== activeRoot.toLowerCase())) return false;
     return true;
   });
   return all.sort((a, b) => memberPriority(a) - memberPriority(b) || b.updatedAt - a.updatedAt);
@@ -1249,9 +1270,20 @@ export function normalizeSpecCuration(raw, fallbackWorkspace = '') {
     recentProposals: (Array.isArray(raw.recentProposals) ? raw.recentProposals : []).map(normalizeSpecProposal).filter(Boolean).slice(0, 10),
   };
 }
-/** 当前项目目录（项目规范列表回执优先，其次当前对话工作区）。 */
+/** 当前项目目录（项目规范列表回执与当前对话工作区同项目时优先，切换子仓后立即跟随有效工作区）。 */
 export function specCurationWorkspace() {
-  return normalizeProjectPath(state.projectSpecs?.data?.workspace || '') || getEffectiveCwd() || '';
+  const loaded = normalizeProjectPath(state.projectSpecs?.data?.workspace || '');
+  if (loaded) {
+    const loadedPrefix = `${projectPathKey(loaded)}/`;
+    for (const t of getScopedThreads()) {
+      const sub = normalizeProjectPath(t.projectRoot || t.cwd || '');
+      if (sub && !isWorktreeOrTempPath(sub) && projectPathKey(sub).startsWith(loadedPrefix)) return sub;
+    }
+  }
+  const effective = getEffectiveCwd() || '';
+  if (!loaded) return effective;
+  if (!effective || sameCurationProject(loaded, effective)) return loaded;
+  return effective;
 }
 function sameCurationProject(snapshotWs, activeWs) {
   const x = projectPathKey(snapshotWs);
@@ -1316,6 +1348,7 @@ export function normalizeProjectConfig(raw) {
   const workspace = normalizeProjectPath(curationText(raw.workspace));
   const source = ROSTER_SOURCES.includes(raw.rosterSource) ? raw.rosterSource : workspace ? (raw.rosterCustomized === true ? 'project' : 'global_template') : 'unbound';
   const rev = Number(raw.rosterRevision);
+  const hasProjectEnabled = typeof raw.enabled === 'boolean';
   const hasExternalSession = raw.externalSessionMode !== undefined || raw.externalSessionVisible !== undefined || raw.externalSessionCustomized !== undefined;
   const externalSessionMode = ['inherit', 'hidden', 'visible'].includes(raw.externalSessionMode) ? raw.externalSessionMode : 'inherit';
   return {
@@ -1326,6 +1359,10 @@ export function normalizeProjectConfig(raw) {
     rosterRevision: Number.isFinite(rev) ? rev : 0,
     specEnabled: typeof raw.specEnabled === 'boolean' ? raw.specEnabled : null,
     ...(typeof raw.specCustomized === 'boolean' ? { specCustomized: raw.specCustomized } : {}),
+    ...(hasProjectEnabled ? {
+      enabled: raw.enabled === true,
+      enabledCustomized: raw.enabledCustomized === true,
+    } : {}),
     ...(hasExternalSession ? {
       externalSessionMode,
       externalSessionVisible: typeof raw.externalSessionVisible === 'boolean' ? raw.externalSessionVisible : externalSessionMode === 'visible',
@@ -1381,4 +1418,12 @@ export function currentProjectKey() {
 /** 本项目是否接入项目规范（Spec）：以规范维护快照为准（缺省 true 兼容旧守护进程）。 */
 export function isProjectSpecEnabled() {
   return currentSpecCuration().specEnabled !== false;
+}
+/** 本项目是否启用 AgentTower 接管：旧无字段 Mock 兼容视为 true；显式 false 时进入纯原生透传。 */
+export function isProjectEnabled() {
+  if (state.conversationUnbound) return true;
+  const cfg = currentProjectConfig();
+  if (cfg?.enabled === false) return false;
+  if (state.conversationPolicy?.projectEnabled === false) return false;
+  return true;
 }

@@ -103,10 +103,10 @@ test('v0.0.3 原生权限档位：auto 不提权、跨引擎不落全放行、�
 
 test('storage-paths 放行普通 C 盘项目，精准拦截敏感目录，显式非法 cwd Fail-Closed', () => fixture('v3-paths', async (o, ctx, dir) => {
   if (process.platform === 'win32') {
-    for (const ok of ['C:\\Users\\alice\\code\\app', 'C:\\work\\repo', 'D:\\projects\\x', 'C:\\Users\\alice\\Documents\\proj'])
+    for (const ok of ['C:\\Users\\alice\\code\\app', 'C:\\work\\repo', 'D:\\projects\\x', 'C:\\Users\\alice\\Documents\\proj', 'C:\\Users\\alice\\Desktop\\proj'])
       assert.equal(restricted(ok), false, ok);
     for (const bad of ['C:\\', 'D:\\', 'C:\\Windows\\System32', 'C:\\Program Files\\Git', 'C:\\Program Files (x86)\\x',
-      'C:\\ProgramData\\pkg', 'C:\\Users', 'C:\\Users\\alice', 'C:\\Users\\alice\\Desktop\\proj',
+      'C:\\ProgramData\\pkg', 'C:\\Users', 'C:\\Users\\alice', 'C:\\Users\\alice\\Desktop',
       'C:\\Users\\alice\\AppData\\Local\\Temp\\x', 'C:\\Users\\alice\\.gemini\\config\\plugins\\agent-tower',
       'C:\\Users\\alice\\.gemini\\antigravity\\plugin_data\\agent-tower'])
       assert.equal(restricted(bad), true, bad);

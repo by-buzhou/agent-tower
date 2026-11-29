@@ -5,7 +5,7 @@
  * 1. 纯净 stdout 协议层防护：启动首行即将 `console.log/info/debug/warn` 重定向至 `stderr`，
  *    并静默过滤 Node 24 实验特性提示，确保 `stdout` 100% 仅输出合法 JSON-RPC 2.0 协议帧；
  * 2. 双模帧自动探测与兼容：无缝支持换行分隔 JSON（NDJSON）与 LSP `Content-Length` 头帧格式；
- * 3. 完整注册 **16 个** 跨平台多 Agent 编排、线程操控、代码终审、Git Worktree 闭环与
+ * 3. 完整注册 **17 个** 跨平台多 Agent 编排、线程操控、代码终审、Git Worktree 闭环与
  *    开放平台扩展中心（`manage_providers`）MCP 工具，底层统一委托给单实例常驻 `Core Daemon`。
  */
 
@@ -75,14 +75,14 @@ export function readPluginVersion() {
 }
 
 // ---------------------------------------------------------------------------
-// 1. 16 个核心编排与扩展中心 MCP 工具完整 Schema 定义
+// 1. 核心编排与扩展中心 MCP 工具 Schema
 // ---------------------------------------------------------------------------
 
 const SPEC_SELECTION_PROPERTIES = {
   specIds: { type: 'array', items: { type: 'string' }, description: '显式选择项目规范 ID 或 kind/id。' },
   targetPaths: { type: 'array', items: { type: 'string' }, description: '用于匹配规范范围的仓库内路径。' },
-  planPath: { type: 'string', description: '可选定稿施工规划，仅接受项目根目录下 .agent-tower/plans/*.md 相对路径；派单或终审时安全内联并按会话去重。' },
-  readPaths: { type: 'array', items: { type: 'string' }, description: '仅供只读取证或背景参考的仓库内路径，不触发项目规范全文内联。' },
+  planPath: { type: 'string', description: '仓库内 .agent-tower/plans/*.md，内联正文按会话去重。' },
+  readPaths: { type: 'array', items: { type: 'string' }, description: '只读参考路径，仅引导查阅规范。' },
 };
 
 const SESSION_REPORT_PROPERTIES = {
@@ -90,12 +90,12 @@ const SESSION_REPORT_PROPERTIES = {
   continueSession: {
     type: 'boolean',
     default: false,
-    description: '默认 false 复用空闲成员但开干净会话；返工续接上一单上下文时传 true。',
+    description: '默认开新会话。返工续接上一单时传 true。',
   },
   includeReport: {
     type: 'boolean',
     default: true,
-    description: '默认 true 结算附 finalReport（单单 8,000 / 批量合计 16,000 字，超长凭 itemId + nextTextOffset 经 thread_read 续读）。',
+    description: '结算附 finalReport（军师 6,000 / 执行 4,000 / 批量合计 12,000 字）。超长用 itemId + nextTextOffset 经 thread_read 续读。',
   },
 };
 
@@ -106,69 +106,61 @@ const DELEGATE_TASK_PROPERTIES = {
   ...SESSION_REPORT_PROPERTIES,
   task: {
     type: 'string',
-    description:
-      '委派给外部异构子 Agent 的完整任务指令。子线程拥有干净独立的上下文，请明确提供背景、目标文件范围与验收标准。',
+    description: '任务指令，含背景、目标范围与验收标准。',
   },
   title: {
     type: 'string',
-    description: '任务简短可读标题（显示在监控面板与族谱树中）。',
+    description: '任务标题。',
   },
   cwd: {
     type: 'string',
-    description: '目标项目工作区的绝对路径（强烈建议显式传入当前项目根目录）。',
+    description: '项目根目录绝对路径。',
   },
   conversationId: {
     type: 'string',
-    description:
-      '传入当前 <user_information> 中的 Conversation ID，使子任务严格归属当前对话独立看板（防跨窗口串台）。',
+    description: '当前 <user_information> 中的 Conversation ID。',
   },
   createNewThread: { type: 'boolean', description: '强制新建成员，默认复用同角色空闲成员。' },
   presetKey: {
     type: 'string',
     description:
-      '常规派单仅传 presetKey：传入当前会话模式 modeProfiles 已勾选阵容中的成员 presetKey（全成员同权，按用户点名 → ★ 首选（单兵默认选 ★；多路并派主力轨必含 ★，其余并发轨再按专长/空闲复用补位）选人，多路拆单严禁绕开已标 ★ 的宿主原生成员），引擎、模型、思考强度、权限与交互模式均完全以用户在面板保存的成员配置为准，请勿同时传 provider / model / effort / permissionMode / interactionMode；仅在临时自定义配置时不传 presetKey。',
+      '选当前启用成员，全成员同权。按用户点名 → ★ 首选（单兵默认选 ★；多路并派主力轨必含 ★，其余并发轨再按专长/空闲复用补位）选人，多路拆单严禁绕开已标 ★ 的宿主原生成员。presetKey 按面板配置路由，和 provider / model / effort / permissionMode / interactionMode / target 互斥。',
   },
   role: {
     type: 'string',
     enum: ['implementation', 'research', 'review', 'design', 'test', 'general', 'curator'],
-    description: '任务职能角色分类（默认按 presetKey 自动匹配，或 general）。',
+    description: '角色，默认按 presetKey 匹配或 general。',
   },
   provider: {
     type: 'string',
-    description:
-      '仅在未传 presetKey 的自定义路由下显式指定引擎或扩展平台 ID（如 "kimi-code"、"codex"、"claude-code" 或自定义平台 ID；已传 presetKey 时请省略，冲突会报 PRESET_TARGET_CONFLICT）。',
+    description: '自定义引擎或扩展平台 ID。',
   },
   model: {
     type: 'string',
-    description:
-      '仅在未传 presetKey 的自定义路由下填写目标模型 ID（已传 presetKey 时请省略 model，冲突会报 PRESET_TARGET_CONFLICT）；显式传 "__default__" 启用 Router Passthrough，跟随客户端默认配置。',
+    description: '自定义模型 ID，"__default__" 跟随客户端。',
   },
   effort: {
     type: 'string',
-    description:
-      '仅在未传 presetKey 的自定义路由下指定思考强度（已传 presetKey 时请省略 effort，完全跟随用户在面板保存的角色预设强度；冲突会报 PRESET_TARGET_CONFLICT）。显式传 "inherit" 跟随客户端默认强度。',
+    description: '自定义思考档位，"inherit" 跟随客户端。',
   },
   permissionMode: {
     type: 'string',
-    description:
-      '仅在未传 presetKey 的自定义路由下指定引擎原生权限档位（已传 presetKey 时请省略 permissionMode，完全跟随面板角色预设权限；冲突会报 PRESET_TARGET_CONFLICT）：Claude Code "plan" | "default" | "acceptEdits" | "auto" | "bypassPermissions"；Codex "read-only" | "on-request" | "auto" | "full-access"；Kimi Code "plan" | "default" | "auto" | "yolo"；托管 agy "plan" | "default" | "accept-edits" | "always-proceed"；扩展引擎 "plan" | "default" | "auto" | "full-access"。"auto" 始终是带审查的自动档，跨引擎不会自动升级到全放行。',
+    description: '自定义引擎原生权限，取值见 capabilities full。auto 带审查，禁止跨引擎提权。',
   },
   interactionMode: {
     type: 'string',
     enum: ['default', 'plan', 'inherit'],
-    description: '仅在未传 presetKey 的自定义路由下指定交互模式（已传 presetKey 时请省略 interactionMode，以面板角色预设为准；冲突会报 PRESET_TARGET_CONFLICT）。',
+    description: '自定义交互模式，与 presetKey 并传报 PRESET_TARGET_CONFLICT。',
   },
   isolation: {
     type: 'string',
     enum: ['shared', 'worktree'],
-    description:
-      '工作区隔离策略："shared" 默认共用项目目录（常驻会话、单路写入与只读分析）；"worktree" 自动创建独立 Git Worktree 分支（多子任务并行改代码必选）。',
+    description: 'shared 共用目录，外部多轨并行改代码用 worktree。',
   },
   mode: {
     type: 'string',
     enum: ['async', 'wait'],
-    description:
-      '"async" 立即返回 taskId 后台非阻塞执行；"wait" 同步等待子任务完成或遇到审批/提问/超时后直接返回总结。',
+    description: 'async 立即回 taskId，wait 等结算或需人工处理。',
   },
   executionIntent: {
     type: 'string',
@@ -181,7 +173,7 @@ const DELEGATE_TASK_PROPERTIES = {
   },
   target: {
     type: 'object',
-    description: '兼容 AgentTower 结构的显式模型路由对象（不要与预设冲突） { provider?, driverKind?, model?, effort?, options? }。',
+    description: '显式模型路由。',
     properties: {
       provider: { type: 'string' },
       driverKind: { type: 'string' },
@@ -192,12 +184,11 @@ const DELEGATE_TASK_PROPERTIES = {
   },
   timeoutMs: {
     type: 'number',
-    description: 'mode="wait" 时的最大同步等待毫秒数（超时不杀子任务，仍可继续通过 task_status 查询）。',
+    description: 'wait 超时毫秒数，超时后用 task_status 查询。',
   },
   ephemeral: {
     type: 'boolean',
-    description:
-      '无痕临时会话开关：默认 false（保留连贯上下文以便多轮续聊）；设为 true 则执行完毕后不在外部客户端留存历史记录。',
+    description: 'true 使用无痕临时会话。',
   },
   parentThreadId: {
     type: 'string',
@@ -205,16 +196,16 @@ const DELEGATE_TASK_PROPERTIES = {
   },
   clientRequestId: {
     type: 'string',
-    description: '可选幂等请求标识，防止重试重复创建任务。',
+    description: '幂等请求 ID。',
   },
 };
 
-// Batch items accept every delegate_task field; keep the property shells (type / enum / items) but not the long copy.
+// Batch items reuse the delegate_task schema without repeating its descriptions.
 const BATCH_TASK_PROPERTIES = Object.fromEntries(Object.entries(DELEGATE_TASK_PROPERTIES).map(([key, schema]) => {
-  const shell = { type: schema.type };
-  for (const field of ['enum', 'items', 'default', 'properties']) if (schema[field] !== undefined) shell[field] = schema[field];
-  return [key, { ...shell, description: key === 'task' ? schema.description : '同 delegate_task 同名字段。' }];
+  const { description, ...fields } = schema;
+  return [key, fields];
 }));
+BATCH_TASK_PROPERTIES.taskSuffix = { type: 'string', description: '追加到本项 task 或 sharedTask 的补充指令。' };
 
 export const MCP_TOOLS = Object.freeze([
   {
@@ -241,11 +232,12 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'orchestrator_capabilities',
     description:
-      '查询本机核心引擎（Kimi Code / Codex / Claude Code / Antigravity）及开放扩展平台的可用状态、完整脱敏模型目录与成员池预设；仅在需要核对引擎、模型或阵容时调用。',
+      '查询当前阵容与引擎摘要。传 scope="full" 查看完整脱敏目录，或用 search 查找匹配模型。',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: { type: 'string', description: '可选项目目录，用于附带只读项目规范摘要。' },
+        scope: { type: 'string', enum: ['roster', 'full'], default: 'roster', description: '默认 roster，有搜索词时返回匹配模型。' },
         search: { type: 'string', description: '按关键词过滤引擎或模型名称。' },
         refresh: {
           type: 'boolean',
@@ -257,7 +249,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'delegate_task',
     description:
-      '向外部异构编程平台（Kimi Code、Codex、Claude Code 及开放扩展平台）派发单个子 Agent 任务，支持绑定当前启用阵容中的成员 presetKey（全成员同权）、Git Worktree 隔离以及 async/wait 模式。（注：外部引擎成员通过 delegate_task / delegate_parallel_batch 派发；Antigravity 成员同样走统一入口，塔台按预设返回 swarm / invoke_subagent 的 hostActions 代派卡并自动认领（严禁调用 agentapi new-conversation））。',
+      '派发单个子 Agent 任务。Antigravity 按预设返回 swarm / invoke_subagent 的 hostActions 供宿主派遣，严禁调用 agentapi new-conversation。',
     inputSchema: {
       type: 'object',
       properties: DELEGATE_TASK_PROPERTIES,
@@ -267,19 +259,18 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'delegate_parallel_batch',
     description:
-      '单次调用并行扇出多个外部异构子 Agent 任务（例如同时派出当前阵容已勾选的多名军师会审方案，或同时启动多个独立 Worktree 执行模块）；每项传入当前启用阵容中的成员 presetKey（全成员同权）；军师会审请保持用户原话同题派发，各军师 task 逐字一致、不注入预设倾向。Antigravity 成员与外部 CLI 可混合拆轨，外部任务正常启动，原生任务通过批次 hostActions 返回待宿主派遣卡（严禁调用 agentapi new-conversation）。',
+      '并行派发，子项沿用 delegate_task 字段与选人规则。军师会审请保持用户原话同题派发，用 sharedTask 原样传入。混合批次直接启动外部任务，原生派遣卡见 hostActions。',
     inputSchema: {
       type: 'object',
       properties: {
         allowLargeBatch: { type: 'boolean', default: false, description: '允许单批超过 6 个任务。' },
         cwd: {
           type: 'string',
-          description: '批次默认工作区根目录绝对路径（子项未单独指定 cwd 时自动继承）。',
+          description: '子项默认项目根目录绝对路径。',
         },
         conversationId: {
           type: 'string',
-          description:
-            '传入当前 <user_information> 中的 Conversation ID，使整批子任务严格归属当前对话独立看板。',
+          description: DELEGATE_TASK_PROPERTIES.conversationId.description,
         },
         planPath: SPEC_SELECTION_PROPERTIES.planPath,
         readPaths: SPEC_SELECTION_PROPERTIES.readPaths,
@@ -288,24 +279,24 @@ export const MCP_TOOLS = Object.freeze([
         mode: {
           type: 'string',
           enum: ['async', 'wait_all', 'wait'],
-          description: '"async" 立即返回全部 taskId 后台并发运行；"wait_all" 等待全部子任务结算后汇总返回。',
+          description: 'async 立即回 taskId，wait_all 等待整批结算。',
         },
         timeoutMs: {
           type: 'number',
-          description: '等待全部任务完成的最大毫秒数。',
+          description: '批次等待超时毫秒数。',
         },
         parentThreadId: {
           type: 'string',
           description: '可选父线程 ID。',
         },
+        sharedTask: { type: 'string', description: '子项省略 task 时继承的任务正文。' },
         tasks: {
           type: 'array',
           minItems: 1,
-          description: '并行派发的子任务数组。',
+          description: '每项至少提供一段任务正文。',
           items: {
             type: 'object',
             properties: BATCH_TASK_PROPERTIES,
-            required: ['task'],
           },
         },
       },
@@ -524,7 +515,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'review_code',
     description:
-      '默认审改一体闭环。relay 模式禁止外部评审，complex 模式按已勾选审核官与阶段开关执行。终审官直接修复缺陷并自测后汇报主会话，无缺陷则报告 PASS。显式只读时仅输出诊断。',
+      '默认审查、修复并自测，无缺陷报 PASS。只读仅诊断。relay 禁止外审，complex 依审核阶段开关与阵容执行。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -532,18 +523,18 @@ export const MCP_TOOLS = Object.freeze([
         cwd: { type: 'string', description: '被审查的 Git 仓库或 Worktree 绝对路径。' },
         conversationId: {
           type: 'string',
-          description: '传入当前 <user_information> 中的 Conversation ID，使终审结果归属当前对话独立看板。',
+          description: DELEGATE_TASK_PROPERTIES.conversationId.description,
         },
-        threadId: { type: 'string', description: '可选传入子任务线程 ID，自动定位其关联 Worktree 目录。' },
-        worktreeId: { type: 'string', description: '可选传入隔离 Worktree ID。' },
+        threadId: { type: 'string', description: '按线程定位 Worktree。' },
+        worktreeId: { type: 'string', description: '隔离 Worktree ID。' },
         reviewMode: {
           type: 'string', enum: ['review_and_fix', 'read_only', 'ephemeral', 'persistent'], default: 'review_and_fix',
-          description: '默认复用持久终审成员。ephemeral 指定单次无痕，persistent 兼容持久会话。',
+          description: '默认审改并复用终审成员。ephemeral 为单次无痕。',
         },
         readOnly: { type: 'boolean', default: false, description: '强制只读沙盒，仅 Codex 支持。' },
-        presetKey: { type: 'string', description: '指定评审成员 presetKey：传入复杂阵容审核阶段已勾选的评审成员（全成员同权），省略时默认 ★ 首选评审成员。' },
+        presetKey: { type: 'string', description: '选已启用评审成员，缺省取 ★ 首选。' },
         degradeToHostSelfReview: { type: 'boolean', description: '评审组为空时确认降级为主会话自行审查。' },
-        allowModeOverride: { type: 'boolean', description: '兼容旧参数。relay 模式始终禁止外部评审，complex 模式按审核阶段开关处理。' },
+        allowModeOverride: { type: 'boolean', description: '保留的旧参数，无法覆盖模式策略。' },
         allowDisabledPreset: { type: 'boolean', description: '允许本轮临时点名使用已停用评审成员。' },
         provider: { type: 'string', description: '终审引擎，默认跟随所选评审成员配置。' },
         permissionMode: { type: 'string', description: '覆盖终审权限，read-only 强制只读。' },
@@ -551,28 +542,28 @@ export const MCP_TOOLS = Object.freeze([
         scope: {
           type: 'string',
           enum: ['uncommitted', 'branch', 'commit'],
-          description: '审查范围：默认 "uncommitted" 审查未提交改动；"branch" 对比基准分支；"commit" 审查特定提交。',
+          description: '默认未提交改动。branch 对比基准分支，commit 审查指定提交。',
         },
-        baseBranch: { type: 'string', description: 'scope="branch" 时的基准分支名（如 "main"）。' },
-        commitSha: { type: 'string', description: 'scope="commit" 时的目标 Commit SHA。' },
+        baseBranch: { type: 'string', description: 'branch 范围的基准分支。' },
+        commitSha: { type: 'string', description: 'commit 范围的提交 SHA。' },
         model: {
           type: 'string',
-          description: '终审模型（省略时使用终审角色预设，出厂为 "gpt-6.2-astra"）；显式传 "__default__" 跟随客户端 / CC Switch 默认配置（Router Passthrough）。',
+          description: '缺省用评审预设，"__default__" 跟随客户端。',
         },
         effort: {
           type: 'string',
-          description: '终审思考强度（省略时使用终审角色预设，出厂为 "xhigh"）；显式传 "inherit" 跟随客户端默认值，Kimi 支持 "medium" / "xhigh" 等模型原生五档。',
+          description: '缺省用评审预设，"inherit" 跟随客户端。',
         },
         prompt: { type: 'string', description: '可选附加审查重点提示词。' },
         mode: {
           type: 'string',
           enum: ['async', 'wait'],
           default: 'async',
-          description: '默认 "async" 立即返回 taskId 后台执行（避免长终审触发 MCP 3 分钟超时），随后用 task_status 等待结算；传 "wait" 同步等待完成（可配 timeoutMs）。',
+          description: 'async 回 taskId，用 task_status 查结算。wait 同步等待。',
         },
         timeoutMs: {
           type: 'number',
-          description: 'mode="wait" 时的最大同步等待毫秒数（超时不中断终审，仍可继续通过 task_status 查询）。',
+          description: DELEGATE_TASK_PROPERTIES.timeoutMs.description,
         },
         ...SESSION_REPORT_PROPERTIES,
       },
@@ -581,7 +572,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'worktree_diff',
     description:
-      '查看隔离 Git Worktree 的变更文件列表、增删行数统计与完整 Unified Diff（传 listOnly=true 可列出所有托管 Worktrees）。',
+      '查看变更文件、增删行数、规范触碰与越界路径。按需取 Unified Diff，listOnly 可列出托管 Worktrees。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -590,6 +581,8 @@ export const MCP_TOOLS = Object.freeze([
         worktreePath: { type: 'string', description: '可选直接指定 Worktree 目录路径。' },
         cwd: { type: 'string', description: '主仓库路径（用于 listOnly 过滤）。' },
         filePath: { type: 'string', description: '可选仅查看指定相对路径单文件的 Diff。' },
+        includePatch: { type: 'boolean', default: false, description: '传 true 或指定 filePath 时附 Unified Diff。' },
+        expectedTargetPaths: { type: 'array', items: { type: 'string' }, description: '用于检测越界的路径或匹配规则，缺省使用线程声明。' },
         listOnly: { type: 'boolean', description: '设为 true 时仅列出活跃 Worktrees 摘要列表。' },
       },
     },
@@ -792,9 +785,42 @@ function dropNestedOptionDescriptors(value) {
   return out;
 }
 
-export function slimMcpPayload(toolName, payload) {
+function capabilitiesRoster(payload) {
+  const { version, studioUrl, projectConfig, activeMode, presets = {}, providers = [],
+    customProviders = [], projectSpecs = [] } = payload;
+  const { modeProfiles, ...rosterMode } = activeMode ?? {};
+  const enabledKeys = new Set(Object.values(rosterMode.groups ?? {}).flatMap(group => group.enabledKeys ?? []));
+  const enabledPresets = Object.fromEntries(Object.entries(presets).filter(([key]) => enabledKeys.has(key)));
+  const providersSummary = providers.map(provider => ({
+    id: provider.id,
+    displayName: provider.displayName || provider.id,
+    available: provider.available ?? (provider.installed === true && provider.enabled !== false),
+    defaultModel: provider.defaultModel || provider.configDefaultModel || provider.models?.find(model => model.isDefault)?.id || null,
+    modelCount: provider.models?.length ?? 0,
+  }));
+  return { version, studioUrl, projectConfig, activeMode: activeMode ? rosterMode : activeMode,
+    presets: enabledPresets, providersSummary, customProvidersCount: customProviders.length, projectSpecs };
+}
+
+export function slimMcpPayload(toolName, payload, { scope, search, includePatch = true } = {}) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
-  if (toolName === 'orchestrator_capabilities') return dropNestedOptionDescriptors(payload);
+  if (toolName === 'orchestrator_capabilities') {
+    return scope === 'roster' && !String(search ?? '').trim() ? capabilitiesRoster(payload) : dropNestedOptionDescriptors(payload);
+  }
+  if (toolName === 'studio_status') {
+    const { memberPool, modeProfiles, ...out } = payload;
+    if (out.conversationPolicy && typeof out.conversationPolicy === 'object') {
+      const { activeMode, ...policy } = out.conversationPolicy;
+      out.conversationPolicy = policy;
+    }
+    return out;
+  }
+  if (toolName === 'worktree_diff') {
+    const out = { ...payload };
+    if (!includePatch) delete out.diff;
+    if (Array.isArray(out.files)) out.files = out.files.map(({ diff, ...file }) => file);
+    return out;
+  }
   if (!SLIM_ACTIVE_MODE_TOOLS.has(toolName)) return payload;
   const out = slimDispatchResult(payload);
   if (Array.isArray(out.tasks)) out.tasks = out.tasks.map(task => slimDispatchResult(task, { keepCards: false }));
@@ -805,12 +831,12 @@ export function slimMcpPayload(toolName, payload) {
   return out;
 }
 
-export function formatToolSuccess(payload, toolName = '') {
+export function formatToolSuccess(payload, toolName = '', options) {
   return {
     content: [
       {
         type: 'text',
-        text: typeof payload === 'string' ? payload : JSON.stringify(slimMcpPayload(toolName, payload)),
+        text: typeof payload === 'string' ? payload : JSON.stringify(slimMcpPayload(toolName, payload, options)),
       },
     ],
   };
@@ -856,7 +882,7 @@ export async function executeMcpToolCall(toolName, rawArgs = {}) {
   const { ensureDaemon } = client;
   const daemonRpc = (method, params) => client.daemonRpc(method, { ...params, _agentTowerSurface: 'mcp' });
   const args = withHostContext(rawArgs);
-  const formatMcpToolSuccess = (payload) => formatToolSuccess(payload, toolName);
+  const formatMcpToolSuccess = (payload, options) => formatToolSuccess(payload, toolName, options);
 
   switch (toolName) {
     case 'spec_curation': {
@@ -879,7 +905,7 @@ export async function executeMcpToolCall(toolName, rawArgs = {}) {
     }
     case 'orchestrator_capabilities': {
       const res = await daemonRpc('getCapabilities', args);
-      return formatMcpToolSuccess(res);
+      return formatMcpToolSuccess(res, { scope: args.scope ?? 'roster', search: args.search });
     }
 
     case 'delegate_task': {
@@ -892,10 +918,12 @@ export async function executeMcpToolCall(toolName, rawArgs = {}) {
     }
 
     case 'delegate_parallel_batch': {
+      // Keep sharedTask and taskSuffix intact for the backend to assemble each task.
       const topConv = args.conversationId || args.parentConversationId || '';
       const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
       const tasks = rawTasks.map((item) => {
-        const t = item && typeof item === 'object' ? { ...item } : {};
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+        const t = { ...item };
         if (topConv && !t.conversationId) t.conversationId = topConv;
         if (topConv && !t.parentConversationId) {
           t.parentConversationId = topConv;
@@ -987,8 +1015,9 @@ export async function executeMcpToolCall(toolName, rawArgs = {}) {
         const listRes = await daemonRpc('listWorktrees', args);
         return formatMcpToolSuccess(listRes);
       }
-      const res = await daemonRpc('getWorktreeDiff', args);
-      return formatMcpToolSuccess(res);
+      const includePatch = args.includePatch === true || Boolean(args.filePath);
+      const res = await daemonRpc('getWorktreeDiff', { ...args, includePatch });
+      return formatMcpToolSuccess(res, { includePatch });
     }
 
     case 'worktree_integrate': {
@@ -1038,8 +1067,6 @@ export async function executeMcpToolCall(toolName, rawArgs = {}) {
         },
         conversationPolicy: boot?.conversationPolicy,
         activeMode: boot?.activeMode,
-        memberPool: boot?.memberPool,
-        modeProfiles: boot?.modeProfiles,
         presetRevision: boot?.presetRevision,
         openIncidentsCount: boot?.healthIncidents?.length ?? 0,
         customProvidersCount: customProviders.length,

@@ -68,7 +68,7 @@ export function createReviewModule(ctx) {
     if (reviewPolicy.orchestrationMode === "relay") {
       throw Object.assign(new Error("简单模式不启用外部评审"), { code: "MODE_REVIEW_NOT_ALLOWED" });
     }
-    const activeMode = ctx.scopePolicy.getActiveModeSummary({ conversationId: reviewRootConvId, workspace: repoRoot });
+    const activeMode = ctx.scopePolicy.getActiveModeSummary({ conversationId: reviewRootConvId, workspace: repoRoot }, { externalDispatch: true });
     const customTarget = params.provider || params.model || params.effort || params.target || params.modelSelection ||
       params.interactionMode || (!readOnly && params.permissionMode);
     if (reviewPolicy.orchestrationMode === "complex" && activeMode.groups.reviewer.stageEnabled === false) {

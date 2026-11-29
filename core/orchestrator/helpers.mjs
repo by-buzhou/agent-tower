@@ -59,9 +59,28 @@ function isIsolatedWorktreePath(rawPath) {
     localKey.includes("/.agent-tower/worktrees/");
 }
 
+function isTestRunPath(rawPath) {
+  let key = String(rawPath || "").trim().replace(/\\/g, "/");
+  if (process.platform === "win32") key = key.toLowerCase();
+  if (!key.includes("/.agent-tower/test-runs")) return false;
+  const testRoot = projectPathKey(process.env.AGENT_TOWER_TEST_ROOT);
+  // The runner's enclosing sandbox is the project filesystem for these tests.
+  if (testRoot && key.startsWith(testRoot + "/")) key = key.slice(testRoot.length);
+  return key.endsWith("/.agent-tower/test-runs") || key.includes("/.agent-tower/test-runs/");
+}
+
+function hasTestRunPath(row) {
+  return row && [row.workspace, row.cwd, row.projectRoot, row.worktreePath, row.meta?.workspace, row.meta?.projectRoot].some(isTestRunPath);
+}
+
+function isTestRunEvent(event, getThread) {
+  return hasTestRunPath(event) || hasTestRunPath(event.thread) || (event.threadId && hasTestRunPath(getThread(event.threadId)));
+}
+
 function isTempTestPath(rawPath) {
   const key = projectPathKey(rawPath);
   if (!key) return false;
+  if (isTestRunPath(key)) return true;
   const sysTmp = projectPathKey(process.env.TEMP || process.env.TMPDIR || "");
   const inSysTmp =
     (sysTmp && (key === sysTmp || key.startsWith(`${sysTmp}/`))) ||
@@ -339,6 +358,9 @@ export {
   projectPathKey,
   isIsolatedWorktreePath,
   isTempTestPath,
+  isTestRunPath,
+  hasTestRunPath,
+  isTestRunEvent,
   resolveEphemeralFlag,
   shouldHideExternalSession,
   deriveProjectName,

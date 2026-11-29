@@ -797,7 +797,7 @@ export function normalizeThread(raw, existing = null) {
     branch: String(raw.branch ?? existing?.branch ?? ''),
     parentThreadId: parentThreadId ? String(parentThreadId) : null,
     hostConversationId,
-    rootConversationId: String(raw.rootConversationId || raw.swarmRootId || existing?.rootConversationId || ''),
+    rootConversationId: String(raw.rootConversationId ?? raw.swarmRootId ?? existing?.rootConversationId ?? ''),
     nativeSessionId,
     taskId: String(raw.taskId ?? raw.delegatedTaskId ?? existing?.taskId ?? ''),
     // 服务端快照显式给出 activeRunId: null 表示回合已结束，必须清空（否则两阶段中断会绑定到陈旧回合）

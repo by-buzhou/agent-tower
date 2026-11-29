@@ -229,6 +229,8 @@ test("v0.2.8 listRoleThreads 对未初始化目录零建库零写盘，hasProjec
     fs.mkdirSync(blank);
     const store = openProjectStore(path.join(dir, "control"), root);
     try {
+      assert.equal(store.hasProjectDb(root), false, "v0.3.7 新目录启动零建库");
+      store.upsertThread({ id: "thr_init", workspace: root, cwd: root });
       assert.equal(store.hasProjectDb(root), true);
       assert.equal(store.hasProjectDb(blank), false);
       assert.deepEqual(fs.readdirSync(blank), []);

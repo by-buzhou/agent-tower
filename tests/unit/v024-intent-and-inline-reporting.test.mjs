@@ -39,7 +39,7 @@ function tenMemberRoster() {
 test("v0.2.4 三档 Playbook：自然融合白话取代段末白话解读，意图前置分流与上限池选人", () => {
   const { presets, modeProfiles, total } = tenMemberRoster();
   assert.equal(total, 10);
-  assert.ok(MODE_PLAYBOOK_REVISION >= 2, "v0.2.4 起 Playbook 修订号至少为 2，后续版本只增不减");
+  assert.ok(MODE_PLAYBOOK_REVISION >= 6, "Playbook 修订号至少为 6，后续版本只增不减");
   assert.match(INLINE_PLAIN_REPORT_RULE, /自然融合白话汇报/);
   const render = (orchestrationMode, profiles = modeProfiles) => buildModePlaybook({ orchestrationMode, presets, modeProfiles: profiles, presetRevision: 7 });
   const direct = render("direct");
@@ -52,40 +52,40 @@ test("v0.2.4 三档 Playbook：自然融合白话取代段末白话解读，意�
     assert.ok(text.includes(INLINE_PLAIN_REPORT_RULE), `${mode} 未内联汇报规则`);
     assertNoOldReportRule(text, mode);
   }
-  // direct：保留 1~3 条硬拦截与队列冻结，第 4 条为汇报规则。
-  assert.match(direct, /1\. 严禁调用 delegate_task/);
+  // direct：保留 1~3 条硬拦截与队列冻结，放行内置功能型子 Agent，第 4 条为汇报规则。
+  assert.match(direct, /1\. (?:严禁|请勿)调用 delegate_task.*内置 browser/);
   assert.match(direct, /2\. 即使用户在对话中点名某成员/);
   assert.match(direct, /3\. 当前会话待出队队列已冻结/);
   assert.match(direct, /\n4\. 自然融合白话汇报/);
   const closed = render("complex", { ...modeProfiles, complex: { ...modeProfiles.complex,
     advisor: { ...modeProfiles.complex.advisor, stageEnabled: false }, reviewer: { ...modeProfiles.complex.reviewer, stageEnabled: false } } });
   for (const text of [relay, complex, closed]) {
-    assert.match(text, /勾选名单与阶段开关为可用上限池/);
-    assert.match(text, /L0 .*核心<=4文件\(不含单测\).*0 派直答/);
-    assert.match(text, /L1 单域强耦合\(含单测\)选 1 人 shared，禁拆源码与单测；L2 多独立低耦合模块读 agent-tower-plan 选 2～4 人用独立 Worktree.*workspace:"share".*禁绕开★原生成员/);
+    assert.match(text, /可用上限池/);
+    assert.match(text, /L0 .*<=4核心文件\(不含单测\)0派直答/);
+    assert.match(text, /L1 .*强耦合1人shared禁拆单测.*L2 独立低耦合.*agent-tower-plan.*2~4轨Worktree.*原生workspace:"share"禁绕开★/);
     assert.doesNotMatch(text, />=6文件/);
-    assert.match(text, /点名→★首选（单兵默认选★；并派主力轨必含★，余轨按专长\/空闲复用补位）/);
+    assert.match(text, /点名→★\(单兵\/并派主力\)/);
     assert.doesNotMatch(text, /空闲对口线程→模型\/专长→★/);
     assert.ok(text.includes(INLINE_PLAIN_REPORT_RULE));
   }
   assert.match(relay, /单派或并发派发/);
   assert.match(relay, /executionIntent:"read"/);
   assert.match(relay, /禁调军师团与 review_code/);
-  assert.match(relay, /有 Worktree 成果才检查 worktree_diff/);
-  assert.match(complex, /L3 军师阶段开启：仅用户要求讨论或有方案分歧时(?:同题原话|读 agent-tower-council 技能)?盲评/);
-  assert.match(complex, /L3 审核阶段开启：仅实质代码\/配置改动合入后调 review_code。纯问答\/讨论跳过/);
+  assert.match(relay, /有 Worktree 成果才查 worktree_diff/);
+  assert.match(complex, /L3军师开.*应邀讨论\/分歧才读agent-tower-council盲评/);
+  assert.match(complex, /L3审核开.*代码\/配置合入后调review_code,讨论跳过/);
   assert.match(closed, /军师阶段已关闭，不调军师/);
   assert.match(closed, /独立审核阶段已关闭，不调 review_code/);
-  assert.doesNotMatch(closed, /advisor_kimi|reviewer ·|阶段开启/);
+  assert.doesNotMatch(closed, /advisor_kimi|reviewer[: ·]|L3军师开|L3审核开/);
   for (const key of Object.values(modeProfiles.complex).flatMap(g => g.enabledKeys)) {
     assert.ok(complex.includes(key), `10 人预算内仍须保留成员 ${key}`);
   }
   assert.match(complex, /swarm:executor_hydrogen\/gemini-4-hydrogen-high/);
   assert.match(complex, /codex\/gpt-6.2-sol\(high\)/);
-  for (const text of [direct, relay, complex, closed]) assert.ok(Buffer.byteLength(text) <= 1536, `${Buffer.byteLength(text)} B`);
+  for (const text of [direct, relay, complex, closed]) assert.ok(Buffer.byteLength(text) <= 1024, `${Buffer.byteLength(text)} B`);
   const long = { ...presets, executor_extra: { ...presets.executor_extra, model: "model".repeat(400) } };
   const large = buildModePlaybook({ orchestrationMode: "complex", presets: long, modeProfiles });
-  assert.ok(Buffer.byteLength(large) <= 1536);
+  assert.ok(Buffer.byteLength(large) <= 1024, `${Buffer.byteLength(large)} B`);
   assert.match(large, /orchestrator_capabilities.*activeMode.groups.executor.enabledKeys/);
   assert.ok(large.includes(INLINE_PLAIN_REPORT_RULE));
 });
@@ -201,15 +201,20 @@ test("v0.2.4 随包规则、README、配置页与本仓业务规范同步自然�
   }
   const agentsDoc = read("rules/AGENTS.md");
   const agentsBytes = Buffer.byteLength(agentsDoc);
-  assert.ok(agentsBytes <= 3200, `rules/AGENTS.md 超过 3200 字节红线（当前 ${agentsBytes} B）`);
+  assert.ok(agentsBytes <= 2300, `rules/AGENTS.md 超过 2300 字节红线（当前 ${agentsBytes} B）`);
   assert.match(agentsDoc, /核心 `<=4` 文件（不含单测）明确改动 0 派直答（跑快检快测） \/ 单域强耦合单兵（禁拆源码与单测） \/ 多独立低耦合模块读 `agent-tower-plan` 并派/);
   assert.match(agentsDoc, /`review_code` 默认审改一体且异步回 `taskId`（`task_status` 查结算）/);
   assert.doesNotMatch(agentsDoc, />=6 文件必读/);
   const towerSkill = read("skills/agent-tower/SKILL.md");
+  assert.ok(Buffer.byteLength(towerSkill) <= 3200, `skills/agent-tower/SKILL.md 超过 3200 B（当前 ${Buffer.byteLength(towerSkill)} B）`);
+  assert.match(towerSkill, /常驻规则 rules\/AGENTS\.md 已生效时免读/);
   assert.match(towerSkill, /默认 `mode: "async"` 立即返回 `taskId` 后台执行[\s\S]*`task_status`[\s\S]*`mode: "wait"`[\s\S]*`timeoutMs`/);
   assert.match(towerSkill, /核心源码 `<= 4` 个文件明确改动[\s\S]*单领域强耦合改动[\s\S]*严禁把源码与单测或强耦合样式劈进隔离 Worktree 盲写[\s\S]*每轨自带本层单测/);
   assert.doesNotMatch(towerSkill, /跨模块 `>= 6` 个文件/);
+  const councilSkill = read("skills/agent-tower-council/SKILL.md");
+  assert.ok(Buffer.byteLength(councilSkill) <= 3200, `skills/agent-tower-council/SKILL.md 超过 3200 B（当前 ${Buffer.byteLength(councilSkill)} B）`);
   const planSkill = read("skills/agent-tower-plan/SKILL.md");
+  assert.ok(Buffer.byteLength(planSkill) <= 3200, `skills/agent-tower-plan/SKILL.md 超过 3200 B（当前 ${Buffer.byteLength(planSkill)} B）`);
   assert.match(planSkill, /按耦合度拆轨/);
   assert.match(planSkill, /核心源码 `<= 4` 文件明确改动（顺带改断言的单测不计入拆单门槛）/);
   assert.match(planSkill, /单兵执行[\s\S]*未点名时默认选 ★ 首选[\s\S]*严禁把源码与单测、HTML\/JS 与 CSS 硬劈成隔离 Worktree 盲写/);
@@ -226,7 +231,7 @@ test("v0.2.4 随包规则、README、配置页与本仓业务规范同步自然�
     const modes = read(".agent-tower/spec/01-business/orchestration-modes.md");
     assertNoOldReportRule(modes, "orchestration-modes.md");
     assert.match(modes, /可用上限池/);
-    assert.match(modes, /L0 免派直答/);
+    assert.match(modes, /L0 (?:免派)?直答/);
 
     assert.deepEqual(readProjectSpecs(repoRoot).warnings, []);
     assert.equal(projectSpecStatus(repoRoot, { specLimits: { totalMaxKb: 24 } }).warnings.length, 0);

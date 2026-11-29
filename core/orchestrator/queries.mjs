@@ -5,6 +5,7 @@ import { listExtensionTemplates } from "../catalog.mjs";
 import {
   readNativeConversationTitle,
   readNativeSwarmSnapshot,
+  readNativeTranscriptSnapshot,
   resolveDefaultAppDataDir,
   resolveNativeConversationTitleAsync,
 } from "../engines/agy-native.mjs";
@@ -15,6 +16,9 @@ import {
   projectPathKey,
   isIsolatedWorktreePath,
   isTempTestPath,
+  isTestRunPath,
+  hasTestRunPath,
+  isTestRunEvent,
   deriveProjectName,
   isThreadBusyStatus,
   enrichThreadForClient,
@@ -86,11 +90,47 @@ export function createQueriesModule(ctx) {
     return resolveNativeConversationTitleAsync(rootConvId, appDataDir, { skipRootResolve: true, lsAddress, csrfToken });
   }
 
+  const passiveTranscripts = new Map();
+  async function readPassiveTranscript(conversationId, appDataDir) {
+    const key = `${appDataDir}\0${conversationId.toLowerCase()}`;
+    const previous = passiveTranscripts.get(key);
+    const snapshot = await readNativeTranscriptSnapshot({
+      appDataDir, conversationId, fromByteOffset: previous?.offset || 0, includeWorkspaceHints: true,
+    }).catch(() => null);
+    if (!snapshot?.found) return {};
+
+    const reset = snapshot.nextByteOffset < (previous?.offset || 0);
+    const candidates = new Map(reset ? [] : previous?.candidates);
+    const workspaceHints = snapshot.workspaceHints ?? (reset ? [] : previous?.workspaceHints || []);
+    if (candidates.size < 2) {
+      for (const event of snapshot.events) {
+        if (event.type !== "tool_call" || event.name !== "run_command") continue;
+        const cwd = ctx.scopePolicy.normalizeHostWorkspace(event.input?.Cwd ?? event.input?.cwd);
+        if (!cwd) continue;
+        const root = await resolveRepoRootCached(cwd);
+        candidates.set(projectPathKey(root), root);
+        if (candidates.size > 1) break;
+      }
+    }
+    const title = (!reset && previous?.title) || snapshot.title;
+    if ((passiveTranscripts.get(key)?.offset || 0) <= snapshot.nextByteOffset || reset) {
+      passiveTranscripts.delete(key);
+      passiveTranscripts.set(key, { candidates, workspaceHints, title, offset: snapshot.nextByteOffset });
+      if (passiveTranscripts.size > 256) passiveTranscripts.delete(passiveTranscripts.keys().next().value);
+    }
+    for (const hint of workspaceHints) {
+      const workspace = ctx.scopePolicy.normalizeHostWorkspace(hint);
+      if (workspace) return { title, workspace: await resolveRepoRootCached(workspace) };
+    }
+    const workspace = candidates.size === 1 ? ctx.scopePolicy.normalizeHostWorkspace(candidates.values().next().value) : "";
+    return { title, workspace };
+  }
+
   async function listAvailableConversations(cleanAll = [], appDataDir = "", filterWorkspace = "") {
     const byRoot = new Map();
     function candidate(id, root, updatedAt) {
       const key = String(id || "").trim().toLowerCase();
-      if (!key) return null;
+      if (!key || isTestRunPath(root)) return null;
       if (!byRoot.has(key)) {
         byRoot.set(key, {
           rootConversationId: id,
@@ -128,7 +168,8 @@ export function createQueriesModule(ctx) {
     const recent = ctx.scopePolicy.getLastActiveHost();
     if (recent) {
       const projectRoot = await resolveRepoRootCached(recent.workspace);
-      candidate(recent.rootConversationId, projectRoot, recent.updatedAt).isRecentHost = true;
+      const row = candidate(recent.rootConversationId, projectRoot, recent.updatedAt);
+      if (row) row.isRecentHost = true;
     }
 
     const workspaceKey = projectPathKey(filterWorkspace);
@@ -146,6 +187,7 @@ export function createQueriesModule(ctx) {
   async function resolveRepoRootCached(rawDir) {
     const k = projectPathKey(rawDir);
     if (!k) return "";
+    if (isTestRunPath(rawDir)) return normalizeProjectPath(rawDir);
     if (ctx.repoRootCache.has(k)) return ctx.repoRootCache.get(k);
     const detected = await getRepoRoot(rawDir).catch(() => null);
     const norm = normalizeProjectPath(ctx.scopePolicy.normalizeHostWorkspace(detected) || rawDir);
@@ -190,6 +232,7 @@ export function createQueriesModule(ctx) {
   function filterTempTestThreads(threads = [], includeTemp = false) {
     if (includeTemp) return threads;
     return threads.filter((t) => {
+      if (hasTestRunPath(t)) return false;
       if (t.isNativeHost) return true;
       const root = t.projectRoot || t.workspace || t.cwd || "";
       const wt = t.worktreePath || "";
@@ -523,33 +566,48 @@ export function createQueriesModule(ctx) {
       ctx.hostSync.buildHostEnvForDriver()
     );
     const rootConvId = ctx.scopePolicy.policyRoot({ conversationId: rawConvId, appDataDir: resolvedAppData });
-    const normActiveWorkspace = workspace
-      ? ctx.scopePolicy.normalizeHostWorkspace(await resolveRepoRootCached(workspace)) || normalizeProjectPath(workspace)
+    const unresolvedConversation = Boolean(rawConvId && !rootConvId);
+    const reportedWorkspace = ctx.scopePolicy.normalizeHostWorkspace(workspace);
+    const normActiveWorkspace = reportedWorkspace
+      ? ctx.scopePolicy.normalizeHostWorkspace(await resolveRepoRootCached(reportedWorkspace))
       : "";
     const recentHost = ctx.scopePolicy.getLastActiveHost();
     const boundWorkspace = rootConvId
       ? ctx.scopePolicy.normalizeHostWorkspace(ctx.scopePolicy.getBoundPolicyWorkspace(rootConvId)) ||
-        (recentHost?.rootConversationId.toLowerCase() === rootConvId.toLowerCase() ? await resolveRepoRootCached(recentHost.workspace) : "")
+        (recentHost?.rootConversationId.toLowerCase() === rootConvId.toLowerCase()
+          ? ctx.scopePolicy.normalizeHostWorkspace(await resolveRepoRootCached(recentHost.workspace)) : "")
       : "";
 
     const hostTitle = rootConvId ? await resolveHostTitle(rootConvId, resolvedAppData) : "";
-    if (rawConvId) {
-      await ctx.updates.optionalWrite(() => ctx.hostSync.syncNativeHostConversation(rawConvId, {
-        appDataDir: resolvedAppData,
-        workspace: normActiveWorkspace || boundWorkspace,
-      }).catch(() => null));
+    let passive = {};
+    if (rootConvId && rawConvId) {
+      let target = ctx.scopePolicy.configWorkspace({ workspace: normActiveWorkspace || boundWorkspace }, rootConvId);
+      if (!target) {
+        passive = await readPassiveTranscript(rootConvId, resolvedAppData);
+        target = passive.workspace;
+      }
+      const syncTarget = boundWorkspace && (ctx.db.isProjectEnabled(boundWorkspace) || ctx.db.hasProjectDb(boundWorkspace))
+        ? boundWorkspace
+        : target;
+      if (syncTarget && (ctx.db.isProjectEnabled(syncTarget) || ctx.db.hasProjectDb(syncTarget))) {
+        await ctx.updates.optionalWrite(() => ctx.hostSync.syncNativeHostConversation(rawConvId, {
+          appDataDir: resolvedAppData,
+          workspace: syncTarget,
+        }).catch(() => null));
+      } else if (target && !passive.workspace) {
+        passive = await readPassiveTranscript(rootConvId, resolvedAppData);
+      }
     }
-
     const snapshotSeq = ctx.db.getLatestSeq();
-    const globalThreads = ctx.db.listThreads({ includeSubagents: true, includeQueue: false, limit: 500 });
+    const globalThreads = unresolvedConversation ? [] : ctx.db.listThreads({ includeSubagents: true, includeQueue: false, limit: 500 });
     const scopedRaw = rootConvId
       ? ctx.db.listThreads({ rootConversationId: rootConvId, includeSubagents: true, includeQueue: false, limit: 500 })
       : [];
     const seenRawIds = new Set(globalThreads.map((t) => t.id));
     const rawThreads = [...globalThreads, ...scopedRaw.filter((t) => !seenRawIds.has(t.id))];
     const enrichedAll = await enrichThreadsWithProjects(rawThreads);
-    const cleanAll = filterTempTestThreads(enrichedAll, Boolean(includeTemp));
-    const availableConversations = await listAvailableConversations(cleanAll, resolvedAppData, normActiveWorkspace);
+    const cleanAll = filterTempTestThreads(enrichedAll, includeTemp === true);
+    const availableConversations = unresolvedConversation ? [] : await listAvailableConversations(cleanAll, resolvedAppData, normActiveWorkspace);
     const suggestedConversationId = ctx.scopePolicy.getSuggestedConversation({
       workspace: normActiveWorkspace, availableConversations,
     });
@@ -566,8 +624,8 @@ export function createQueriesModule(ctx) {
         createdAt: r.createdAt,
       })),
     })) : [];
-    const rootThread = threads.find(t => String(t.hostConversationId || "").toLowerCase() === rootConvId.toLowerCase());
-    let effectiveWorkspace = normActiveWorkspace || boundWorkspace;
+    const rootThread = rootConvId && threads.find(t => String(t.hostConversationId || "").toLowerCase() === rootConvId.toLowerCase());
+    let effectiveWorkspace = normActiveWorkspace || boundWorkspace || passive.workspace;
     const hasSpecificBinding = boundWorkspace && projectPathKey(boundWorkspace) !== projectPathKey(ctx.db.defaultStudioRoot);
     if (rootConvId && !normActiveWorkspace && !hasSpecificBinding) {
       // A policy stored in the default DB can predate a thread's actual project binding.
@@ -578,8 +636,11 @@ export function createQueriesModule(ctx) {
         break;
       }
     }
+    if (rootConvId && effectiveWorkspace) {
+      effectiveWorkspace = ctx.scopePolicy.refineUmbrellaWorkspace(rootConvId, effectiveWorkspace) || effectiveWorkspace;
+    }
     const conversationTitle = rootConvId
-      ? hostTitle || rootThread?.title || "AgentTower"
+      ? hostTitle || passive.title || rootThread?.title || "AgentTower"
       : normActiveWorkspace ? deriveProjectName(normActiveWorkspace) : "AgentTower (独立视图)";
 
     const visibleThreadIds = new Set(threads.map(t => t.id));
@@ -662,15 +723,11 @@ export function createQueriesModule(ctx) {
     const limit = Math.max(1, Math.min(500, Number(params.limit) || 100));
     const offset = Math.max(0, Number(params.cursor || params.offset) || 0);
     const statuses = params.statuses || (params.status ? [params.status] : undefined);
-    const includeTemp = Boolean(params.includeTemp);
+    const includeTemp = params.includeTemp === true;
+    const rawConvId = String(params.conversationId || "").trim();
+    const rootConversationId = ctx.scopePolicy.policyRoot({ conversationId: rawConvId, appDataDir: params.appDataDir });
+    if (rawConvId && !rootConversationId) return { threads: [], total: 0, projects: [], nextCursor: null };
     const rawWorkspace = params.workspace ? await resolveRepoRootCached(params.workspace) : "";
-    const rootConversationId = params.conversationId
-      ? ctx.scopePolicy.resolveEffectiveRootConversationId({
-          conversationId: params.conversationId,
-          appDataDir: params.appDataDir,
-          allowInfer: false,
-        })
-      : "";
 
     // Load full pool first so parentThreadId -> projectRoot inheritance & temp filtering work accurately
     let rawThreads;
@@ -812,18 +869,20 @@ export function createQueriesModule(ctx) {
       ctx.hostSync.buildHostEnvForDriver()
     );
     const rootConvId = ctx.scopePolicy.policyRoot({ conversationId: rawConvId, appDataDir: resolvedAppData });
+    const unresolvedConversation = Boolean(rawConvId && !rootConvId);
 
     const hostTitle = rootConvId ? await resolveHostTitle(rootConvId, resolvedAppData) : "";
-    if (rawConvId) {
+    const scope = { workspace, conversationId: rootConvId, threadId: unresolvedConversation ? undefined : threadId };
+    let normWs = await ctx.scopePolicy.resolveConfigWorkspace(scope);
+    if (!normWs && rootConvId) normWs = (await readPassiveTranscript(rootConvId, resolvedAppData)).workspace || "";
+    if (rootConvId && normWs && (ctx.db.isProjectEnabled(normWs) || ctx.db.hasProjectDb(normWs))) {
       await ctx.updates.optionalWrite(() => ctx.hostSync.syncNativeHostConversation(rawConvId, {
         appDataDir: resolvedAppData,
-        workspace: workspace || "",
+        workspace: normWs,
       }).catch(() => null));
     }
-
-    const normWs = await ctx.scopePolicy.resolveConfigWorkspace({ workspace, conversationId: rootConvId, threadId });
     const { memberPool, modeProfiles, presetRevision, projectConfig, settings } = ctx.catalogSettings.configPayload(normWs);
-    const rawThreads = ctx.db.listThreads({
+    const rawThreads = unresolvedConversation ? [] : ctx.db.listThreads({
       rootConversationId: rootConvId || undefined,
       includeSubagents: true,
       includeQueue: false,
@@ -846,7 +905,7 @@ export function createQueriesModule(ctx) {
     });
     const boardSig = computeBoardSig(boardMessages, collaborationEdges, rootConvId);
     // Pollers echo the last watermark; an unchanged board skips re-serializing / re-sending the large arrays.
-    const boardUnchanged = Boolean(String(clientBoardSig || "").trim()) && String(clientBoardSig).trim() === boardSig;
+    const boardUnchanged = !unresolvedConversation && String(clientBoardSig || "").trim() === boardSig;
     const conversationTitle = rootConvId
       ? hostTitle ||
         cleanThreads.find(
@@ -857,7 +916,7 @@ export function createQueriesModule(ctx) {
 
     const pageLimit = Math.max(1, Math.min(2000, Number(limit) || 300));
     const latestSeq = ctx.db.getLatestSeq();
-    const rawEvents = ctx.db.listEvents({
+    const rawEvents = unresolvedConversation ? [] : ctx.db.listEvents({
       sinceSeq,
       limit: pageLimit,
       workspace: rootConvId ? undefined : normWs || workspace,
@@ -865,8 +924,14 @@ export function createQueriesModule(ctx) {
       rootConversationId: rootConvId || undefined,
     });
     const filterWsKey = projectPathKey(normWs || workspace);
+    const eventThreads = buildThreadParentIndex(rawThreads);
+    const eventThread = id => {
+      if (!eventThreads.has(id)) eventThreads.set(id, ctx.db.getThread(id, { includeQueue: false }));
+      return eventThreads.get(id);
+    };
 
     const events = rawEvents.filter(ev => {
+      if (isTestRunEvent(ev, eventThread)) return false;
       if (ev.type === "project_config_updated") return Boolean(filterWsKey && projectPathKey(ev.workspace) === filterWsKey);
       if (ev.type === "spec_curation_updated" && filterWsKey && ev.workspace && projectPathKey(ev.workspace) !== filterWsKey) return false;
       return !rootConvId || ctx.context.matchesEventConversation(ev, rootConvId);
@@ -874,7 +939,7 @@ export function createQueriesModule(ctx) {
     const nextSeq = rawEvents.length >= pageLimit
       ? rawEvents[rawEvents.length - 1].seq
       : Math.max(Number(sinceSeq) || 0, latestSeq, rawEvents.length > 0 ? rawEvents[rawEvents.length - 1].seq : 0);
-    const pendingReqs = ctx.db
+    const pendingReqs = unresolvedConversation ? [] : ctx.db
       .listPendingRequests({})
       .filter((r) => (r.threadId ? scopedThreadIds.has(r.threadId) : !rootConvId));
     const stats = buildStatsFromThreads(cleanThreads, pendingReqs);
@@ -882,14 +947,14 @@ export function createQueriesModule(ctx) {
     return {
       frontendAssetHash: frontendAssetHash(),
       systemUpdate: ctx.updates.status(),
-      conversationPolicy: ctx.scopePolicy.getConversationPolicy({ conversationId: rootConvId, threadId, workspace: normWs }),
-      activeMode: ctx.scopePolicy.getActiveModeSummary({ conversationId: rootConvId, threadId, workspace: normWs }),
+      conversationPolicy: ctx.scopePolicy.getConversationPolicy({ ...scope, workspace: normWs }),
+      activeMode: ctx.scopePolicy.getActiveModeSummary({ ...scope, workspace: normWs }),
       memberPool,
       modeProfiles,
       presetRevision,
       projectConfig,
-      settings: { defaultExternalSessionVisible: settings.defaultExternalSessionVisible, autoCheckUpdates: settings.autoCheckUpdates },
-      healthIncidents: (await ctx.health.listHealthIncidents({ conversationId: rootConvId, workspace, threadId })).incidents,
+      settings: { defaultProjectEnabled: settings.defaultProjectEnabled, defaultExternalSessionVisible: settings.defaultExternalSessionVisible, autoCheckUpdates: settings.autoCheckUpdates },
+      healthIncidents: unresolvedConversation ? [] : (await ctx.health.listHealthIncidents(scope)).incidents,
       events,
       latestSeq,
       nextSeq,
@@ -897,7 +962,7 @@ export function createQueriesModule(ctx) {
       conversationTitle: conversationTitle || null,
       projectName: normWs ? deriveProjectName(normWs) : null,
       // Scoped to the requested conversation / workspace so another project's work cannot keep this view "busy".
-      hasActiveRuns: rootConvId || normWs
+      hasActiveRuns: unresolvedConversation ? false : rootConvId || normWs
         ? [...ctx.activeRuns.values()].some(entry => scopedThreadIds.has(entry.threadId)) ||
           [...ctx.pendingTurnStartLocks].some(id => scopedThreadIds.has(id))
         : ctx.activeRuns.size > 0 || ctx.pendingTurnStartLocks.size > 0,

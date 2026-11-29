@@ -61,7 +61,9 @@ try {
   } else {
     const baseParams = {
       conversationId,
+      workspacePaths,
       workspace: workspacePaths[0] || input.cwd || '',
+      cwd: input.cwd,
       syncHostPlaybook: true,
       initialNumSteps: input.initialNumSteps,
     };

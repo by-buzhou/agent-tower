@@ -198,10 +198,10 @@ test("v0.2.7 运行缓存：未打开项目库纯只读探针、可回收计入�
       assert.equal(prod.sqlite.reclaimableBytes, 0);
 
       /* 已打开的默认项目：忙碌时只 trim + checkpoint，标记 active_tasks */
-      bloat(dbFile(root));
       // v0.2.7.1: a dead orphan would now be reaped, so model live work owned by another living process.
       o.db.upsertThread({ id: "t-run", title: "run", workspace: root, cwd: root, status: "running", activeRunId: "r-live" });
       o.db.upsertRun({ id: "r-live", threadId: "t-run", status: "running", meta: { ownerPid: process.ppid } });
+      bloat(dbFile(root));
       const busy = await o.cleanRuntimeCache({ workspace: root, _sqliteCompactOptions: SMALL });
       assert.equal(busy.sqliteCompaction.vacuumSkippedReason, "active_tasks");
       assert.equal(busy.sqliteCompaction.vacuumed, false);

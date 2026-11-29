@@ -15,12 +15,15 @@
  *    带 5 分钟冷却锁的「连续带 token 401」优雅自退（交由 `sidecar.json` `restart_policy: "always"` 重拉刷新凭据）。
  */
 
-import { captureNoWindow, safeEngineError } from '../../core/engines/proc-utils.mjs';
+import { captureNoWindow, resolveHostAgentApiBinary, safeEngineError } from '../../core/engines/proc-utils.mjs';
 import { frontendAssetHash, listStudioAssetPaths, resolveStudioAsset, studioRequestPath } from '../../core/frontend-assets.mjs';
-import { readFileSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { constants, createReadStream, readFileSync, statSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { userWorkspaceHints } from '../../core/engines/agy-native.mjs';
+import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
+import { fileUriToPath, isWorktreeOrTempPath, pathToFileUri, projectPathKey } from './ui/format.js';
 import {
   CLIENT_STARTED_AT,
   createSidecarRequestMonitor,
@@ -30,6 +33,7 @@ import {
   openDaemonStream,
   peekDaemonHealth,
   PLUGIN_VERSION,
+  resolveHostAppDataDir,
 } from '../../core/daemon-client.mjs';
 
 /** 本 Sidecar 进程启动时间戳（与 X-Host-Context.clientStartedAt 同源）。 */
@@ -59,31 +63,8 @@ const NO_STORE_HEADERS = Object.freeze({
 
 const app = new SidecarApp();
 
-/**
- * 解析当前 Sidecar 宿主所属的 AppData 根目录（如 `~/.gemini/antigravity`），
- * 供 Core Daemon 的 `agy-native` 模块定位 `brain/<conversationId>/.system_generated/logs/transcript.jsonl`。
- */
-function resolveHostAppDataDir() {
-  const explicit = String(process.env.ANTIGRAVITY_APP_DATA_DIR || '').trim();
-  if (explicit) return resolve(explicit);
-
-  const execDataDir = String(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || '').trim();
-  if (execDataDir) {
-    let cur = resolve(execDataDir);
-    for (let depth = 0; depth < 8; depth++) {
-      if (basename(cur).toLowerCase() === 'sidecar_data') {
-        return dirname(cur);
-      }
-      const parent = dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-  }
-  return '';
-}
-
 const HOST_APP_DATA_DIR = resolveHostAppDataDir();
-const HOST_AGENTAPI_EXE = String(process.env.ANTIGRAVITY_AGENTAPI_EXE || '').trim();
+const HOST_AGENTAPI_EXE = resolveHostAgentApiBinary(process.env).command;
 
 // 后台异步预热常驻 Core Daemon（不阻塞 HTTP 端口监听）
 ensureDaemon().catch((err) => {
@@ -94,18 +75,20 @@ ensureDaemon().catch((err) => {
 // 异步非阻塞 AgentAPI 执行器（替代 sidecar_sdk 中无超时的同步 execFileSync）
 // ---------------------------------------------------------------------------
 
-const metadataCache = new Map(); // conversationId -> { expiresAt: number, data: object }
+const metadataCache = new Map(); // [conversationId, projectId] -> { expiresAt: number, data: object }
 const METADATA_CACHE_TTL_MS = 30_000;
 
 async function execAgentApiAsync(args, { projectId, timeoutMs = 1500, fallbackEmptyOnError = false } = {}) {
   const env = { ...process.env };
+  delete env.ANTIGRAVITY_CONVERSATION_ID;
   if (projectId) {
     env.ANTIGRAVITY_PROJECT_ID = String(projectId);
+  } else {
+    delete env.ANTIGRAVITY_PROJECT_ID;
   }
 
-  const exe = HOST_AGENTAPI_EXE;
-  const file = exe || 'agentapi';
-  const execArgs = exe ? ['agentapi', ...args] : args;
+  const file = HOST_AGENTAPI_EXE || 'agentapi';
+  const execArgs = HOST_AGENTAPI_EXE ? ['agentapi', ...args] : args;
 
   try {
     const { stdout } = await captureNoWindow(file, execArgs, { env, timeoutMs, maxBuffer: 2 * 1024 * 1024 });
@@ -126,20 +109,16 @@ function buildQueryString(paramsObj) {
   return search.toString();
 }
 
-function enrichWithHostEnv(inputObj = {}, { allowProcessConversationFallback = true } = {}) {
+function enrichWithHostEnv(inputObj = {}) {
   const out = inputObj && typeof inputObj === 'object' && !Array.isArray(inputObj) ? { ...inputObj } : {};
-  // 严禁在全局共享 Sidecar 下将首个启动窗口固化的 process.env.ANTIGRAVITY_CONVERSATION_ID
-  // 强行填充给未传 conversationId 的请求（防跨窗口/跨项目串号！）
-  if (allowProcessConversationFallback && !out.conversationId && !out.parentConversationId && app.config.conversationId) {
-    out.conversationId = app.config.conversationId;
-  }
   if (!out.appDataDir && HOST_APP_DATA_DIR) {
     out.appDataDir = HOST_APP_DATA_DIR;
   }
   if (!out.agentApiExe && HOST_AGENTAPI_EXE) {
     out.agentApiExe = HOST_AGENTAPI_EXE;
   }
-  if (!out.projectId && app.config.projectId) {
+  const sameStartupConv = out.conversationId && String(out.conversationId).trim() === String(app.config.conversationId || '').trim();
+  if (!out.projectId && app.config.projectId && sameStartupConv) {
     out.projectId = app.config.projectId;
   }
   return out;
@@ -177,7 +156,7 @@ app.page('/favicon.ico', () => new Response('', { status: 204, headers: NO_STORE
 app.api(
   '/api/bootstrap',
   async (data) => {
-    const query = enrichWithHostEnv(data, { allowProcessConversationFallback: false });
+    const query = enrichWithHostEnv(data);
     const qs = buildQueryString(query);
     const payload = await daemonGet(qs ? `/api/bootstrap?${qs}` : '/api/bootstrap');
     return new Response(JSON.stringify({ ...unwrapDaemonReadPayload(payload), frontendAssetHash: frontendAssetHash() }), {
@@ -192,7 +171,7 @@ app.api(
 app.api(
   '/api/events',
   async (data) => {
-    const query = enrichWithHostEnv(data, { allowProcessConversationFallback: false });
+    const query = enrichWithHostEnv(data);
     const qs = buildQueryString(query);
     const payload = await daemonGet(qs ? `/api/events?${qs}` : '/api/events');
     return new Response(JSON.stringify({ ...unwrapDaemonReadPayload(payload), frontendAssetHash: frontendAssetHash() }), {
@@ -254,7 +233,7 @@ app.api(
       );
     }
 
-    const enrichedParams = enrichWithHostEnv(data?.params, { allowProcessConversationFallback: false });
+    const enrichedParams = enrichWithHostEnv(data?.params);
 
     try {
       const rawOut = await daemonRpc(method, enrichedParams);
@@ -297,31 +276,88 @@ app.api(
 // 4. 启动 SidecarApp，覆盖同步阻塞内置路由，并挂载外部浏览器 SSE 通道
 // ---------------------------------------------------------------------------
 
+function filterExistingWorkspaceUris(rawUris) {
+  if (!Array.isArray(rawUris)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const uri of rawUris) {
+    const localPath = fileUriToPath(uri).trim();
+    if (!isAbsolute(localPath) || isWorktreeOrTempPath(localPath)) continue;
+    try {
+      if (!statSync(localPath, { throwIfNoEntry: false })?.isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const key = projectPathKey(localPath);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(pathToFileUri(localPath));
+  }
+  return out;
+}
+
+async function extractTranscriptWorkspaceUris(convId) {
+  if (!HOST_APP_DATA_DIR || !convId || convId.includes('..') || /[\\/]/.test(convId)) return [];
+  const file = join(HOST_APP_DATA_DIR, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+  const input = createReadStream(file, { flags: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  let latest = [];
+  try {
+    for await (const line of lines) {
+      if (!line.includes('USER_INPUT') || !line.includes('<user_information')) continue;
+      let step;
+      try { step = JSON.parse(line); } catch { continue; }
+      if (step?.type !== 'USER_INPUT') continue;
+      const hints = userWorkspaceHints(step.content);
+      const live = filterExistingWorkspaceUris(hints);
+      if (live.length) latest = live;
+    }
+  } catch { /* Transcript can disappear while a conversation is closing. */ }
+  finally { lines.close(); input.destroy(); }
+  return latest;
+}
+
 function registerNonBlockingBuiltinOverrides() {
   // 覆盖 SidecarApp.run() 注册的同步 execFileSync 路由，彻底杜绝事件循环阻塞！
   app.api(
     '/_sidecar/get-conversation-metadata',
     async (data) => {
-      const convId = String(data?.conversationId || app.config.conversationId || '').trim();
+      // 全局共享 Sidecar 下严禁回退 app.config.conversationId（防跨窗串到首个窗口）
+      const convId = String(data?.conversationId || '').trim();
       if (!convId) return {};
 
-      const cached = metadataCache.get(convId);
-      if (cached && Date.now() < cached.expiresAt) {
-        return cached.data;
+      const explicitProjectId = String(data?.projectId || '').trim();
+      const sameStartupConv = Boolean(app.config.conversationId && convId === String(app.config.conversationId).trim());
+      const projectId = explicitProjectId || (sameStartupConv ? String(app.config.projectId || '').trim() : '');
+
+      const cacheKey = JSON.stringify([convId, projectId]);
+      const cached = metadataCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        const workspaceUris = filterExistingWorkspaceUris(cached.data.workspaceUris);
+        if (workspaceUris.length) return { ...cached.data, workspaceUris };
       }
 
-      const result = await execAgentApiAsync(['get-conversation-metadata', convId], {
+      const rawResult = await execAgentApiAsync(['get-conversation-metadata', convId], {
+        projectId: projectId || undefined,
         timeoutMs: 1500,
         fallbackEmptyOnError: true,
       });
-      if (result && typeof result === 'object' && Object.keys(result).length > 0) {
+      const result = rawResult && typeof rawResult === 'object' ? { ...rawResult } : {};
+      let validUris = filterExistingWorkspaceUris(result.workspaceUris);
+      if (validUris.length === 0) {
+        validUris = await extractTranscriptWorkspaceUris(convId);
+      }
+      if (validUris.length > 0) {
+        result.workspaceUris = validUris;
         if (metadataCache.size > 128) metadataCache.clear();
-        metadataCache.set(convId, {
+        metadataCache.set(cacheKey, {
           expiresAt: Date.now() + METADATA_CACHE_TTL_MS,
           data: result,
         });
+      } else if ('workspaceUris' in result) {
+        result.workspaceUris = [];
       }
-      return result || {};
+      return result;
     },
     'POST'
   );
@@ -329,17 +365,20 @@ function registerNonBlockingBuiltinOverrides() {
   app.api(
     '/_sidecar/send-message',
     async (data) => {
-      const convId = String(data?.conversationId || app.config.conversationId || '').trim();
+      const convId = String(data?.conversationId || '').trim();
       const message = String(data?.message || '');
       if (!convId || !message) {
         return { error: 'conversationId and message are required' };
       }
+      const explicitProjectId = String(data?.projectId || '').trim();
+      const sameStartupConv = Boolean(app.config.conversationId && convId === String(app.config.conversationId).trim());
+      const projectId = explicitProjectId || (sameStartupConv ? String(app.config.projectId || '').trim() : '');
       const args = ['send-message'];
       if (data?.title) args.push('--title', String(data.title));
       args.push(convId, message);
       try {
         return await execAgentApiAsync(args, {
-          projectId: data?.projectId || app.config.projectId,
+          projectId: projectId || undefined,
           timeoutMs: 8000,
           fallbackEmptyOnError: false,
         });

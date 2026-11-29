@@ -4046,6 +4046,15 @@ code, pre, kbd, samp, .mono, .post-meta-ts, .ts, .member-ts-meta {
 .hdr-chip-btn.mode-pill.mode-direct #conv-dispatch-icon {
   color: var(--sw-fg-faint);
 }
+.hdr-chip-btn.mode-pill.mode-passthrough {
+  --mode-accent: #3fb950;
+  border-color: color-mix(in srgb, #3fb950 42%, var(--sw-border));
+  background: color-mix(in srgb, #3fb950 11%, var(--sw-fill));
+  color: var(--sw-fg-2);
+}
+.hdr-chip-btn.mode-pill.mode-passthrough #conv-dispatch-icon {
+  color: #3fb950;
+}
 .hdr-chip-btn.mode-pill.mode-relay {
   --mode-accent: #22b8cf;
   border-color: color-mix(in srgb, #22b8cf 48%, var(--sw-border));
@@ -4127,6 +4136,7 @@ code, pre, kbd, samp, .mono, .post-meta-ts, .ts, .member-ts-meta {
   background: var(--mode-accent, var(--sw-primary));
 }
 .mode-pop-item.mode-direct { --mode-accent: var(--sw-fg-2); }
+.mode-pop-item.mode-passthrough { --mode-accent: #3fb950; }
 .mode-pop-item.mode-relay { --mode-accent: #22b8cf; }
 .mode-pop-item.mode-complex { --mode-accent: #c08af0; }
 .mode-pop-main {

@@ -163,6 +163,7 @@ const RPC_ERROR_HINTS = {
   PRESET_DISABLED: '所选成员未勾选进当前模式阵容，请在配置页「角色路由」勾选或改选其他成员',
   POLICY_REVISION_CONFLICT: '对话模式已在其他窗口变更，已刷新为最新状态',
   host_direct_only: '当前对话处于 ⚡ 直出模式，已拦截派发',
+  project_disabled: '当前项目处于 🍃 纯原生透传模式（未启用 AgentTower 接管），请在顶栏胶囊或「项目配置 → 会话与缓存」开启接管后重试',
   // v0.2.0 项目规范（Spec）
   SPEC_NOT_FOUND: '未找到该项目规范，可能已被删除或改名，请点击 ↻ 刷新列表',
   SPEC_BUDGET_EXCEEDED: '规范正文超出 16 KiB 内联预算，已降级为必读路径指引',
@@ -181,6 +182,11 @@ const RPC_ERROR_HINTS = {
   UPDATE_ALREADY_COMMITTING: '更新已进入切换落盘阶段，当前已无法取消，请等待新守护进程完成启动',
 };
 export function describeRpcError(err) {
+  if (err?.code === 'CWD_REJECTED') {
+    const reason = err?.details?.reason;
+    if (reason === 'missing') return '目标项目目录不存在或已被移动，请重新打开当前项目面板后重试';
+    if (reason === 'not_absolute') return '当前尚未绑定有效的项目目录，请在项目根目录打开面板后重试';
+  }
   return RPC_ERROR_HINTS[err?.code] || err?.message || String(err || '操作失败');
 }
 

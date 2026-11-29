@@ -9,7 +9,7 @@ const specPath = /(?:^|[\\/])\.agent-tower[\\/]spec(?:-archive)?(?:[\\/]|$)/i;
 const allow = { decision: 'allow' };
 const deny = {
   decision: 'deny',
-  reason: '当前对话已在AgentTower关闭子 Agent 派发开关（含宿主自带 invoke_subagent / swarm / run_workflow）。请勿重试任何子 Agent 工具，直接在当前主会话内独立完成本轮请求；如需启用多 Agent 协作，可提醒用户在右侧AgentTower顶栏开启派发开关。',
+  reason: '当前对话已关闭编程编排派发，请勿重试此工具。宿主内置功能型子 Agent 仍可使用。',
 };
 
 function readJson(file) {
@@ -35,79 +35,51 @@ async function daemonPolicy(params) {
   }
 }
 
-function findDb(seed) {
-  if (typeof seed !== 'string' || !path.isAbsolute(seed)) return;
-  let dir = path.resolve(seed);
-  const linked = [...dir.matchAll(/[\\/]\.agent-tower[\\/]worktrees[\\/]/gi)].at(-1);
-  const linkedRoot = linked && dir.slice(0, linked.index);
-  while (true) {
-    const candidate = path.join(dir, '.agent-tower', 'conversations', 'tower.sqlite');
-    if (fs.existsSync(candidate)) return candidate;
-    const parent = path.dirname(dir);
-    if (linkedRoot && parent === path.join(linkedRoot, ".agent-tower", "worktrees")) {
-      dir = linkedRoot;
-      continue;
-    }
-    if (parent === dir) return;
-    dir = parent;
-  }
-}
-
 async function offlinePolicy(conversationId, workspaces, hostToolName, hostToolArgs) {
-  const [{ DatabaseSync }, { pathToFileURL }, { resolveConversationRoot }, { swarmMemberName }, { projectPathKey }, { resolveProjectRootSync }] = await Promise.all([
+  const [{ DatabaseSync }, { pathToFileURL }, { resolveConversationRoot }, { normalizeOrchestrationMode, nativeHostToolIdentity }, { projectPathKey }, { projectEnabled, resolveProjectRootSync }, { safeRoot, child }] = await Promise.all([
     import('node:sqlite'),
     import('node:url'),
     import('../engines/agy-native.mjs'),
     import('../catalog.mjs'),
     import('../orchestrator/helpers.mjs'),
     import('../global-settings.mjs'),
+    import('../storage-paths.mjs'),
   ]);
   const settings = readJson(path.join(CONTROL_DIR, 'global-settings.json')) || {};
-  const resolveRoster = seeds => {
-    const profiles = settings.projectProfiles;
-    if (!profiles || typeof profiles !== 'object') return settings;
-    for (const seed of seeds) {
-      if (typeof seed !== 'string' || !path.isAbsolute(seed)) continue;
-      const resolved = resolveProjectRootSync(seed, profiles);
-      const hit = resolved ? profiles[projectPathKey(resolved)]?.roster : null;
-      if (hit) return hit;
-    }
-    return settings;
-  };
-  const defaultMode = String(settings.defaultOrchestrationMode || (settings.defaultDispatchEnabled ? 'relay' : 'direct')).trim();
+  const workspace = workspaces.map(seed => safeRoot(seed, '', CONTROL_DIR)).find(Boolean) || '';
+  const defaultMode = normalizeOrchestrationMode(settings.defaultOrchestrationMode,
+    settings.defaultDispatchEnabled === true ? 'relay' : 'direct', settings.customPipelines);
+  const defaultDispatch = defaultMode !== 'direct';
   const withGate = (dispatchEnabled, mode, matchedRoot = '') => {
-    const result = { dispatchEnabled };
-    if ([hostToolArgs?.Prompt, hostToolArgs?.brief].some(value => typeof value === 'string' &&
-        value.startsWith('[AgentTower Curation Ticket #'))) {
-      return { ...result, hostToolAllowed: false, hostToolReason: 'Daemon 离线，无法核验规范维护票据。' };
-    }
-    if (hostToolName === 'invoke_subagent') {
-      const roster = resolveRoster(matchedRoot ? [matchedRoot] : workspaces);
-      const label = String(hostToolArgs?.Role || '').trim().toLowerCase();
-      if (label && Object.entries(roster.presets || roster.rolePresets || {}).some(([key, preset]) =>
-        preset.group === 'curator' && preset.provider === 'antigravity' &&
-        [key, preset.label, preset.title].some(value => String(value || '').toLowerCase() === label))) {
-        return { ...result, hostToolAllowed: false, hostToolReason: 'Daemon 离线，无法核验规范维护票据。' };
-      }
-    }
-    if (hostToolName !== 'swarm' || hostToolArgs?.action !== 'add') return result;
-    const roster = resolveRoster(matchedRoot ? [matchedRoot] : workspaces);
-    const name = String(hostToolArgs?.name || '').trim().toLowerCase();
+    const resolved = resolveProjectRootSync(matchedRoot || workspace, settings.projectProfiles);
+    const profile = settings.projectProfiles?.[projectPathKey(resolved)];
+    const enabled = projectEnabled(settings, resolved);
+    const result = { dispatchEnabled: enabled && dispatchEnabled, projectEnabled: enabled, nativePassthrough: !enabled };
+    const rejectCuration = { ...result, hostToolAllowed: false, curationTicketRequired: true, hostToolReason: 'Daemon 离线，无法核验规范维护票据。' };
+    const roster = profile?.roster || settings;
     const presets = roster.presets || roster.rolePresets || {};
-    const canonical = value => String(value || '').replace(/-/g, '_').toLowerCase();
-    const key = Object.keys(presets).find(id => presets[id].provider === 'antigravity' &&
-      [id, swarmMemberName(id)].some(value => canonical(value) === canonical(name)));
+    const { name, presetKey: key, curator, builtin } = nativeHostToolIdentity(hostToolName, hostToolArgs, presets);
+    if (curator) return rejectCuration;
+    if (result.nativePassthrough) return result;
+    if (!result.dispatchEnabled && builtin) return { ...result, builtinSubagentAllowed: true };
     if (!key) return result;
-    const profile = roster.modeProfiles?.[mode] || {};
-    const enabled = mode !== 'direct' && Object.entries(profile).some(([group, value]) =>
+    const modeProfile = roster.modeProfiles?.[mode] || {};
+    const memberEnabled = result.dispatchEnabled && Object.entries(modeProfile).some(([group, value]) =>
       group !== 'curator' && (mode !== 'relay' || group === 'executor') && value?.stageEnabled !== false && value?.enabledKeys?.includes(key));
-    if (!enabled) return { ...result, hostToolAllowed: false,
+    if (!memberEnabled) return { ...result, hostToolAllowed: false,
       hostToolReason: `宿主原生成员 ${name} 对应未启用预设 ${key}；Daemon 离线时无法核验待认领 handoffId，已拒绝 swarm add。` };
     return result;
   };
-  if (!conversationId) return withGate(defaultMode !== 'direct' && settings.defaultDispatchEnabled !== false, defaultMode);
+  if (!conversationId) return withGate(defaultDispatch, defaultMode);
   const known = Array.isArray(settings.knownProjects) ? settings.knownProjects : [];
-  const files = [...new Set([...workspaces, settings.defaultStudioRoot, ...known].map(findDb).filter(Boolean))];
+  const files = new Set();
+  for (const seed of [workspace, settings.defaultStudioRoot, ...known]) {
+    const root = safeRoot(resolveProjectRootSync(seed, settings.projectProfiles), '', CONTROL_DIR);
+    if (root) {
+      const file = child(root, '.agent-tower', 'conversations', 'tower.sqlite');
+      if (fs.existsSync(file)) files.add(file);
+    }
+  }
   const stores = [];
   try {
     for (const file of files) {
@@ -123,7 +95,8 @@ async function offlinePolicy(conversationId, workspaces, hostToolName, hostToolA
       } catch { db?.close(); } // One unavailable project must not mask another project's policy.
     }
     let root = conversationId;
-    for (const { db, tables } of stores) {
+    let threadRoot = '';
+    for (const { db, tables, root: storeRoot } of stores) {
       if (!tables.has('threads')) continue;
       const query = db.prepare(`SELECT id, parent_thread_id, host_conversation_id,
         json_extract(meta_json, '$.rootConversationId') AS root
@@ -136,6 +109,7 @@ async function offlinePolicy(conversationId, workspaces, hostToolName, hostToolA
         seen.add(id);
         const row = query.get(id, id, id, id);
         if (!row) break;
+        threadRoot ||= storeRoot;
         mapped = row.root || row.host_conversation_id || mapped;
         if (row.root) break;
         id = row.parent_thread_id;
@@ -143,13 +117,20 @@ async function offlinePolicy(conversationId, workspaces, hostToolName, hostToolA
       if (mapped && mapped !== conversationId) { root = mapped; break; }
     }
     if (root === conversationId) root = resolveConversationRoot(conversationId);
-    if (root === null) return withGate(false, "direct");
+    if (root === null) return withGate(false, 'direct', threadRoot);
+    let policy, policyRoot;
     for (const { db, tables, root: storeRoot } of stores) {
       if (!tables.has('conversation_policies')) continue;
-      const row = db.prepare('SELECT orchestration_mode, dispatch_enabled FROM conversation_policies WHERE conversation_id=?').get(root);
-      if (row) return withGate(row.orchestration_mode !== 'direct' && row.dispatch_enabled !== 0, row.orchestration_mode, storeRoot);
+      const row = db.prepare('SELECT * FROM conversation_policies WHERE conversation_id=? COLLATE NOCASE ORDER BY policy_revision DESC LIMIT 1').get(root);
+      if (row && (!policy || row.policy_revision > policy.policy_revision)) {
+        policy = row;
+        policyRoot = storeRoot;
+      }
     }
-    return withGate(defaultMode !== 'direct' && settings.defaultDispatchEnabled !== false, defaultMode);
+    return policy
+      ? withGate(policy.orchestration_mode !== 'direct' && policy.dispatch_enabled !== 0,
+        policy.orchestration_mode, threadRoot || policyRoot)
+      : withGate(defaultDispatch, defaultMode, threadRoot);
   } finally {
     for (const { db } of stores) db.close();
   }
@@ -192,7 +173,8 @@ function mutationDecision(toolName, args, conversationId, cwd, workspacePaths) {
     if (fs.existsSync(guardPath)) {
       try {
         const state = readJson(guardPath);
-        if (!state || (conversationId && !state.conversationIds.some(id => id.toLowerCase() === conversationId.toLowerCase()))) return allow;
+        if (Array.isArray(state?.conversationIds) && conversationId &&
+            !state.conversationIds.some(id => id.toLowerCase() === conversationId.toLowerCase())) return allow;
       } catch { /* Active guard state is unreadable. Deny mutations until it can be read. */ }
       return { decision: 'deny', reason: '原生规范维护官仅可读取，不可写文件或运行命令。' };
     }
@@ -235,12 +217,13 @@ try {
   if (!toolName || writeTools.has(toolName) || toolName === 'run_command') {
     nextDecision = mutationDecision(toolName || 'write_file', hostToolArgs, conversationId, input.cwd, workspacePaths);
   }
-  if (nextDecision === allow && process.env.AGENT_TOWER_MANAGED_AGY_ACP !== '1' && (!toolName || guardedTools.has(toolName))) {
-    const policy = await daemonPolicy({ conversationId, workspace: workspacePaths[0] || input.cwd, hostToolName: toolName, hostToolArgs }) ??
+  if (nextDecision === allow && (!toolName || guardedTools.has(toolName))) {
+    const policy = await daemonPolicy({ conversationId, workspacePaths, workspace: workspacePaths[0] || input.cwd, cwd: input.cwd, hostToolName: toolName, hostToolArgs }) ??
       await offlinePolicy(conversationId, [...workspacePaths, input.cwd].filter(Boolean), toolName, hostToolArgs).catch(() => false);
     const enabled = typeof policy === 'object' ? policy.dispatchEnabled : policy;
-    if (policy?.hostToolAllowed === false) nextDecision = { decision: 'deny', reason: policy.hostToolReason };
-    else if (!enabled && policy?.curationTicketAllowed !== true) nextDecision = deny;
+    const managed = process.env.AGENT_TOWER_MANAGED_AGY_ACP === '1' && policy && !policy.curationTicketRequired;
+    if (!managed && policy?.hostToolAllowed === false) nextDecision = { decision: 'deny', reason: policy.hostToolReason };
+    else if (!managed && !enabled && !policy?.nativePassthrough && !policy?.builtinSubagentAllowed && !policy?.curationTicketAllowed) nextDecision = deny;
   }
   decision = nextDecision;
 } catch {

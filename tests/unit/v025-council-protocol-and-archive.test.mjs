@@ -192,16 +192,16 @@ function tenMemberRoster() {
   return { presets, modeProfiles, keys: Object.values(modeProfiles.complex).flatMap((g) => g.enabledKeys) };
 }
 
-test("v0.2.5 Playbook：修订号 5，complex/relay 按需路由至 council 与 plan 技能，10 成员保留全部路由且 <= 1536 B", () => {
-  assert.equal(MODE_PLAYBOOK_REVISION, 5);
+test("v0.2.5 Playbook：修订号 6，complex/relay 按需路由至 council 与 plan 技能，10 成员保留全部路由且 <= 1024 B", () => {
+  assert.equal(MODE_PLAYBOOK_REVISION, 6);
   const { presets, modeProfiles, keys } = tenMemberRoster();
   assert.equal(keys.length, 10);
   const complex = buildModePlaybook({ orchestrationMode: "complex", presets, modeProfiles });
-  assert.ok(complex.includes("2. L3 军师阶段开启：仅用户要求讨论或有方案分歧时读 agent-tower-council 技能盲评。军师："));
-  assert.match(complex, /L1 单域强耦合\(含单测\)选 1 人 shared，禁拆源码与单测；L2 多独立低耦合模块读 agent-tower-plan/);
+  assert.match(complex, /L3军师开.*应邀讨论\/分歧才读agent-tower-council盲评/);
+  assert.match(complex, /L1 .*强耦合1人shared禁拆单测.*L2 .*低耦合.*agent-tower-plan/);
   assert.doesNotMatch(complex, />=6文件/);
   assert.doesNotMatch(complex, /共同决断|councils/);
-  assert.ok(Buffer.byteLength(complex) <= 1536, `${Buffer.byteLength(complex)} B`);
+  assert.ok(Buffer.byteLength(complex) <= 1024, `${Buffer.byteLength(complex)} B`);
   for (const key of keys) assert.ok(complex.includes(key), `10 人预算内仍须保留成员 ${key}`);
   assert.doesNotMatch(complex, /orchestrator_capabilities/);
   assert.doesNotMatch(complex, /curator_codex|业务规范、/);
@@ -213,7 +213,7 @@ test("v0.2.5 Playbook：修订号 5，complex/relay 按需路由至 council 与 
   for (const mode of ["direct", "relay"]) assert.doesNotMatch(buildModePlaybook({ orchestrationMode: mode, presets, modeProfiles }), /agent-tower-council|councils/);
 });
 
-test("v0.2.5 modeFingerprint：v0.2.4 修订号的旧指纹触发单次重注新版 complex Playbook，次轮返回 null", () => withProjectSandbox("v025-fingerprint", async (dir) => {
+test("modeFingerprint：修订号 5 的旧指纹触发单次重注新版 complex Playbook，次轮返回 null", () => withProjectSandbox("v025-fingerprint", async (dir) => {
   const blank = project(dir, "blank");
   const appDataDir = path.join(dir, "host");
   fs.mkdirSync(appDataDir);
@@ -228,8 +228,8 @@ test("v0.2.5 modeFingerprint：v0.2.4 修订号的旧指纹触发单次重注新
       customPipelines: settings.customPipelines,
     });
     const hash = createHash("sha256").update(current).digest("hex").slice(0, 12);
-    // Same rendered content, but recorded by a v0.2.4 daemon (revision 2): the revision alone must force a re-inject.
-    const staleMode = `2:complex:${settings.presetRevision || 0}:${hash}`;
+    // Even if the rendered content matches, the previous revision must force a re-injection.
+    const staleMode = `5:complex:${settings.presetRevision || 0}:${hash}`;
     const playbookFingerprints = new Map([["council-conv", { fingerprint: `${staleMode}:`, modeFingerprint: staleMode, contextHash: "", lastInitialNumSteps: 3 }]]);
     const scope = createScopePolicyModule({
       db: o.db, dataDir: path.join(dir, "control"), repoRootCache: new Map(), activeRuns: new Map(), playbookFingerprints,
@@ -335,6 +335,8 @@ test("v0.2.5 治理边界与目录卡：子 Agent 禁改且不投递 councils/**
     const sync = (conversationId, workspace) => o.getConversationPolicy({ conversationId, workspace, syncHostPlaybook: true, initialNumSteps: 3 }).playbookInject;
     assert.equal(sync("blank-direct", blank), null);
     assert.equal(fs.existsSync(path.join(blank, ".agent-tower")), false, "空白项目 0 写盘");
+    assert.equal(sync("council-direct", withCouncils), null);
+    await o.saveSettings({ scope: "project", workspace: withCouncils, projectEnabled: true });
     o.db.upsertThread({ id: "thr_native_child", hostConversationId: "swarm-child", nativeSessionId: "swarm-child",
       provider: "antigravity", workspace: withCouncils, meta: { isNativeHost: true, isSwarmMember: true, rootConversationId: "council-direct" } });
     const nativeChild = sync("swarm-child", withCouncils);
@@ -371,12 +373,16 @@ test("v0.2.5 随包规则与文档去重指向按需技能，完整会审/规划
     assert.doesNotMatch(doc, /共同决断 \/ 分歧点|YYYY-MM-DD-<topic>\.md|<agent_tower_plan>/, `${rel} 仍残留已抽离技能的展开细则`);
   }
   const councilSkill = read("skills/agent-tower-council/SKILL.md");
+  assert.ok(Buffer.byteLength(councilSkill) <= 3200, `agent-tower-council/SKILL.md 超过 3200 B (${Buffer.byteLength(councilSkill)} B)`);
   assert.match(councilSkill, /同题原话盲评/);
+  assert.match(councilSkill, /sharedTask/);
   assert.match(councilSkill, /共同决断 \/ 分歧点 \+ 主会话看法 \/ 各军师独特看法 \+ 主会话评价 \/ 拍板与待确认/);
   assert.match(councilSkill, /\.agent-tower\/councils\/YYYY-MM-DD-<topic>\.md/);
   const planSkill = read("skills/agent-tower-plan/SKILL.md");
+  assert.ok(Buffer.byteLength(planSkill) <= 3200, `agent-tower-plan/SKILL.md 超过 3200 B (${Buffer.byteLength(planSkill)} B)`);
   assert.match(planSkill, /\.agent-tower\/plans\/YYYY-MM-DD-<slug>\.md/);
   assert.match(planSkill, /planPath/);
+  assert.match(planSkill, /sharedTask/);
   assert.match(planSkill, /worktree_diff/);
   assert.match(planSkill, /Checklist/);
   if (fs.existsSync(path.join(repoRoot, ".agents/skills/release-cutover/SKILL.md"))) {
@@ -397,6 +403,6 @@ test("v0.2.5 随包规则与文档去重指向按需技能，完整会审/规划
   }
   assert.match(read("sidecars/studio/mcp-entry.mjs"), /军师会审请保持用户原话同题派发/);
   if (fs.existsSync(path.join(repoRoot, ".agent-tower/spec/02-coding/storage-and-git.md"))) {
-    assert.match(read(".agent-tower/spec/02-coding/storage-and-git.md"), /永远保留 `spec\/\*\*`.*`councils\/\*\*`、`plans\/\*\*`、`\.gitignore`/);
+    assert.match(read(".agent-tower/spec/02-coding/storage-and-git.md"), /(?:永远保留|永留) `spec\/\*\*`.*`councils\/\*\*`、`plans\/\*\*`、`\.gitignore`/);
   }
 });

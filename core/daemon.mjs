@@ -16,7 +16,7 @@ import * as http from "node:http";
 import * as path from "node:path";
 import { STUDIO_PROTOCOL_REVISION, isPidAlive, negotiateDaemonVersion, readDaemonLease, resolveSharedDataDir, verifyDaemonLeaseOwner } from "./daemon-client.mjs";
 import { createOrchestrator } from "./orchestrator.mjs";
-import { projectPathKey } from "./orchestrator/helpers.mjs";
+import { isTestRunEvent, projectPathKey } from "./orchestrator/helpers.mjs";
 import { readUpdateRecord, writeUpdateRecord, UPDATE_INTERNAL } from "./updater.mjs";
 
 
@@ -212,7 +212,10 @@ export async function startCoreDaemon(options = {}) {
     }
   }
 
-  const log = msg => rotateLog(orchestrator.db.defaultStudioRoot, 'daemon.log', `[pid=${process.pid}] ${msg}`);
+  const log = msg => {
+    const root = orchestrator.db.logRoot();
+    if (root) rotateLog(root, 'daemon.log', `[pid=${process.pid}] ${msg}`);
+  };
 
   const token = options.token || crypto.randomBytes(24).toString("hex");
   let browserSessionSecret = crypto.randomBytes(32).toString("hex");
@@ -242,6 +245,7 @@ export async function startCoreDaemon(options = {}) {
 
   const unsubscribeOrch = orchestrator.subscribe((evt) => {
     if (sseClients.size === 0) return;
+    if (isTestRunEvent(evt, id => orchestrator.db.getThread(id, { includeQueue: false }))) return;
     for (const client of sseClients) {
       if (evt.type === "project_config_updated") {
         const evtKey = projectPathKey(evt.workspace);
@@ -725,6 +729,7 @@ export async function startCoreDaemon(options = {}) {
     studioUrl,
     dataDir,
     orchestrator,
+    log,
     shutdown: shutdownDaemon,
   };
 }
@@ -751,12 +756,12 @@ if (isMainModule(import.meta.url)) {
       process.once("SIGTERM", () => void gracefulExit("SIGTERM"));
       process.on("uncaughtException", (err) => {
         try {
-          rotateLog(daemon.orchestrator.db.defaultStudioRoot, "daemon.log", "Uncaught exception");
+          daemon.log("Uncaught exception");
         } catch {}
       });
       process.on("unhandledRejection", (reason) => {
         try {
-          rotateLog(daemon.orchestrator.db.defaultStudioRoot, "daemon.log", "Unhandled rejection");
+          daemon.log("Unhandled rejection");
         } catch {}
       });
     })

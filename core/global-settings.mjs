@@ -10,7 +10,7 @@ import {
   normalizeOrchestrationMode,
   validatePresetKey,
 } from "./catalog.mjs";
-import { MAIN_ROOT, nativePath, safeRoot, child, inside, atomicJson } from "./storage-paths.mjs";
+import { ensureMainRoot, inspectProjectRoot, safeRoot, child, inside, atomicJson } from "./storage-paths.mjs";
 import { hasActiveProjectSpecs, inspectSpecPath, normalizeSpecQuotaLimits, readOnlyGit } from "./spec-context.mjs";
 import { normalizeProjectPath, projectPathKey } from "./orchestrator/helpers.mjs";
 
@@ -19,7 +19,7 @@ const keys = [
   "defaultMode", "defaultIsolation", "defaultDispatchEnabled", "defaultOrchestrationMode", "memberPool",
   "relayTargetPresetKey", "deletedPresets", "customPipelines", "modeProfiles", "rosterVersion", "rosterSeeded",
   "antigravityAcpMode", "specCurationByProject", "projectProfiles", "configSchemaVersion", "defaultSpecEnabled", "themeMode",
-  "defaultExternalSessionVisible", "autoCheckUpdates",
+  "defaultProjectEnabled", "defaultExternalSessionVisible", "autoCheckUpdates",
 ];
 function selected(data = {}) { return Object.fromEntries(keys.filter(k => data[k] !== undefined).map(k => [k, data[k]])); }
 function migrateReviewer(presets) {
@@ -42,7 +42,7 @@ function mergeModeProfilesPatch(current = {}, patch = {}) {
 const rosterV2 = { rosterVersion: 2 };
 const rosterFields = ["presets", "deletedPresets", "memberPool", "modeProfiles", "relayTargetPresetKey"];
 const rosterPatchFields = ["presets", "rolePresets", "deletePresets", "resetPresets", "memberPool", "relayTargetPresetKey", "modeProfiles"];
-const globalOnlyFields = ["defaultOrchestrationMode", "defaultDispatchEnabled", "defaultSpecEnabled", "customProviders", "customPipelines", "themeMode", "antigravityAcpMode", "defaultExternalSessionVisible", "autoCheckUpdates"];
+const globalOnlyFields = ["defaultOrchestrationMode", "defaultDispatchEnabled", "defaultProjectEnabled", "defaultSpecEnabled", "customProviders", "customPipelines", "themeMode", "antigravityAcpMode", "defaultExternalSessionVisible", "autoCheckUpdates"];
 const externalSessionModes = new Set(["inherit", "hidden", "visible"]);
 function projectExternalSessions(settings, workspace) {
   const resolved = resolveProjectRootSync(workspace, settings.projectProfiles);
@@ -70,7 +70,7 @@ export function resolveProjectRootSync(workspace, projectProfiles = null) {
   let cur = dir;
   while (true) {
     if (inSandbox && path.relative(sandbox, cur) === "") break;
-    if (profiles && Object.hasOwn(profiles, projectPathKey(cur))) return normalizeProjectPath(cur);
+    if (profiles && Object.hasOwn(profiles, projectPathKey(cur))) return towerRoot || normalizeProjectPath(cur);
     try {
       if (fs.existsSync(path.join(cur, ".git"))) return towerRoot || normalizeProjectPath(cur);
       if (!towerRoot && fs.existsSync(path.join(cur, ".agent-tower"))) towerRoot = normalizeProjectPath(cur);
@@ -99,6 +99,13 @@ function projectSpecEnabled(settings, workspace) {
   if (typeof enabled === "boolean") return enabled;
   return Boolean(settings.specCurationByProject?.[key] || (resolved && hasActiveProjectSpecs(resolved)) || settings.defaultSpecEnabled);
 }
+export function projectEnabled(settings, workspace) {
+  const resolved = resolveProjectRootSync(workspace, settings.projectProfiles);
+  const profile = settings.projectProfiles?.[projectPathKey(resolved)];
+  if (typeof profile?.enabled === "boolean") return profile.enabled;
+  return Boolean(resolved && (profile?.roster || profile?.spec?.enabled === true ||
+    hasActiveProjectSpecs(resolved) || settings.defaultProjectEnabled));
+}
 function withRoster(settings, workspace) {
   const roster = projectRoster(settings, workspace);
   return { ...settings, ...rosterValues(roster), rolePresets: roster.presets, presetRevision: roster.rosterRevision };
@@ -116,10 +123,11 @@ function projectWorkspace(workspace, control) {
 }
 export function settingsWriteScope(patch, workspace) {
   const hasGlobalField = globalOnlyFields.some(key => patch[key] !== undefined);
-  if (patch.scope === "project" && hasGlobalField) {
+  const hasProjectOnlyField = typeof patch.projectEnabled === "boolean";
+  if ((patch.scope === "project" || hasProjectOnlyField) && hasGlobalField) {
     throw Object.assign(new Error("项目级保存请求不能同时携带全局专属设置字段"), { code: "SETTINGS_SCOPE_CONFLICT" });
   }
-  if (patch.action === "resetProjectToGlobal") return "project";
+  if (patch.action === "resetProjectToGlobal" || hasProjectOnlyField) return "project";
   if (patch.action === "syncProjectToGlobal" || patch.scope === "global" || hasGlobalField) return "global";
   return patch.scope === "project" || (workspace && rosterPatchFields.some(key => patch[key] !== undefined)) ? "project" : "global";
 }
@@ -134,6 +142,7 @@ function normalizeInitialData(raw = {}, fromDisk = false) {
   if (legacy) migrateReviewer(stored);
   data.deletedPresets = uniqueStrings(data.deletedPresets);
   data.configSchemaVersion = 3;
+  data.defaultProjectEnabled = raw.defaultProjectEnabled === true;
   data.defaultSpecEnabled = raw.defaultSpecEnabled === true;
   data.defaultExternalSessionVisible = raw.defaultExternalSessionVisible === true;
   data.autoCheckUpdates = raw.autoCheckUpdates !== false;
@@ -166,12 +175,12 @@ function migrateProjects(data, raw, control) {
     const previous = data.projectProfiles[key] || {};
     const oldSpec = legacySpec.get(projectPathKey(candidate)) ?? legacySpec.get(key);
     const enabled = Boolean(oldSpec || hasActiveProjectSpecs(workspace));
-    if (!enabled && !hasProjectDatabase(workspace)) continue;
-    const spec = enabled ? {
+    if (!enabled) continue;
+    const spec = {
       enabled: true, autoTrigger: oldSpec?.autoTrigger === true,
       ...normalizedQuotas(oldSpec), updatedAt: oldSpec?.updatedAt || Date.now(),
-    } : undefined;
-    data.projectProfiles[key] = { workspace, roster: snapshot(data, Math.max(1, raw.presetRevision || 1)), ...(spec ? { spec } : {}), ...previous };
+    };
+    data.projectProfiles[key] = { workspace, roster: snapshot(data, Math.max(1, raw.presetRevision || 1)), spec, ...previous };
   }
   delete data.specCurationByProject;
 }
@@ -194,7 +203,17 @@ export function globalSettings(control, specifiedRoot, writeJson = atomicJson, i
   let configMigrationPending = exists && !(raw.configSchemaVersion >= 3);
   if (configMigrationPending) migrateProjects(data, raw, control);
   let rosterMigrationPending = exists && !(raw.rosterVersion >= 2);
-  const root = safeRoot(specifiedRoot || process.env.AGENT_TOWER_DEFAULT_ROOT || data.defaultStudioRoot || MAIN_ROOT, nativePath(MAIN_ROOT), control);
+  const suppliedRoot = specifiedRoot || process.env.AGENT_TOWER_DEFAULT_ROOT;
+  const candidate = suppliedRoot || data.defaultStudioRoot || ensureMainRoot();
+  let inspected = inspectProjectRoot(candidate, control);
+  if (!suppliedRoot && inspected.reason === "missing" && !process.env.AGENT_TOWER_TEST_ROOT) {
+    inspected = inspectProjectRoot(ensureMainRoot(), control);
+  }
+  if (!inspected.root) {
+    const { reason } = inspected;
+    throw Object.assign(new Error("默认项目目录不可用"), { code: "CWD_REJECTED", reason, details: { reason } });
+  }
+  const root = inspected.root;
   const persist = () => { try { writeJson(file, data); configMigrationPending = false; rosterMigrationPending = false; } finally { diskStamp = ""; } };
   const syncFromDisk = () => {
     const nextStamp = statStamp();
@@ -248,6 +267,12 @@ export function globalSettings(control, specifiedRoot, writeJson = atomicJson, i
     const key = projectPathKey(workspace);
     data.projectProfiles[key] = { ...data.projectProfiles[key], workspace: normalizeProjectPath(workspace), ...change };
   }
+  function setEnabled(workspace, enabled) {
+    const previous = data.projectProfiles[projectPathKey(workspace)]?.enabled;
+    if (previous === enabled) return false;
+    setProjectProfile(workspace, { enabled, enabledUpdatedAt: Date.now() });
+    return true;
+  }
   function setExternalSessionMode(workspace, mode) {
     if (!externalSessionModes.has(mode)) {
       throw Object.assign(new Error("外部会话模式须为 inherit、hidden 或 visible"), { code: "INVALID_EXTERNAL_SESSION_MODE" });
@@ -267,6 +292,11 @@ export function globalSettings(control, specifiedRoot, writeJson = atomicJson, i
     root,
     read,
     getProjectRoster(workspace, settings = read()) { return projectRoster(settings, workspace); },
+    isProjectEnabled(workspace, settings = read()) { return projectEnabled(settings, workspace); },
+    setProjectEnabled(workspace, enabled) {
+      const resolved = resolveProjectRootSync(workspace, read().projectProfiles);
+      return update(() => setEnabled(resolved, enabled));
+    },
     getProjectExternalSessions(workspace, settings = read()) { return projectExternalSessions(settings, workspace); },
     isProjectExternalSessionVisible(workspace, settings = read()) {
       const { mode } = projectExternalSessions(settings, workspace);
@@ -286,7 +316,12 @@ export function globalSettings(control, specifiedRoot, writeJson = atomicJson, i
       const enabled = projectSpecEnabled(settings, resolved);
       return { ...normalizedQuotas(entry), enabled, autoTrigger: enabled && entry?.autoTrigger === true };
     },
-    setProjectSpecEnabled(workspace, enabled) { return update(() => setSpec(workspace, { enabled })); },
+    setProjectSpecEnabled(workspace, enabled, projectEnabled) {
+      return update(() => {
+        setSpec(workspace, { enabled });
+        if (typeof projectEnabled === "boolean") setEnabled(workspace, projectEnabled);
+      });
+    },
     setSpecCurationAuto(workspace, autoTrigger) {
       return update(() => {
         if (autoTrigger && !projectRoster(data, workspace).modeProfiles.complex.curator.enabledKeys.length) {
@@ -348,7 +383,10 @@ export function globalSettings(control, specifiedRoot, writeJson = atomicJson, i
         if (seeding && (data.rosterSeeded || (data.presetRevision || 0) !== 0)) return;
         const changesExternalSessions = scope === "project" && patch.projectExternalSessionMode !== undefined;
         if (changesExternalSessions) setExternalSessionMode(workspace, patch.projectExternalSessionMode);
-        if (scope === "project" && !changedPresetConfig) return changesExternalSessions;
+        const changesProjectEnabled = scope === "project" && (typeof patch.projectEnabled === "boolean"
+          ? setEnabled(workspace, patch.projectEnabled)
+          : changedPresetConfig && setEnabled(workspace, true));
+        if (scope === "project" && !changedPresetConfig) return changesExternalSessions || changesProjectEnabled;
         const deleted = new Set(current.deletedPresets);
         const merged = seeding ? {} : structuredClone(current.presets);
         const incoming = patch.presets || patch.rolePresets;
@@ -403,6 +441,7 @@ export function globalSettings(control, specifiedRoot, writeJson = atomicJson, i
         if (!hasMode && hasDispatch) mode = patch.defaultDispatchEnabled ? "relay" : "direct";
         const passthrough = selected(patch);
         for (const key of ["specCurationByProject", "projectProfiles", "configSchemaVersion"]) delete passthrough[key];
+        if (patch.defaultProjectEnabled !== undefined) passthrough.defaultProjectEnabled = patch.defaultProjectEnabled === true;
         if (patch.defaultSpecEnabled !== undefined) passthrough.defaultSpecEnabled = patch.defaultSpecEnabled === true;
         if (patch.defaultExternalSessionVisible !== undefined) passthrough.defaultExternalSessionVisible = patch.defaultExternalSessionVisible === true;
         if (patch.autoCheckUpdates !== undefined) passthrough.autoCheckUpdates = patch.autoCheckUpdates !== false;

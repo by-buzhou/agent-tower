@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { atomicJson, canonicalFsPath, ensureStorageIgnoreRules, inspectProjectRoot, restricted } from "../storage-paths.mjs";
+import { atomicJson, canonicalFsPath, ensureStorageIgnoreRules, inside, inspectProjectRoot } from "../storage-paths.mjs";
 import { specLedgerForThread } from "../db.mjs";
 import {
   assembleSpecPrompt, collectWorkspaceFiles, hasActiveProjectSpecs, inspectSpecPath, materializeProjectSpecs, projectSpecStatus, readPlanDocument,
@@ -808,8 +808,8 @@ export function createSpecsModule(ctx) {
     }
   }
 
-  async function setSpecEnabled(workspace, enabled) {
-    ctx.db.setProjectSpecEnabled(workspace, enabled);
+  async function setSpecEnabled(workspace, enabled, projectEnabled) {
+    ctx.db.setProjectSpecEnabled(workspace, enabled, projectEnabled);
     if (enabled) return;
     stopProjectAutoCuration(workspace);
     const key = projectPathKey(workspace);
@@ -908,10 +908,17 @@ export function createSpecsModule(ctx) {
     const boundWorkspace = rootConversationId && ctx.scopePolicy.getBoundPolicyWorkspace(rootConversationId);
     const roots = params.cwd === undefined && params.workspace === undefined && boundWorkspace
       ? { ...params, workspace: boundWorkspace } : params;
+    if (action === "stopHookCheck" && roots.cwd === undefined && roots.workspace === undefined) {
+      const workspace = ctx.scopePolicy.configWorkspace(params, rootConversationId);
+      return stopHookCheck(workspace, rootConversationId, params);
+    }
     const { repoRoot } = checkoutRoots(roots);
     const workspace = normalizeProjectPath(repoRoot);
     if (action === "status") return { ok: true, workspace, curation: curationStatus(workspace) };
     if (action === "stopHookCheck") return stopHookCheck(workspace, rootConversationId, params);
+    if (rootConversationId && ["setEnabled", "setAuto", "setLimits", "trigger", "begin", "submit"].includes(action)) {
+      ctx.scopePolicy.promoteUmbrellaWorkspace?.(rootConversationId, workspace);
+    }
     if (action === "cancelTicket") {
       const active = activeCurators.get(projectPathKey(workspace));
       const cancelled = Boolean((active?.awaitingHost || active?.executorKind === "host_main") &&
@@ -921,7 +928,7 @@ export function createSpecsModule(ctx) {
     }
     if (action === "setEnabled") {
       if (typeof params.enabled !== "boolean") throw curationError("INVALID_SPEC_CURATION_ACTION", "specCuration setEnabled 需要布尔值 enabled");
-      await setSpecEnabled(workspace, params.enabled);
+      await setSpecEnabled(workspace, params.enabled, params.projectEnabled ?? (params.enabled ? true : undefined));
       const config = ctx.catalogSettings.configPayload(workspace);
       ctx.context.emitEvent({ type: "project_config_updated", scope: "project", workspace, ...config });
       return { ok: true, workspace, curation: publish(workspace) };
@@ -1036,7 +1043,7 @@ export function createSpecsModule(ctx) {
   }
 
   function nativeDispatchResponse(workspace, root, result, params) {
-    if (params._standalone === true && root && (hostSettlement.get(conversationKey(root, workspace)) ??
+    if (params._standalone === true && root && (hostSettlement.get(root.toLowerCase()) ??
         ctx.hostSync.findThreadByHostConversationId(root)?.status === "completed")) {
       void Promise.resolve().then(() => ctx.hostWakeSender({ conversationId: root, message: result.hostAction.hostPrompt,
         agentApiExe: ctx.hostContext.agentApiExe, projectId: ctx.hostContext.projectId,
@@ -1087,33 +1094,59 @@ export function createSpecsModule(ctx) {
 
   function autoCurationReady(root, workspace, nativeStop) {
     const { enabled, autoTrigger } = ctx.db.getProjectSpec(workspace);
+    const policy = ctx.scopePolicy.readConversationPolicy(root, undefined, workspace);
     return enabled && autoTrigger && !ctx.flags.shuttingDown && !ctx.updates.isUpdating() &&
-      ctx.scopePolicy.readConversationPolicy(root).orchestrationMode === "complex" &&
+      policy.projectEnabled && policy.orchestrationMode === "complex" &&
       preferredCurator(workspace) && usesNativeCurator(workspace) === nativeStop &&
       !activeCurators.has(projectPathKey(workspace)) && !revisions.has(projectPathKey(workspace)) &&
       !ctx.db.readSpecCuration(workspace).pendingProposal && !inFlightAutoWaterlines.has(conversationKey(root, workspace));
   }
 
+  function conversationWorkspaces(root, primaryWorkspace = "") {
+    const byKey = new Map();
+    const add = candidate => {
+      const norm = candidate ? normalizeProjectPath(candidate) : "";
+      const key = projectPathKey(norm);
+      if (key && !byKey.has(key)) byKey.set(key, norm);
+    };
+    const rootKey = String(root || "").toLowerCase();
+    const threads = rootKey
+      ? ctx.db.listThreads({ rootConversationId: root, includeSubagents: true, includeQueue: false, limit: 1000 })
+          .filter(thread => ctx.scopePolicy.threadPolicyRoot(thread).toLowerCase() === rootKey)
+      : [];
+    for (const thread of threads) {
+      if (!thread.isNativeHost) add(threadWorkspace(thread));
+    }
+    const bound = rootKey && ctx.scopePolicy.getBoundPolicyWorkspace(root);
+    if (bound) add(bound);
+    add(primaryWorkspace);
+    for (const thread of threads) {
+      if (thread.isNativeHost) add(threadWorkspace(thread));
+    }
+    return [...byKey.values()];
+  }
+
   function eligibleAutoWork(root, workspace, nativeStop) {
     const key = conversationKey(root, workspace);
+    const hostKey = root.toLowerCase();
     if (!autoCurationReady(root, workspace, nativeStop)) return;
     const threads = ctx.db.listThreads({ workspace, includeSubagents: true, includeQueue: false, limit: 1000 })
       .filter(thread => projectPathKey(threadWorkspace(thread)) === projectPathKey(workspace) &&
-        ctx.scopePolicy.threadPolicyRoot(thread).toLowerCase() === root.toLowerCase());
-    const snapshot = ctx.latestSwarmSnapshots.get(root) || ctx.latestSwarmSnapshots.get(root.toLowerCase());
+        ctx.scopePolicy.threadPolicyRoot(thread).toLowerCase() === hostKey);
+    const snapshot = ctx.latestSwarmSnapshots.get(root) || ctx.latestSwarmSnapshots.get(hostKey);
     const hostThread = ctx.hostSync.findThreadByHostConversationId(root);
     const nativeRoot = hostThread?.isNativeHost ? hostThread : null;
-    if (!nativeStop && (nativeRoot || snapshot || hostSettlement.has(key) || ctx.hostSync.nativeTranscriptAvailable(root)) &&
-        hostSettlement.get(key) !== true) return;
+    if (!nativeStop && (nativeRoot || snapshot || hostSettlement.has(hostKey) || ctx.hostSync.nativeTranscriptAvailable(root)) &&
+        hostSettlement.get(hostKey) !== true) return;
     if (ctx.dispatch.findNativeHandoff({ rootConversationId: root }) ||
         snapshot?.members?.some(member => !member.killed && ["working", "running"].includes(String(member.state).toLowerCase()) &&
-          (!nativeStop || member.role !== "coordinator" && String(member.conversation_id || "").toLowerCase() !== root.toLowerCase()))) return;
+          (!nativeStop || member.role !== "coordinator" && String(member.conversation_id || "").toLowerCase() !== hostKey))) return;
     const counts = ctx.scopePolicy.conversationWorkCounts(root);
     if (counts.runningCount || counts.queuedCount || threads.some(thread =>
         thread.id !== nativeRoot?.id && (isThreadBusyStatus(thread.status) || ctx.pendingTurnStartLocks.has(thread.id)))) return;
     const scopedIds = new Set(threads.map(thread => thread.id));
     if (ctx.db.listPendingRequests({ workspace }).some(request => scopedIds.has(request.threadId))) return;
-    const last = ctx.db.readSpecCuration(workspace).autoWaterlines?.[root.toLowerCase()] || {};
+    const last = ctx.db.readSpecCuration(workspace).autoWaterlines?.[hostKey] || {};
     const waterline = ctx.db.latestCurationWork(workspace, root);
     if (!waterline || waterline.completedAt < (last.completedAt || 0) ||
         (waterline.completedAt === last.completedAt && waterline.id <= last.id) ||
@@ -1123,8 +1156,13 @@ export function createSpecsModule(ctx) {
 
   async function triggerAuto(root, workspace, nativeStop, current = () => true, params = {}) {
     const key = conversationKey(root, workspace);
+    const hostKey = root.toLowerCase();
     let reserved;
     try {
+      if (!current() || !autoCurationReady(root, workspace, nativeStop)) return;
+      if (!nativeStop && !hostSettlement.has(hostKey) && ctx.hostSync.nativeTranscriptAvailable(root)) {
+        await ctx.hostSync.syncNativeHostConversation(root, { workspace });
+      }
       if (!current() || !(nativeStop ? autoCurationReady(root, workspace, true) : eligibleAutoWork(root, workspace, false))) return;
       return await triggerCurator(workspace, root, "auto", params, async native => {
         if (native !== nativeStop) return false;
@@ -1147,16 +1185,34 @@ export function createSpecsModule(ctx) {
   }
 
   async function stopHookCheck(workspace, root, params) {
+    const scoped = conversationWorkspaces(root, workspace)
+      .filter(cand => !workspace || projectPathKey(cand) === projectPathKey(workspace) || inside(workspace, cand));
+    const checkRoots = scoped.length ? scoped : (workspace ? [workspace] : []);
+    if (!checkRoots.some(cand => ctx.scopePolicy.readConversationPolicy(root, undefined, cand).projectEnabled)) {
+      return { decision: "allow" };
+    }
     const caller = String(params.conversationId || "").trim().toLowerCase();
     if (!root || caller !== root.toLowerCase() || ctx.db.isManagedChildSession(caller) || params.continuationActive === true) return {};
-    const resolved = await triggerAuto(root, workspace, true, undefined, { ticketTtlMs: params.ticketTtlMs });
-    if (!resolved?.hostAction) return {};
-    return { decision: "continue", reason: `[AgentTower Auto-Curation] ${resolved.hostAction.hostPrompt}` };
+    const ordered = [...scoped]
+      .sort((a, b) => (ctx.db.latestCurationWork(b, root)?.completedAt || 0) - (ctx.db.latestCurationWork(a, root)?.completedAt || 0));
+    for (const target of ordered) {
+      if (!autoCurationReady(root, target, false)) continue;
+      hostSettlement.set(caller, true);
+      scheduleAuto(root, target);
+    }
+    for (const target of ordered) {
+      if (!autoCurationReady(root, target, true)) continue;
+      const resolved = await triggerAuto(root, target, true, undefined, { ticketTtlMs: params.ticketTtlMs });
+      if (resolved?.hostAction) return { decision: "continue", reason: `[AgentTower Auto-Curation] ${resolved.hostAction.hostPrompt}` };
+    }
+    return {};
   }
 
   function scheduleAuto(root, workspace) {
-    if (!root || !workspace || ctx.flags.shuttingDown || ctx.updates.isUpdating() ||
-        ctx.scopePolicy.readConversationPolicy(root).orchestrationMode !== "complex" ||
+    if (!root || !workspace) return;
+    ctx.scopePolicy.promoteUmbrellaWorkspace?.(root, workspace);
+    if (ctx.flags.shuttingDown || ctx.updates.isUpdating() ||
+        ctx.scopePolicy.readConversationPolicy(root, undefined, workspace).orchestrationMode !== "complex" ||
         !ctx.db.getProjectSpec(workspace).autoTrigger || usesNativeCurator(workspace)) return;
     const key = conversationKey(root, workspace);
     clearTimeout(autoTimers.get(key));
@@ -1173,6 +1229,7 @@ export function createSpecsModule(ctx) {
     const root = ctx.scopePolicy.threadPolicyRoot(thread);
     if (!root) return;
     const workspace = threadWorkspace(thread);
+    ctx.scopePolicy.promoteUmbrellaWorkspace?.(root, workspace);
     const key = conversationKey(root, workspace);
     clearTimeout(autoTimers.get(key));
     autoTimers.delete(key);
@@ -1192,11 +1249,13 @@ export function createSpecsModule(ctx) {
   }
 
   function onHostSettlement(root, workspace, settled) {
-    if (!root || !workspace || typeof settled !== "boolean") return;
-    const key = conversationKey(root, workspace);
-    const previous = hostSettlement.get(key);
-    hostSettlement.set(key, settled);
-    if (previous !== true && settled) scheduleAuto(root, workspace);
+    if (!root || typeof settled !== "boolean") return;
+    const hostKey = root.toLowerCase();
+    const previous = hostSettlement.get(hostKey);
+    hostSettlement.set(hostKey, settled);
+    if (previous !== true && settled) {
+      for (const target of conversationWorkspaces(root, workspace)) scheduleAuto(root, target);
+    }
   }
 
   function stopAutoCuration() {
@@ -1223,11 +1282,13 @@ export function createSpecsModule(ctx) {
 
   function validateRoot(candidate) {
     // Inspect the original spelling before realpath can hide a linked root.
-    if (typeof candidate !== "string" || !path.isAbsolute(candidate) || restricted(candidate, ctx.dataDir) ||
-      !inspectSpecPath(path.resolve(candidate))?.isDirectory()) throw new Error(`规范目录不可用：${candidate}`);
-    const { root, reason } = inspectProjectRoot(candidate, ctx.dataDir);
-    if (!root) throw new Error(`规范目录不可用：${candidate} (${reason})`);
-    return root;
+    const root = ctx.scopePolicy.assertUsableRoot(candidate, "规范目录");
+    try {
+      if (inspectSpecPath(path.resolve(candidate))?.isDirectory()) return root;
+    } catch { /* A linked ancestor may have been rejected by the storage probe. */ }
+    throw Object.assign(new Error("规范目录不可用（路径受限）"), {
+      code: "CWD_REJECTED", reason: "restricted", details: { reason: "restricted" },
+    });
   }
 
   function resolveGitRootsFast(cwd) {

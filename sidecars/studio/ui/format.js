@@ -2,22 +2,53 @@
  * AgentTower Studio — 格式化与安全渲染纯函数 (`ui/format.js`)
  * 叶子纯模块：路径 / file:// URI 互转、HTML 转义、轻量 Markdown、Unified Diff 着色、数字与时长格式化。
  */
+function decodeUriPartSafe(raw) {
+  let cur = String(raw || '');
+  for (let pass = 0; pass < 2; pass++) {
+    const next = cur.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq;
+      }
+    });
+    if (next === cur) break;
+    cur = next;
+    if (!/%[0-9a-fA-F]{2}/.test(cur)) break;
+  }
+  return cur;
+}
+
 export function fileUriToPath(uri) {
   if (!uri || typeof uri !== 'string') return '';
   if (!/^file:\/\//i.test(uri)) return uri;
+  // 预转义字面量 # / ? 防 URL 截断，并将落入 host 位的单字母盘符（file://f:/ 或 file://f%3A/）规整为 file:///F:/
+  const safeUri = uri
+    .replace(/#/g, '%23')
+    .replace(/\?/g, '%3F')
+    .replace(/^file:\/\/([a-zA-Z])(?:%253[aA]|%3[aA]|:)(?=\/|$)/i, (_m, drive) => `file:///${drive.toUpperCase()}:`);
   try {
-    const u = new URL(uri);
-    const p = decodeURIComponent(u.pathname || '');
-    const host = decodeURIComponent(u.hostname || '');
+    const u = new URL(safeUri);
+    const p = decodeUriPartSafe(u.pathname || '');
+    const host = decodeUriPartSafe(u.hostname || '');
     if (host && host.toLowerCase() !== 'localhost') {
+      if (/^[a-zA-Z]:?$/.test(host)) {
+        const drive = host[0].toUpperCase();
+        return `${drive}:${(p || '/').replace(/\//g, '\\')}`;
+      }
       return `\\\\${host}${p.replace(/\//g, '\\')}`;
     }
     if (/^\/[a-zA-Z]:(?:\/|$)/.test(p)) {
-      return p.slice(1).replace(/\//g, '\\');
+      return `${p[1].toUpperCase()}${p.slice(2).replace(/\//g, '\\')}`;
     }
     return p;
   } catch {
-    return uri.replace(/^file:\/\//i, '');
+    const stripped = decodeUriPartSafe(safeUri.replace(/^file:\/\//i, ''));
+    if (/^\/?[a-zA-Z]:(?:\/|$)/.test(stripped)) {
+      const noLead = stripped.replace(/^\//, '');
+      return `${noLead[0].toUpperCase()}${noLead.slice(1).replace(/\//g, '\\')}`;
+    }
+    return stripped;
   }
 }
 
@@ -82,6 +113,7 @@ export function isWorktreeOrTempPath(p) {
   return (
     low.includes('/plugin_data/agent-tower/worktrees/') ||
     low.includes('/.agent-tower/worktrees/') ||
+    /\/\.agent-tower\/test-runs(?:\/|$)/.test(low) ||
     low.includes('/appdata/local/temp/') ||
     low === '/tmp' ||
     low.startsWith('/tmp/') ||

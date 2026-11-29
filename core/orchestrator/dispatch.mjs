@@ -17,8 +17,10 @@ import {
   deriveCleanMemberName,
 } from "./helpers.mjs";
 
-const FINAL_REPORT_LIMIT = 8000;
-const BATCH_REPORT_BUDGET = 16000;
+const FINAL_REPORT_LIMIT = 4000;
+const BATCH_REPORT_BUDGET = 12000;
+const ADVISORY_ROLES = new Set(["advisor", "design", "research", "curator"]);
+const reportLimit = role => ADVISORY_ROLES.has(role) ? 6000 : FINAL_REPORT_LIMIT;
 
 // In-process only (never serialisable from MCP/RPC input): a batch hands its pre-resolved repo root to each item.
 const BATCH_CONTEXT = Symbol("batchContext");
@@ -56,11 +58,13 @@ export function createDispatchModule(ctx) {
   }
 
   /** Full final answer for a finished turn: external runs keep assistantText, native child sessions only have items. */
-  function finalReportFields({ threadId, runId, run }, limit = FINAL_REPORT_LIMIT) {
+  function finalReportFields({ threadId, runId, run, role }, limit) {
     const item = lastAssistantItem(threadId, runId);
     const runText = String(run?.assistantText || "");
     const text = runText.trim() ? runText : String(item?.text || "");
     const itemId = item && item.text === text ? item.id : runText && run?.id ? `report:${run.id}` : null;
+    limit ??= reportLimit(run?.role || run?.meta?.role || role ||
+      (threadId && ctx.db.getThread(threadId, { includeQueue: false })?.role));
     return clipFinalReport({ finalReport: text, ...(itemId ? { itemId } : {}) }, limit);
   }
 
@@ -252,7 +256,7 @@ export function createDispatchModule(ctx) {
     const run = runId && ctx.db.getRun(runId);
     const workState = runId ? (isTerminal(run) ? "result_available" : "working") : ctx.queries.computeWorkState(latest);
     const report = includeReport !== false && (runId ? isTerminal(run) : workState === "result_available")
-      ? finalReportFields({ threadId, runId, run }) : {};
+      ? finalReportFields({ threadId, runId, run, role: latest?.role }) : {};
     return {
       ...withoutReport(base), childThreadId: threadId,
       provider: run?.provider || base.provider, model: run?.model || base.model,
@@ -296,7 +300,10 @@ export function createDispatchModule(ctx) {
         if (receipt.status !== "pending" || !receipt.ownerPid) {
           if (receipt.code === "HOST_DISPATCH_REQUIRED") return receipt;
           if (waitMs && receipt.waitTimedOut === undefined) return waitForDelegateResult(receipt, remainingMs, reportOpts(params));
-          return params.includeReport === false ? withoutReport(receipt) : receipt;
+          if (params.includeReport === false) return withoutReport(receipt);
+          if (typeof receipt.finalReport !== "string" || receipt.finalReport.length <= FINAL_REPORT_LIMIT) return receipt;
+          const role = receipt.runId && ctx.db.getRun(receipt.runId)?.role;
+          return clipFinalReport(receipt, reportLimit(role || ctx.db.getThread(receipt.threadId, { includeQueue: false })?.role));
         }
         const t = ctx.db.getThread(receipt.threadId, { includeQueue: false });
         if (t) {
@@ -476,6 +483,7 @@ export function createDispatchModule(ctx) {
     const execCwd = nativePath(worktreeInfo?.worktreePath || (resolved.role === "curator" ? repoRoot : baseWorkspace));
     const isDisposableThread = resolveEphemeralFlag(params, [baseWorkspace, repoRoot, execCwd]);
     const settings = ctx.db.getSettings(repoRoot);
+    const selection = specSelection(params);
     const activePresets = settings.presets;
     const selectedPreset = resolved.routing?.requestedPresetKey ? activePresets[resolved.routing.requestedPresetKey] : null;
     const effectiveRole = resolved.role || (selectedPreset?.group === "reviewer" ? "review" : selectedPreset?.group || params.role || "executor");
@@ -530,6 +538,7 @@ export function createDispatchModule(ctx) {
       baseRef: worktreeInfo?.baseRef || null,
       meta: {
         projectRoot: repoRoot,
+        ...(selection.targetPaths.length || existing?.meta?.targetPaths ? { targetPaths: selection.targetPaths } : {}),
         ...(effectiveRole === "curator" ? { triggerSource: curation?.source || "delegate" } : {}),
         memberName, baseMemberName,
         ...(isDisposableThread ? { ephemeral: true } : {}),
@@ -576,7 +585,7 @@ export function createDispatchModule(ctx) {
       interactionMode: resolved.interactionMode,
       prompt: rawTask,
       inputIntent: "delegate",
-      meta: { taskId, title, ...resolved.routing, ...(params.inheritHostMcp === true ? { inheritHostMcp: true } : {}), ...(worktreeMs !== null ? { worktreeMs } : {}), ...specSelection(params), ...readPathsSelection(params), orchestrationMode, ...(orchestrationMode === "relay" ? { executionIntent } : {}) },
+      meta: { taskId, title, ...resolved.routing, ...(params.inheritHostMcp === true ? { inheritHostMcp: true } : {}), ...(worktreeMs !== null ? { worktreeMs } : {}), ...selection, ...readPathsSelection(params), orchestrationMode, ...(orchestrationMode === "relay" ? { executionIntent } : {}) },
       cwd: execCwd,
     });
 
@@ -645,6 +654,16 @@ export function createDispatchModule(ctx) {
     }
 
     if (tasks.length > 6 && params.allowLargeBatch !== true) throw new Error("单批最多 6 个任务，请拆分或显式传 allowLargeBatch: true");
+    const tasksWithText = Array.from(tasks, (entry, index) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new Error(`delegateParallelBatch 第 ${index + 1} 项任务必须是对象`);
+      }
+      const { taskSuffix, ...item } = entry;
+      const taskText = [item.task ?? params.sharedTask, taskSuffix]
+        .map(value => typeof value === "string" ? value.trim() : "").filter(Boolean).join("\n\n");
+      if (!taskText) throw new Error(`delegateParallelBatch 第 ${index + 1} 项任务为空，请提供 task 或顶层 sharedTask`);
+      return { ...item, task: taskText };
+    });
     const catalog = await ctx.catalogSettings.ensureCatalog();
     const batchId = makeId("batch");
     const mode = String(params.mode || "async").toLowerCase();
@@ -655,7 +674,7 @@ export function createDispatchModule(ctx) {
 
     const repoRoots = new Map();
     const prepared = [];
-    for (const item of tasks) {
+    for (const item of tasksWithText) {
       ctx.scopePolicy.explicitExecutionRoot(item);
       const merged = {
         ...item,
@@ -692,7 +711,8 @@ export function createDispatchModule(ctx) {
     // wait_all shares one report budget across the finished tasks.
     const reported = launched.filter(r => typeof r?.finalReport === "string").length;
     if (reported) {
-      const share = Math.min(FINAL_REPORT_LIMIT, Math.floor(BATCH_REPORT_BUDGET / reported));
+      // Each result already applies its role limit, including replayed receipts.
+      const share = Math.floor(BATCH_REPORT_BUDGET / reported);
       for (let i = 0; i < launched.length; i++) launched[i] = clipFinalReport(launched[i], share);
     }
     const uniqueRoots = [...new Set(repoRoots.values())];
@@ -750,7 +770,7 @@ export function createDispatchModule(ctx) {
     const finished = ["completed", "failed", "interrupted"].includes(thread.status) || workState === "result_available";
     const latestRun = finished && params.includeReport !== false ? ctx.db.getLatestRun(thread.id) : null;
     const report = finished && params.includeReport !== false
-      ? finalReportFields({ threadId: thread.id, runId: latestRun?.id, run: latestRun }) : {};
+      ? finalReportFields({ threadId: thread.id, runId: latestRun?.id, run: latestRun, role: thread.role }) : {};
 
     return {
       taskId: thread.taskId || thread.id,

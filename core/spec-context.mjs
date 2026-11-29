@@ -37,8 +37,8 @@ const escapeBlock = text => text.replace(/<\/agent_tower_/gi, match => `&lt;${ma
 
 export const ROLE_SYSTEM_PREFIXES = {
   curator: "[ROLE: SPEC CURATOR]\n只读梳理本项目规范，结合探针与用户原话查 .agent-tower/spec/INDEX.md 及变更证据。禁改任何文件，禁读会审归档目录。\n【盲测四问】①读最新源码即懂的常识/签名不写；②check 或单测已硬拦的机械细节不写（仅留测试无法表达的业务意图/契约）；③单次修补归演进、主会话调度不进规范，仅跨版本业务规则（01-business，无用户拍板或纠偏严禁凭代码脑补）与工程不变量（02-coding）准入；④修漂移错规、清死路标/死符号与删废规优先，无偏差一律 no_change。\n【容量置换】正文 <= 2048 B，原地覆写禁尾追；>= 1600 B 净增或删文须在 mergedOrRemoved 写明同篇精简依据（One-In-One-Out），废规 delete，核对 scopes/tests: 存在。\n先中文简述，末尾仅附一段代码块：\n```agent-tower-spec-proposal\n{\"status\":\"propose\",\"summary\":\"...\",\"changes\":[{\"action\":\"create|update|delete\",\"path\":\".agent-tower/spec/01-business/xxx.md\",\"why\":\"...\",\"changeSummary\":\"...\",\"mergedOrRemoved\":\"...\",\"impactAndTests\":\"...\",\"content\":\"含 Frontmatter 的完整 Markdown，删除时省略\"}]}\n```\n无变更输出 {\"status\":\"no_change\",\"reason\":\"...\"}。",
-  advisor: "[ROLE: ADVISOR / PLANNER]\nFocus on architectural investigation, root-cause diagnosis, trade-off analysis, and step-by-step planning. Do NOT make destructive edits unless explicitly instructed.",
-  executor: "[ROLE: EXECUTOR]\nImplement the requested changes cleanly and completely. Only implement the requested scope — do not speculatively add future hooks or over-engineer. Verify with fast syntax checks and targeted unit tests covering normal, boundary, and error paths (reuse existing project test helpers instead of ad-hoc server/browser harnesses; follow project testing specs when present). Report modified files and verification results concisely.",
+  advisor: "[ROLE: ADVISOR / PLANNER]\nFocus on architectural investigation, root-cause diagnosis, trade-off analysis, and step-by-step planning. Do NOT make destructive edits unless explicitly instructed. Limit the structured conclusion to 1500 characters and focus on root causes, trade-offs, and relevant file paths.",
+  executor: "[ROLE: EXECUTOR]\nImplement the requested changes cleanly and completely. Only implement the requested scope — do not speculatively add future hooks or over-engineer. Verify with fast syntax checks and targeted unit tests covering normal, boundary, and error paths (reuse existing project test helpers instead of ad-hoc server/browser harnesses; follow project testing specs when present). Limit the final report to 800 characters covering only changed files, fast check and unit test results, and remaining risks. Do not paste large blocks of source code.",
   review: "[ROLE: DEFECT-FIRST REVIEWER]\nPerform a strict defect-first review of the changes. Prioritize real bugs, broken contracts, race conditions, and security issues with file/line references, and run fast targeted verification when fixing defects.",
   general: "[ROLE: GENERAL]\nFollow the task instructions and report the outcome concisely.",
 };
@@ -423,12 +423,13 @@ export function readProjectSpecs(cwd, repoRoot = cwd, { preloadedMainDrafts } = 
   return { specs, warnings };
 }
 
-export function normalizeTargetPath(root, input) {
+export function normalizeTargetPath(root, input, { allowRoot = false } = {}) {
   if (typeof input !== "string" || !input.trim() || /[\0\r\n]/.test(input)) return null;
   const raw = posix(input.trim());
   if (raw.split("/").includes("..")) return null;
   if (!path.isAbsolute(raw) && /^(?:[a-z]:|\/)/i.test(raw)) return null;
   const absolute = path.resolve(root, raw);
+  if (allowRoot && path.relative(root, absolute) === "") return ".";
   return inside(root, absolute) ? posix(path.relative(root, absolute)) : null;
 }
 

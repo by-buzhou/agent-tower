@@ -1,6 +1,6 @@
 {
   "name": "agent-tower",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
