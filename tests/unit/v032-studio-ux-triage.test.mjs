@@ -12,6 +12,7 @@ const read = (...parts) => fs.readFileSync(path.join(studioDir, ...parts), "utf8
 const toasts = [];
 const rpcLog = [];
 let rpcHandler = () => ({ result: {} });
+let getHandler = () => ({});
 
 function memberBlockHtml(html, className, nextClass = "") {
   const start = html.indexOf(`<div class="${className}"`);
@@ -26,6 +27,7 @@ function dataKey(name) {
 }
 function makeEl(id = "") {
   const classes = new Set();
+  const events = new EventTarget();
   const el = {
     id, _innerHTML: "", textContent: "", hidden: false, disabled: false, title: "", attrs: {}, dataset: {}, children: [],
     value: "", placeholder: "", checked: false, className: "", style: {}, parentNode: null, scrollTop: 0,
@@ -101,6 +103,8 @@ function makeEl(id = "") {
       this.parentNode = null;
     },
     contains: () => false,
+    addEventListener: events.addEventListener.bind(events),
+    dispatchEvent: events.dispatchEvent.bind(events),
     focus() {},
     select() {},
   };
@@ -119,6 +123,7 @@ globalThis.localStorage = { getItem: (k) => store.get(`ls:${k}`) ?? null, setIte
 globalThis.requestAnimationFrame = () => 0;
 globalThis.CSS ??= { escape: (s) => String(s) };
 globalThis.document = {
+  addEventListener() {},
   activeElement: null,
   documentElement: { dataset: {} },
   getElementById: byId,
@@ -127,10 +132,15 @@ globalThis.document = {
   createElement: () => makeEl(),
 };
 globalThis.window = {
+  addEventListener() {},
   location: globalThis.location,
   sidecar: {
     conversationId: ROOT,
-    fetch: async (_url, init) => {
+    fetch: async (url, init) => {
+      if (init.method === "GET") {
+        const data = await getHandler(url);
+        return { ok: true, json: async () => data };
+      }
       const { method, params } = JSON.parse(init.body);
       rpcLog.push({ method, params });
       const data = await rpcHandler(method, params);
@@ -148,6 +158,8 @@ const members = await mod("members-view.js");
 const board = await mod("board-view.js");
 const worktrees = await mod("worktree-view.js");
 const nav = await mod("nav.js");
+const events = await mod("events.js");
+const modals = await mod("modals.js");
 const { state } = S;
 
 function seedThread(patch = {}) {
@@ -182,6 +194,8 @@ function resetFixture() {
   state.drawerLastThreadId = "";
   state.worktrees = [];
   state.boardMessages = [];
+  state.boardSig = "";
+  state.connMode = "poll";
   state.selectedThreadId = "t1";
   state.manualTarget = true;
   state.activeView = "board";
@@ -200,11 +214,117 @@ function resetFixture() {
   rpcLog.length = 0;
   toasts.length = 0;
   rpcHandler = () => ({ result: {} });
+  getHandler = () => ({});
+  delete window.sidecar.agent;
+  document.activeElement = null;
   byId("comp-prompt-input").value = "继续修正边界条件";
   byId("chk-fresh-context").checked = false;
   byId("comp-ephemeral-chk").checked = false;
 }
 const lastSend = () => rpcLog.filter((r) => r.method === "sendToThread").at(-1)?.params;
+
+test("C04 手动续聊、焦点、草稿和新建态都保护当前发送目标", () => {
+  resetFixture();
+  const idle = seedThread({ status: "completed", queue: [] });
+  const busy = seedThread({ id: "t2", activeRunId: "busy-run" });
+  const input = byId("comp-prompt-input");
+  input.value = "";
+  composer.focusThreadInComposer(idle.id);
+  stream.ingestStreamPayload({ type: "thread_updated", thread: { id: busy.id, status: "running" } });
+  assert.equal(state.selectedThreadId, idle.id);
+
+  state.manualTarget = false;
+  document.activeElement = input;
+  S.syncActiveTargetThread();
+  assert.equal(state.selectedThreadId, idle.id);
+  document.activeElement = null;
+  input.value = "尚未发送";
+  S.syncActiveTargetThread();
+  assert.equal(state.selectedThreadId, idle.id);
+
+  events.bindGlobalEvents();
+  input.dispatchEvent(new Event("input"));
+  assert.equal(state.manualTarget, true);
+  state.manualTarget = false;
+  state.selectedThreadId = "";
+  input.dispatchEvent(new Event("input"));
+  S.syncActiveTargetThread();
+  assert.equal(state.manualTarget, false);
+  assert.equal(state.selectedThreadId, "");
+  input.value = "";
+  S.syncActiveTargetThread();
+  assert.equal(state.selectedThreadId, busy.id);
+});
+
+test("C04 本地删除或归档、远端归档均释放当前发送目标的手动锁", async () => {
+  for (const action of ["delete", "archive", "stream"]) {
+    resetFixture();
+    const idle = seedThread({ status: "completed", queue: [], updatedAt: 100 });
+    const busy = seedThread({ id: "t2", activeRunId: "busy-run", updatedAt: 200 });
+    byId("comp-prompt-input").value = "";
+    rpcHandler = () => ({ result: { deletedIds: [idle.id] } });
+
+    if (action === "delete") {
+      state.pendingConfirms.set(`del:${idle.id}`, Date.now() + 1000);
+      await members.handleDeleteThread(idle.id);
+    } else if (action === "archive") {
+      state.pendingConfirms.set("archive-idle", Date.now() + 1000);
+      await members.handleArchiveIdleMembers();
+    } else {
+      stream.ingestStreamPayload({ type: "thread_archived", threadId: idle.id });
+    }
+    assert.equal(state.threadsMap.has(idle.id), false, action);
+    assert.equal(state.selectedThreadId, busy.id, action);
+    assert.equal(state.manualTarget, false, action);
+  }
+});
+
+test("C04 续聊、重试和新建代派只投递宿主票据，保留真实线程状态", async () => {
+  resetFixture();
+  const thread = seedThread({
+    status: "failed", error: "旧失败", queue: [], provider: "antigravity", isNativeHost: true, isSwarmMember: true,
+  });
+  const sent = [];
+  window.sidecar.agent = { sendMessage: async (text, root) => {
+    assert.equal(thread.status, "failed");
+    assert.equal(thread.startedAt, 111);
+    assert.equal(thread.error, "旧失败");
+    sent.push([text, root]);
+  } };
+  const hostAction = { tool: "post_message", hostPrompt: "@执行甲 继续修正" };
+  rpcHandler = (method) => {
+    if (method === "sendToThread") {
+      assert.equal(thread.status, "running");
+      thread.items.push(N.normalizeTurnItem({ id: "stream-during-send", type: "assistant_message", text: "并发到达的消息" }));
+      return { result: { hostActions: [hostAction] } };
+    }
+    if (method === "retryRun") return { result: { code: "HOST_DISPATCH_REQUIRED", hostAction } };
+    return { result: { code: "HOST_DISPATCH_REQUIRED", hostActions: [hostAction], threadId: "no-local-thread" } };
+  };
+  await composer.handleComposerSubmit("auto");
+  assert.equal(lastSend()?.threadId, thread.id);
+  assert.deepEqual(thread.items.map((item) => item.id), ["initial", "stream-during-send"]);
+
+  await modals.executeRetry(thread.id, { provider: "codex", model: "override", effort: "high" });
+  assert.equal(rpcLog.at(-1).method, "retryRun");
+  assert.equal(thread.provider, "antigravity");
+
+  state.selectedThreadId = "";
+  byId("comp-prompt-input").value = "新开原生成员";
+  await composer.handleComposerSubmit("auto");
+  assert.equal(rpcLog.at(-1).method, "launchThread");
+  assert.equal(state.threadsMap.has("no-local-thread"), false);
+  assert.equal(state.selectedThreadId, "");
+  assert.deepEqual(sent, Array.from({ length: 3 }, () => [hostAction.hostPrompt, ROOT]));
+  assert.ok(toasts.every((toast) => toast.kind === "info"));
+
+  byId("comp-prompt-input").value = "保留失败草稿";
+  rpcHandler = () => ({ result: { code: "HOST_DISPATCH_REQUIRED" } });
+  await composer.handleComposerSubmit("auto");
+  assert.equal(byId("comp-prompt-input").value, "保留失败草稿");
+  assert.equal(toasts.at(-1).kind, "error");
+  assert.equal(sent.length, 3);
+});
 
 test("v0.3.3 五 Tab（含全局配置）、23 模块与 graph 视图安全回落 board", () => {
   const html = read("index.html");
@@ -528,6 +648,84 @@ test("流式本轮与累计 Token 解耦，final 兜底只看当前 run，历史
   assert.ok(state.threadsMap.get(thread.id).items.some((item) => item.id === "ancient"));
 });
 
+test("C05 重试延续原工单，成功时只保留本次错误，完结预览保留结论", () => {
+  resetFixture();
+  const thread = seedThread({
+    status: "failed", activeRunId: "r1",
+    recentRuns: [{ id: "r1", status: "failed", inputIntent: "delegate", error: "529" }],
+    items: [
+      { id: "original", type: "user_message", runId: "r1", inputIntent: "delegate", text: "审查变更" },
+      { id: "old-error", type: "error", runId: "r1", error: "529" },
+    ],
+  });
+  assert.equal(thread.orderCount, 1);
+  stream.ingestStreamPayload({ type: "run_started", threadId: thread.id, runId: "r2", inputIntent: "retry", userMessage: "再次执行" });
+  assert.equal(thread.orderCount, 1);
+  const retryItems = [
+    { id: "retry-result", type: "assistant_message", runId: "r2", text: "重试结论" },
+    { id: "cleanup-tool", type: "tool_call", runId: "r2", title: "cleanup", status: "completed" },
+  ];
+  thread.items.push(...retryItems.map((item) => N.normalizeTurnItem(item)));
+  members.renderMembersView();
+  const rows = byId("members-roster-list");
+  const preview = () => rows.querySelector(".member-preview-line").innerHTML;
+  assert.match(preview(), /🛠 cleanup/);
+  assert.doesNotMatch(preview(), /529/);
+
+  stream.ingestStreamPayload({ type: "run_completed", threadId: thread.id, runId: "r2", status: "completed" });
+  const orders = N.groupThreadWorkOrders(thread);
+  assert.equal(orders.length, 1);
+  assert.deepEqual(orders[0].runIds, ["r1", "r2"]);
+  assert.equal(orders[0].promptItem.id, "original");
+  assert.deepEqual(orders[0].errorItems, []);
+  members.renderMembersView();
+  assert.match(preview(), /重试结论/);
+  assert.doesNotMatch(preview(), /cleanup|529/);
+  assert.equal(N.normalizeThread({ id: "snapshot", recentRuns: thread.recentRuns }).orderCount, 1);
+
+  thread.items.push(N.normalizeTurnItem({ id: "current-error", type: "error", runId: "r2", error: "本轮错误" }));
+  assert.deepEqual(N.groupThreadWorkOrders(thread)[0].errorItems.map((item) => item.id), ["current-error"]);
+  thread.status = "failed";
+  assert.deepEqual(N.groupThreadWorkOrders(thread)[0].errorItems.map((item) => item.id), ["old-error", "current-error"]);
+});
+
+test("C05 原生黑板快照保留外部帖，SSE 在途拉取后补拉最新完结结果", async () => {
+  resetFixture();
+  const thread = seedThread();
+  const native = seedThread({ id: "native", isNativeHost: true, isSwarmMember: true });
+  const externalPost = N.normalizeBoardMessage({ source: "orchestrator-result", threadId: thread.id, text: "已有结论" });
+  state.boardMessages = [N.normalizeBoardMessage({ text: "原生旧帖" }), externalPost];
+  state.boardSig = "旧签名";
+  const snapshot = (messages) => stream.ingestStreamPayload({ type: "swarm_snapshot", swarm: { rootConversationId: ROOT, messages } });
+  snapshot([{ text: "原生新帖" }]);
+  assert.deepEqual(state.boardMessages.map((post) => post.text), ["原生新帖", "已有结论"]);
+  assert.equal(state.boardSig, "");
+  snapshot([]);
+  assert.deepEqual(state.boardMessages, [externalPost]);
+
+  const requests = [];
+  let resolveStarted;
+  getHandler = (url) => {
+    requests.push(url);
+    if (requests.length === 1) return new Promise((resolve) => { resolveStarted = resolve; });
+    return { boardMessages: [{ ...externalPost, text: "正式新结论" }], boardSig: "新签名" };
+  };
+  state.connMode = "sse";
+  stream.ingestStreamPayload({ type: "run_started", threadId: native.id, runId: "native-run" });
+  assert.deepEqual(requests, []);
+  stream.ingestStreamPayload({ type: "run_started", threadId: thread.id, runId: "external-run" });
+  assert.equal(requests.length, 1);
+  assert.match(requests[0], /^api\/events\?/);
+  assert.equal(new URLSearchParams(requests[0].split("?")[1]).get("conversationId"), ROOT);
+  stream.ingestStreamPayload({ type: "run_completed", threadId: thread.id, runId: "external-run", status: "completed" });
+  assert.equal(requests.length, 1);
+  resolveStarted({ boardMessages: [{ ...externalPost, text: "正在执行任务…" }] });
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 2);
+  assert.equal(state.boardMessages[0].text, "正式新结论");
+  assert.equal(state.boardSig, "新签名");
+});
+
 test("看板复用卡第三单：在途与完结帖数一致，无派单/占位重复且序号连续", () => {
   resetFixture();
   const thread = seedThread({
@@ -554,7 +752,15 @@ test("看板复用卡第三单：在途与完结帖数一致，无派单/占位�
 
   thread.status = "completed";
   thread.currentRun.status = "completed";
-  state.boardMessages[state.boardMessages.length - 1] = backendPost("r3", "orchestrator-result", "第3单结论", 310);
+  for (const withPlaceholder of [true, false]) {
+    if (!withPlaceholder) state.boardMessages.pop();
+    const pending = board.buildBoardPosts([thread]);
+    assert.equal(pending.length, 6);
+    assert.equal(pending.filter((post) => post.bodyText === "第3单结论").length, 1);
+    assert.equal(pending.at(-1).postId, running.at(-1).postId);
+    assert.ok(!pending.some((post) => post.bodyText === "正在执行任务…"));
+  }
+  state.boardMessages.push(backendPost("r3", "orchestrator-result", "第3单结论", 310));
   const completed = board.buildBoardPosts([thread]);
   assert.equal(completed.length, running.length);
   assert.deepEqual(completed.map((post) => post.seq), running.map((post) => post.seq));
@@ -579,6 +785,11 @@ test("看板复用卡第三单：在途与完结帖数一致，无派单/占位�
   assert.equal(followRunning.filter((post) => post.bodyText === "第3单追问").length, 1);
   assert.ok(!followRunning.some((post) => post.bodyText === "正在执行任务…"));
   assert.equal(followRunning.at(-1).bodyText, "第3单追问流式回复");
+
+  thread.status = "completed";
+  thread.currentRun.status = "completed";
+  const followSettled = board.buildBoardPosts([thread]);
+  assert.deepEqual(followSettled.map((post) => post.bodyText), followRunning.map((post) => post.bodyText));
 });
 
 test("主对话派单消息补齐：原生 Swarm 子成员关联看板指令与结论、run.prompt 截断兜底、流式复用 ID 结论外显与看板筛选双向保留", () => {

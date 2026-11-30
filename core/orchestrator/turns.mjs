@@ -112,6 +112,17 @@ export function createTurnsModule(ctx) {
     return Object.hasOwn(presets, presetKey);
   }
 
+  /** Only an explicit retry overrides the default follow-up / steer / queue intent. */
+  function continuationIntent(params) {
+    return params?.inputIntent === "retry" ? "retry" : "";
+  }
+
+  function isNativeSwarmMemberThread(thread) {
+    return Boolean(thread?.isNativeHost && (thread.isSwarmMember || thread.meta?.isSwarmMember) &&
+      String(thread.role || "").toLowerCase() !== "commander" &&
+      String(thread.meta?.memberName || thread.memberName || "").toLowerCase() !== "coordinator");
+  }
+
   async function resolveContinuationTarget(thread, params) {
     const root = ctx.scopePolicy.threadPolicyRoot(thread);
     const policy = ctx.scopePolicy.readConversationPolicy(root);
@@ -204,6 +215,7 @@ export function createTurnsModule(ctx) {
       specIds, targetPaths, planPath, readPaths, reviewSpec, snapshotMs,
       allowDisabledPreset = false,
       _manualCurationBypass = false,
+      taskId = "",
     } = {}
   ) {
     let thread = ctx.db.getThread(threadId, { includeQueue: false });
@@ -310,7 +322,7 @@ export function createTurnsModule(ctx) {
       interactionMode: thread.interactionMode,
       prompt: String(message || "").trim(),
       inputIntent,
-      meta: { ...routing, ...specSelection({ specIds, targetPaths, planPath }), ...ctx.dispatch.readPathsSelection({ readPaths }), ...(reviewSpec ? { reviewSpec } : {}), ...(typeof snapshotMs === "number" && Number.isFinite(snapshotMs) ? { snapshotMs } : {}), ...(allowDisabledPreset && routing.temporaryOverride ? { temporaryOverride: true } : {}), ...(_manualCurationBypass ? { triggerSource: "manual" } : {}) },
+      meta: { ...routing, ...specSelection({ specIds, targetPaths, planPath }), ...ctx.dispatch.readPathsSelection({ readPaths }), ...(reviewSpec ? { reviewSpec } : {}), ...(typeof snapshotMs === "number" && Number.isFinite(snapshotMs) ? { snapshotMs } : {}), ...(allowDisabledPreset && routing.temporaryOverride ? { temporaryOverride: true } : {}), ...(_manualCurationBypass ? { triggerSource: "manual" } : {}), ...(taskId ? { taskId: String(taskId) } : {}) },
       cwd: thread.worktreePath || thread.cwd,
     });
 
@@ -364,8 +376,8 @@ export function createTurnsModule(ctx) {
       permissionMode: resolved.permissionMode,
       interactionMode: resolved.interactionMode,
       prompt: text,
-      inputIntent: "queue",
-      meta: { ...resolved.routing, ...specSelection(params), ...ctx.dispatch.readPathsSelection(params), ...(params.reviewSpec ? { reviewSpec: params.reviewSpec } : {}), ...(typeof params.snapshotMs === "number" && Number.isFinite(params.snapshotMs) ? { snapshotMs: params.snapshotMs } : {}), freshContext: Boolean(params.freshContext), executionIntent: resolved.routing?.executionIntent || params.executionIntent, ...(hasExplicitRoute(params) ? { nextPresetKey: resolved.nextPresetKey } : {}), ...(followThreadPreset ? { followThreadPreset: true } : {}), ...(resolved.routing?.temporaryOverride ? { temporaryOverride: true } : {}) },
+      inputIntent: continuationIntent(params) || "queue",
+      meta: { ...(params.taskId ? { taskId: String(params.taskId) } : {}), ...resolved.routing, ...specSelection(params), ...ctx.dispatch.readPathsSelection(params), ...(params.reviewSpec ? { reviewSpec: params.reviewSpec } : {}), ...(typeof params.snapshotMs === "number" && Number.isFinite(params.snapshotMs) ? { snapshotMs: params.snapshotMs } : {}), freshContext: Boolean(params.freshContext), executionIntent: resolved.routing?.executionIntent || params.executionIntent, ...(hasExplicitRoute(params) ? { nextPresetKey: resolved.nextPresetKey } : {}), ...(followThreadPreset ? { followThreadPreset: true } : {}), ...(resolved.routing?.temporaryOverride ? { temporaryOverride: true } : {}) },
       cwd: thread.worktreePath || thread.cwd,
     });
     const queue = ctx.db.listQueuedRuns(thread.id);
@@ -396,6 +408,16 @@ export function createTurnsModule(ctx) {
 
     const targetBypass = ctx.scopePolicy.dispatchBypass(params, thread);
     if (targetBypass) return targetBypass;
+    if (isNativeSwarmMemberThread(thread)) {
+      // agentapi send-message straight into a member conversation leaves a managed turn that never settles; @mention it instead.
+      const memberHandoff = ctx.dispatch.createNativeHostHandoff({
+        params: { ...params, existingSwarmMember: true, memberName: String(thread.meta?.memberName || thread.memberName || "").trim(),
+          presetKey: params.presetKey || thread.presetKey || "", conversationId: thread.hostConversationId || thread.meta?.hostConversationId || "" },
+        resolved: { provider: "antigravity", model: thread.model, effort: thread.effort, role: thread.role, routing: {} },
+        rootConversationId: ctx.scopePolicy.threadPolicyRoot(thread), role: thread.role, brief: text,
+        cwd: thread.worktreePath || thread.cwd, repoRoot: thread.meta?.projectRoot || thread.workspace });
+      if (memberHandoff) return memberHandoff;
+    }
     const selection = await resolveContinuationTarget(thread, params);
     if (!thread.isNativeHost) {
       const nativeHandoff = ctx.dispatch.createNativeHostHandoff({ params, resolved: selection,
@@ -515,6 +537,8 @@ export function createTurnsModule(ctx) {
           reviewSpec: params.reviewSpec,
           snapshotMs: params.snapshotMs,
           allowDisabledPreset: params.allowDisabledPreset === true,
+          ...(continuationIntent(params) ? { inputIntent: continuationIntent(params) } : {}),
+          ...(params.taskId ? { taskId: String(params.taskId) } : {}),
         },
       };
       activeEntry.steeringRestartPending = pendingRestart;
@@ -536,7 +560,8 @@ export function createTurnsModule(ctx) {
     // Case 2: Thread is idle / completed / failed / interrupted — start follow-up run immediately
     const launched = await executeFollowUpTurn(thread.id, {
       message: text,
-      inputIntent: mode === "steer" ? "steer" : "follow_up",
+      inputIntent: continuationIntent(params) || (mode === "steer" ? "steer" : "follow_up"),
+      ...(params.taskId ? { taskId: String(params.taskId) } : {}),
       synchronous: Boolean(params.wait),
       freshContext: Boolean(params.freshContext),
       presetKey: params.presetKey, target: params.target, modelSelection: params.modelSelection,
@@ -880,7 +905,9 @@ export function createTurnsModule(ctx) {
       reviewSpec = await ctx.review.snapshotReview({ ...priorReview, customPrompt: params.prompt ?? priorReview.customPrompt }, thread.worktreePath || thread.cwd);
       snapshotMs = Math.max(0, Date.now() - snapshotStartedAt);
     }
+    const taskId = params.taskId ?? sourceRun?.meta?.taskId ?? thread.taskId;
     return sendToThread({ ...route, threadId: thread.id, message: promptToRetry, mode: "restart", wait: params.wait,
+      inputIntent: "retry", ...(taskId ? { taskId } : {}),
       freshContext: Boolean(params.freshContext), executionIntent: route.executionIntent,
       specIds: params.specIds ?? sourceRun?.meta?.specIds, targetPaths: params.targetPaths ?? sourceRun?.meta?.targetPaths,
       planPath: params.planPath ?? sourceRun?.meta?.planPath,

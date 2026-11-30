@@ -13,6 +13,8 @@ import {
   resolveAgyBinary,
 } from "./proc-utils.mjs";
 
+const ACP_REFUSAL_STOP_REASONS = new Set(["refusal", "error", "failed"]);
+
 /**
  * Managed `agy acp` modes. Only always-proceed (and legacy full-access / yolo / danger-full-access) may pass
  * `--dangerously-skip-permissions`; legacy `auto` is safely mapped to accept-edits without skipping approvals.
@@ -416,6 +418,19 @@ export function runAgyTurn({
 
       const stopReason = promptRes?.stopReason || "end_turn";
       const isCancelled = cancelRequested || stopReason === "cancelled";
+
+      if (!isCancelled && ACP_REFUSAL_STOP_REASONS.has(String(stopReason).toLowerCase())) {
+        const failure = {
+          error: `Antigravity ACP 回合被拒绝或失败终止（stopReason: ${stopReason}）。`,
+          code: "ACP_TURN_REFUSED", category: "provider_error", isRetryable: false,
+        };
+        emit({ type: "error", message: failure.error, ...failure });
+        return {
+          status: "failed", stopReason, effectiveModel,
+          nativeSessionId: ephemeral ? undefined : boundSessionId,
+          assistantText, reasoningText, usage, ...failure,
+        };
+      }
 
       return {
         status: isCancelled ? "interrupted" : "completed",

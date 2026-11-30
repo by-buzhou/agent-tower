@@ -979,8 +979,13 @@ export function recomputeScopedStats() {
 export function syncActiveTargetThread() {
   const scoped = getScopedThreads();
   const current = scoped.find(t => t.id === state.selectedThreadId);
+  if (!state.selectedThreadId || current) {
+    if (state.manualTarget) return;
+    const doc = globalThis.document;
+    const input = doc?.getElementById?.('comp-prompt-input');
+    if (input && (input === doc?.activeElement || (typeof input.value === 'string' && input.value.trim()))) return;
+  }
   const top = scoped[0];
-  if (state.manualTarget && (!state.selectedThreadId || (current && memberPriority(current) <= 2))) return;
   const next = top && memberPriority(top) <= 2 ? top : current || top;
   if (current && current === next) return;
   state.manualTarget = false;

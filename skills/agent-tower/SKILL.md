@@ -3,7 +3,7 @@ name: agent-tower
 description: 在AgentTower中调度外部Agent、代码终审与隔离工作树并发开发。常驻规则 rules/AGENTS.md 已生效时免读，仅在无常驻规则环境或核对细节时查阅。
 ---
 
-# AgentTower v0.3.7
+# AgentTower v0.3.7.1
 
 通过 `agent-tower_orchestrator` 工具组工作，需展示进度时附入口：[AgentTower](sidecar://agent-tower/studio/)
 

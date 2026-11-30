@@ -7,7 +7,7 @@ import { escapeHtml, formatCompactNumber, formatExactNumber } from './format.js'
 import { setText } from './dom-guards.js';
 import { MEMBER_GROUPS, ORCHESTRATION_MODE_META, STATUS_LABELS, activeGroupMembers, applyThreadToComposerConfig, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, getEffectiveConversationId, getEffectiveCwd, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isModeStageEnabled, isProjectEnabled, isStatusActive, modeRosterSummary, normalizeModeId, normalizeProjectConfig, normalizeStatus, orchestrationModeMeta, recomputeScopedStats, state } from './state.js';
 import { scheduleRender } from './render.js';
-import { describeRpcError, isEmbeddedHost, rpcCall, showToast } from './net.js';
+import { describeRpcError, isEmbeddedHost, relayHostActions, requiresHostDispatch, rpcCall, showToast } from './net.js';
 import { normalizeQueueItem, normalizeThread, normalizeTurnItem, presetDispatchRoute, shortMemberName, threadCancelCapability } from './normalize.js';
 import { cancelButtonLabel, formatEffortDisplay, formatModelDisplay, formatProviderBadge, renderRuntimeRequestCard } from './widgets.js';
 import { syncComposerSelects } from './options.js';
@@ -269,17 +269,19 @@ export async function handleComposerSubmit(mode = 'auto') {
   const steerPermissionFields = mode === 'steer' && activeThread && permissionMode === activePermissionMode ? {} : permissionFields;
   let snapshot = null;
   const restoreDraft = () => {
-    if (inputEl && !inputEl.value) inputEl.value = text;
+    if (epoch === state.conversationEpoch && inputEl && !inputEl.value) inputEl.value = text;
   };
   // 乐观更新回滚：派发被闸门拦截或请求失败时恢复成员时间线 / 队列 / 状态
   const rollback = () => {
     if (!snapshot) return;
     const t = state.threadsMap.get(snapshot.id);
     if (t) {
-      t.items = snapshot.items;
-      t.queue = snapshot.queue;
-      t.status = snapshot.status;
-      t.startedAt = snapshot.startedAt;
+      if (snapshot.optimisticItemId) t.items = t.items.filter((item) => item.id !== snapshot.optimisticItemId);
+      if (snapshot.optimisticQueueId) t.queue = t.queue.filter((item) => item.id !== snapshot.optimisticQueueId);
+      if (snapshot.optimisticItemId && t.status === 'running' && t.startedAt === snapshot.optimisticStartedAt) {
+        t.status = snapshot.status;
+        t.startedAt = snapshot.startedAt;
+      }
     }
     snapshot = null;
     recomputeScopedStats();
@@ -310,6 +312,10 @@ export async function handleComposerSubmit(mode = 'auto') {
       if (res?.bypassed) {
         restoreDraft();
         showDispatchBypassedToast(res);
+        return;
+      }
+      if (requiresHostDispatch(res)) {
+        if (!(await relayHostActions(res))) restoreDraft();
         return;
       }
       const newTid = String(res?.threadId || res?.thread?.id || res?.id || '');
@@ -348,13 +354,13 @@ export async function handleComposerSubmit(mode = 'auto') {
 
     snapshot = {
       id: activeThread.id,
-      items: [...activeThread.items],
       queue: [...activeThread.queue],
       status: activeThread.status,
       startedAt: activeThread.startedAt,
     };
     if (mode === 'queue') {
-      activeThread.queue.push({ id: `q_local_${Date.now()}`, text, createdAt: Date.now() });
+      snapshot.optimisticQueueId = `q_local_${Date.now()}`;
+      activeThread.queue.push({ id: snapshot.optimisticQueueId, text, createdAt: Date.now() });
     } else {
       snapshot.optimisticItemId = `u_${Date.now()}`;
       activeThread.items.push(
@@ -367,7 +373,7 @@ export async function handleComposerSubmit(mode = 'auto') {
         })
       );
       activeThread.status = 'running';
-      activeThread.startedAt = Date.now();
+      snapshot.optimisticStartedAt = activeThread.startedAt = Date.now();
       state.boardNeedsAutoScroll = true;
     }
     recomputeScopedStats();
@@ -398,6 +404,11 @@ export async function handleComposerSubmit(mode = 'auto') {
       rollback();
       restoreDraft();
       showDispatchBypassedToast(sendRes);
+      return;
+    }
+    if (requiresHostDispatch(sendRes)) {
+      rollback();
+      if (!(await relayHostActions(sendRes))) restoreDraft();
       return;
     }
 

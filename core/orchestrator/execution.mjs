@@ -15,6 +15,8 @@ import {
   shouldHideExternalSession,
 } from "./helpers.mjs";
 
+const MESSAGE_SEGMENT_BREAK_EVENTS = new Set(["tool_call", "command_execution", "file_change", "todo_list"]);
+
 export function createExecutionModule(ctx) {
   const builtInRunTurn = ctx.engineManager.runTurn;
   function launchTurn({ sessionPrompt, ...options }) {
@@ -123,6 +125,8 @@ export function createExecutionModule(ctx) {
     const reasoningItemId = `item_think_${attemptKey}`;
     const messageItemId = `item_msg_${attemptKey}`;
     const todoItemId = `item_todo_${attemptKey}`;
+    // Un-keyed streamed text is split into segments around process events so a post-tool report gets a fresh ordinal.
+    const messageSegment = { seg: 0, wrote: false };
 
     const blocked = ctx.scopePolicy.dispatchBypass({ threadId, _manualCurationBypass: run?.meta?.triggerSource === "manual" }, thread);
     if (blocked) {
@@ -177,7 +181,7 @@ export function createExecutionModule(ctx) {
         ownerPid: process.pid,
         ownerStartedAt: OWNER_STARTED_AT,
         title: updatedThread.title || "",
-        taskId: updatedThread.taskId || "",
+        taskId: run.meta?.taskId || updatedThread.taskId || "",
         usageReported: Boolean(run.meta?.usageReported),
         preparationStage: "preparing",
         timings: { ...(run.meta?.timings || {}), ...initialTimings },
@@ -320,6 +324,7 @@ export function createExecutionModule(ctx) {
             timings: timingsChanged ? { ...runEntry.timings } : undefined,
             reasoningItemId,
             messageItemId,
+            messageSegment,
             todoItemId,
             ephemeral: effectiveEphemeral || nativeReview,
           });
@@ -411,6 +416,11 @@ export function createExecutionModule(ctx) {
     if (["tool_call", "command_execution", "file_change"].includes(evt.type)) {
       ctx.db.upsertThread({ id: threadId, updatedAt: Date.now() });
     }
+    const segment = itemIds.messageSegment;
+    if (segment?.wrote && MESSAGE_SEGMENT_BREAK_EVENTS.has(evt.type)) {
+      segment.seg += 1;
+      segment.wrote = false;
+    }
 
     if (evt.type === 'assistant_delta') evt = { ...evt, type: 'message_delta' };
     switch (evt.type) {
@@ -499,7 +509,11 @@ export function createExecutionModule(ctx) {
       case "message_delta": {
         const delta = evt.delta ?? evt.text ?? "";
         if (!delta) break;
-        const mItemId = evt.itemId ? `item_msg_${itemIds.attemptKey}_${evt.itemId}` : itemIds.messageItemId;
+        let mItemId = evt.itemId ? `item_msg_${itemIds.attemptKey}_${evt.itemId}` : itemIds.messageItemId;
+        if (!evt.itemId && segment) {
+          if (segment.seg > 0) mItemId = `${itemIds.messageItemId}_s${segment.seg}`;
+          segment.wrote = true;
+        }
         ctx.db.appendTurnItemDelta(mItemId, {
           threadId,
           runId,

@@ -273,6 +273,34 @@ export async function relayToHostConversation(text) {
   return (await copyPlainText(message)) ? 'copied' : 'failed';
 }
 
+export function requiresHostDispatch(res) {
+  return res?.code === 'HOST_DISPATCH_REQUIRED' || (Array.isArray(res?.hostActions) && res.hostActions.length > 0);
+}
+
+export async function relayHostPrompt(promptText) {
+  const outcome = await relayToHostConversation(promptText);
+  if (outcome === 'sent') showToast('已发送至当前主对话自动代派原生成员', 'info');
+  else if (outcome === 'copied') showToast('已复制宿主原生代派指令，请粘贴到主对话执行', 'info');
+  else showToast('宿主原生代派指令发送失败，请在主对话手动执行代派', 'error');
+  return outcome;
+}
+
+export async function relayHostActionPrompts(res) {
+  const actions = Array.isArray(res?.hostActions) && res.hostActions.length
+    ? res.hostActions
+    : res?.hostAction ? [res.hostAction] : [];
+  const promptText = actions.map(a => a?.hostPrompt).filter(Boolean).join('\n\n');
+  if (!promptText.trim()) {
+    if (requiresHostDispatch(res)) showToast('宿主代派回执缺少投递指令', 'error');
+    return 0;
+  }
+  return (await relayHostPrompt(promptText)) === 'failed' ? 0 : actions.length;
+}
+
+export async function relayHostActions(res) {
+  return relayHostActionPrompts(res);
+}
+
 export function showToast(message, kind = 'info') {
   const box = document.getElementById('toast-container');
   if (!box) return;

@@ -761,7 +761,7 @@ export function normalizeThread(raw, existing = null) {
     currentRun,
     orderCount: Math.max(0, Number(raw.orderCount ?? existing?.orderCount ?? recentRuns.filter((run) =>
       !['queued', 'cancelled'].includes(String(run?.status)) &&
-      !['steer', 'steering_restart', 'follow_up', 'continue', 'chat'].includes(String(run?.inputIntent || run?.meta?.inputIntent || ''))
+      !WORK_ORDER_CONTINUE_INTENTS.has(workOrderRunIntent(run))
     ).length) || 0),
     cumulativeUsage,
     usageReported: Boolean(raw.usageReported ?? raw.currentRun?.usageReported ?? raw.meta?.usageReported ?? existing?.usageReported ?? (totalTokens > 0)),
@@ -818,7 +818,7 @@ export function normalizeThread(raw, existing = null) {
   };
 }
 
-const WORK_ORDER_CONTINUE_INTENTS = new Set(['steer', 'steering_restart', 'follow_up', 'continue', 'chat']);
+export const WORK_ORDER_CONTINUE_INTENTS = new Set(['steer', 'steering_restart', 'follow_up', 'continue', 'chat', 'retry']);
 const WORK_ORDER_PROCESS_TYPES = new Set(['reasoning', 'tool_call', 'command_execution', 'file_change', 'todo_list']);
 
 function workOrderRunIntent(run) {
@@ -1074,6 +1074,11 @@ export function groupThreadWorkOrders(thread) {
     order.startedAt ||= Number(order.promptItem?.createdAt || order.items[0]?.createdAt || latestRun?.startedAt || latestRun?.createdAt || 0);
     order.completedAt ||= latestRun?.completedAt ? Number(latestRun.completedAt) : null;
     if (!order.isCurrent) order.status = normalizeStatus(latestRun?.status || (order.errorItems.length ? 'failed' : order.items.some((item) => item.status === 'running') ? 'running' : 'completed'));
+    const latestStatus = order.isCurrent ? thread.status || latestRun?.status : order.status;
+    if (order.runs.length > 1 && normalizeStatus(latestStatus) !== 'failed') {
+      const latestRunId = String(latestRun?.id || latestRun?.runId || '');
+      order.errorItems = order.errorItems.filter((item) => item.runId === latestRunId);
+    }
     const currentUsage = order.isCurrent && thread.currentRun && order.runIds.includes(thread.currentRun.id)
       ? thread.currentRun.usage
       : order.isCurrent ? thread.usage : latestRun?.usage;

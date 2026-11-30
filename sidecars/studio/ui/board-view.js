@@ -94,23 +94,34 @@ export function buildBoardPosts(threads) {
   }
 
   const scopedMsgs = getScopedBoardMessages(threads);
-  const coveredThreadIds = new Set();
+  const matchedMessages = scopedMsgs.map((m) => ({
+    message: m,
+    thread: (m.threadId && (byId.get(m.threadId) || state.threadsMap.get(m.threadId))) ||
+      byNameLower.get(String(m.agent || '').toLowerCase()) || null,
+  }));
+  const coveredThreadIds = new Set(matchedMessages.map(({ thread }) => thread?.id));
   const emittedResultRuns = new Set();
   const activeOrderByThread = new Map();
+  const settledItemsByThread = new Map();
   for (const t of threads) {
-    if (isStatusActive(t.status)) {
-      const currentOrder = groupThreadWorkOrders(t).at(-1) || null;
-      if (currentOrder) activeOrderByThread.set(t.id, currentOrder);
+    const active = isStatusActive(t.status);
+    if (!coveredThreadIds.has(t.id) || (!active && (t.isSwarmMember || !t.items?.length))) continue;
+    const currentOrder = groupThreadWorkOrders(t).at(-1);
+    if (!currentOrder) continue;
+    if (active) {
+      activeOrderByThread.set(t.id, currentOrder);
+    } else {
+      const { items, runIds } = currentOrder;
+      const runId = runIds.at(-1);
+      if (runId && items.some((item) => item.type !== 'user_message' && item.runId === runId)) {
+        settledItemsByThread.set(t.id, { runId, items });
+      }
     }
   }
 
-  for (const m of scopedMsgs) {
-    const matchedThread =
-      (m.threadId && (byId.get(m.threadId) || state.threadsMap.get(m.threadId))) ||
-      byNameLower.get(String(m.agent || '').toLowerCase()) ||
-      null;
-    if (matchedThread) coveredThreadIds.add(matchedThread.id);
+  for (const { message: m, thread: matchedThread } of matchedMessages) {
     if (matchedThread && m.source === 'orchestrator-result' && String(m.text || '').trim() === '正在执行任务…') {
+      if (settledItemsByThread.get(matchedThread.id)?.runId === m.runId) continue;
       const activeOrder = activeOrderByThread.get(matchedThread.id);
       const liveRunId = String(matchedThread.activeRunId || matchedThread.currentRun?.id || activeOrder?.runs?.at(-1)?.id || activeOrder?.primaryRunId || '');
       const hasLiveActivity = Boolean(activeOrder && activeOrder.items.some((item) =>
@@ -166,18 +177,19 @@ export function buildBoardPosts(threads) {
   }
 
   for (const t of threads) {
-    // 原生 Swarm / 后端已汇总入 boardMessages 的成员不重复合成摘要帖，除非其拥有实时本地增量 items
-    const activeOrder = coveredThreadIds.has(t.id) && isStatusActive(t.status) ? activeOrderByThread.get(t.id) : null;
-    const items = activeOrder ? activeOrder.items : Array.isArray(t.items) ? t.items : [];
-    if (coveredThreadIds.has(t.id) && (t.isSwarmMember || items.length === 0)) {
-      continue;
-    }
+    const covered = coveredThreadIds.has(t.id);
+    const activeOrder = activeOrderByThread.get(t.id);
+    const settled = settledItemsByThread.get(t.id);
+    if (covered && t.isSwarmMember) continue;
+    if (covered && !isStatusActive(t.status) && (!settled || emittedResultRuns.has(`${t.id}:${settled.runId}`))) continue;
+    // 终态汇总抵达前，只补写最新回合的本地结论。
+    const items = activeOrder?.items || settled?.items || (Array.isArray(t.items) ? t.items : []);
     const parentThread = t.parentThreadId ? byId.get(t.parentThreadId) || state.threadsMap.get(t.parentThreadId) : null;
     const authorShort = shortMemberName(t);
     const parentShort = parentThread ? shortMemberName(parentThread) : '';
 
     if (items.length === 0) {
-      if (coveredThreadIds.has(t.id)) continue;
+      if (covered) continue;
       const fallbackBody = t.error
         ? `执行遇到问题：${t.error}`
         : t.summary || (isStatusActive(t.status) ? '正在初始化执行上下文...' : `状态：${STATUS_LABELS[t.status] || t.status}`);
@@ -201,8 +213,6 @@ export function buildBoardPosts(threads) {
       });
       continue;
     }
-
-    if (coveredThreadIds.has(t.id) && !isStatusActive(t.status)) continue;
 
     let curTurn = null;
     const flushTurn = () => {
@@ -265,6 +275,7 @@ export function buildBoardPosts(threads) {
     );
     const seenCoveredDispatch = new Set();
     items.forEach((item, idx) => {
+      if (settled && (item.type === 'user_message' || item.runId !== settled.runId)) return;
       if (item.type === 'user_message') {
         flushTurn();
         if (item.meta?.live !== true && item.runId && coveredDispatchRuns.has(item.runId) && !seenCoveredDispatch.has(item.runId)) {
@@ -298,7 +309,7 @@ export function buildBoardPosts(threads) {
         if (curTurn?.runId && item.runId && item.runId !== curTurn.runId) flushTurn();
         const turn = ensureTurn(item.createdAt, idx);
         turn.runId ||= item.runId;
-        if (item.status === 'running') turn.isRunning = true;
+        if (!settled && item.status === 'running') turn.isRunning = true;
         if (item.type === 'reasoning') {
           turn.reasoningItems.push(item);
         } else if (item.type === 'assistant_message') {

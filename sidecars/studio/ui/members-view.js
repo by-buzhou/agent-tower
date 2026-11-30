@@ -76,7 +76,10 @@ export async function handleArchiveIdleMembers() {
       for (const [reqId, req] of state.pendingRequests.entries()) {
         if (req.threadId === did) state.pendingRequests.delete(reqId);
       }
-      if (state.selectedThreadId === did) state.selectedThreadId = '';
+      if (state.selectedThreadId === did) {
+        state.selectedThreadId = '';
+        state.manualTarget = false;
+      }
       if (state.detailDrawerThreadId === did) closeMemberDrawer();
     }
     // state.boardMessages 原样保留：被归档分身的历史发言继续按 rootConversationId 归属当前看板
@@ -147,7 +150,10 @@ export async function handleDeleteThread(threadId, confirmKey) {
       for (const [reqId, req] of state.pendingRequests.entries()) {
         if (req.threadId === did) state.pendingRequests.delete(reqId);
       }
-      if (state.selectedThreadId === did) state.selectedThreadId = '';
+      if (state.selectedThreadId === did) {
+        state.selectedThreadId = '';
+        state.manualTarget = false;
+      }
       if (state.detailDrawerThreadId === did) closeMemberDrawer();
     }
     state.boardMessages = state.boardMessages.filter((m) => !deletedIds.has(String(m.threadId || '')));
@@ -490,7 +496,7 @@ function getThreadPreviewLine(t, orders = groupThreadWorkOrders(t)) {
   const entries = order.items || [];
   const lastToolIndex = entries.findLastIndex((item) => ['tool_call', 'command_execution', 'file_change'].includes(item.type));
   const lastTextIndex = entries.findLastIndex((item) => item.type === 'assistant_message' && String(item.text || '').trim());
-  if (!actionText && lastToolIndex > lastTextIndex) {
+  if (!actionText && isStatusActive(t.status) && lastToolIndex > lastTextIndex) {
     const tool = entries[lastToolIndex];
     actionText = `🛠 ${tool.command || tool.filePath || tool.title || '执行工具'}`;
   }

@@ -1653,7 +1653,9 @@ export function ingestNativeConversation({
         });
       }
 
-      for (const mem of swarmSnap.members) {
+      // Only the coordinator (root) watcher fans out to members; a member watcher must never re-spawn the root or its siblings.
+      const watchingRoot = convId.toLowerCase() === String(swarmSnap.rootConversationId || "").toLowerCase();
+      for (const mem of watchingRoot ? swarmSnap.members : []) {
         const memConvId = String(mem.conversation_id || "").trim();
         if (!memConvId) continue;
         const memKey = memConvId.toLowerCase();

@@ -7,7 +7,7 @@ import { escapeHtml } from './format.js';
 import { setText } from './dom-guards.js';
 import { EMPTY_MEMBER_FALLBACK, PRESET_ROUTE_FIELDS, activeGroupMembers, currentOrchestrationMode, fallbackGroupPreset, getEffectiveCwd, isModeStageEnabled, isPresetInActivePool, listDispatchablePresets, preferredGroupPreset, recomputeScopedStats, state } from './state.js';
 import { scheduleRender } from './render.js';
-import { describeRpcError, relayToHostConversation, rpcCall, showToast } from './net.js';
+import { describeRpcError, relayHostActionPrompts, relayHostPrompt, requiresHostDispatch, rpcCall, showToast } from './net.js';
 import { normalizeModelTokenLimit, normalizeProviderId, normalizeProvidersCatalog, normalizeThread, presetDispatchRoute } from './normalize.js';
 import { formatEffortDisplay, formatModelDisplay, formatProviderBadge, getRoleIcon } from './widgets.js';
 import { buildEffortOptionsHtml, buildModelOptionsHtml, buildPermissionOptionsHtml, buildProviderOptionsHtml, populateLinkedSelectTrio, syncComposerSelects } from './options.js';
@@ -88,25 +88,9 @@ function bindNativeHintRefresh(backdropId) {
   backdrop.addEventListener('click', refresh);
 }
 
-/**
- * 处理派发结果中的宿主原生代派票据 `hostActions`（`[{ handoffId, presetKey, label, role, nativeKind, tool, args, hostPrompt }]`）：
- * 宿主内经 `window.sidecar.agent.sendMessage` 投递至当前主对话，独立浏览器降级复制。返回已投递的票据数。
- */
+// 兼容旧模块调用方。经典 IIFE 拼装器支持函数声明导出。
 export async function relayHostActions(res) {
-  const actions = Array.isArray(res?.hostActions) ? res.hostActions : [];
-  if (!actions.length) return 0;
-  const promptText = actions.map(a => a?.hostPrompt).filter(Boolean).join('\n\n');
-  if (!promptText) return 0;
-  await relayHostPrompt(promptText);
-  return actions.length;
-}
-
-async function relayHostPrompt(promptText) {
-  const outcome = await relayToHostConversation(promptText);
-  if (outcome === 'sent') showToast('已发送至当前主对话自动代派原生成员', 'info');
-  else if (outcome === 'copied') showToast('已复制宿主原生代派指令，请粘贴到主对话执行', 'info');
-  else showToast('宿主原生代派指令发送失败，请在主对话手动调用原生 swarm 派遣', 'error');
-  return outcome;
+  return relayHostActionPrompts(res);
 }
 
 /** 兼容旧版 Daemon：抛出 AGY_SWARM_DISPATCH_REQUIRED 时提取其中的原生 swarm 指令同样代派；返回是否已处理。 */
@@ -1057,7 +1041,8 @@ export function openRetryModal(threadId) {
 
 export async function executeRetry(threadId, overrideCfg = null) {
   if (!ensureDispatchAllowedInteractive()) return;
-  if (!(await ensurePresetsReadyForDispatch())) return;
+  const epoch = state.conversationEpoch;
+  if (!(await ensurePresetsReadyForDispatch()) || epoch !== state.conversationEpoch) return;
   const t = state.threadsMap.get(threadId);
   if (!t) return;
   try {
@@ -1068,8 +1053,13 @@ export async function executeRetry(threadId, overrideCfg = null) {
       payload.effort = overrideCfg.effort;
     }
     const res = await rpcCall('retryRun', payload);
+    if (epoch !== state.conversationEpoch) return;
     if (res?.bypassed) {
       showDispatchBypassedToast(res);
+      return;
+    }
+    if (requiresHostDispatch(res)) {
+      await relayHostActions(res);
       return;
     }
     if (overrideCfg) {

@@ -5,7 +5,7 @@ import test from "node:test";
 import { buildClaudeArgs, resolveClaudePermissionMode, runClaudeTurn } from "../../core/engines/claude-code.mjs";
 import { resolveCodexSandboxAndApproval, runCodexTurn } from "../../core/engines/codex-driver.mjs";
 import { resolveKimiAcpMode, runKimiTurn } from "../../core/engines/kimi-acp.mjs";
-import { resolveAgyModeAndFlags } from "../../core/engines/agy-acp.mjs";
+import { resolveAgyModeAndFlags, runAgyTurn } from "../../core/engines/agy-acp.mjs";
 import { mapGenericModeFromPermission, normalizeGenericPermission, runGenericAcpTurn } from "../../core/engines/generic-acp.mjs";
 import { isMissingSessionError } from "../../core/engines/proc-utils.mjs";
 import { within } from "../helpers/process.mjs";
@@ -344,4 +344,83 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     assert.equal(result.code, "CODEX_ACTIVE_WRITER");
     assert.doesNotMatch(fs.readFileSync(path.join(dir, "calls.ndjson"), "utf8"), /thread\/start/);
   } finally { await handle.closed; }
+}));
+
+// Stop-reason fixture: `refusal` / silent empty turns must not be reported as successful completions.
+const acpStopFixture = String.raw`
+import readline from 'node:readline';
+const [scenario] = process.argv.slice(2);
+const send = msg => console.log(JSON.stringify({ jsonrpc: '2.0', ...msg }));
+const update = u => send({ method: 'session/update', params: { sessionId: 'stop-session', update: u } });
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const { id, method } = JSON.parse(line);
+  let result = {};
+  if (method === 'initialize') result = { protocolVersion: 1, agentCapabilities: {},
+    ...(scenario.includes('agentinfo') ? { agentInfo: { name: 'kimi', version: '9.9.9' } } : {}) };
+  if (method === 'session/new') result = { sessionId: 'stop-session', configOptions: [] };
+  if (method === 'session/prompt') {
+    if (scenario.includes('usage')) update({ sessionUpdate: 'usage_update', used: 12, size: 1000 });
+    if (scenario.includes('text')) update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } });
+    if (scenario.includes('plan')) update({ sessionUpdate: 'plan', entries: [{ content: 'step', status: 'pending' }] });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    result = { stopReason: scenario.includes('refusal') ? 'refusal' : 'end_turn' };
+  }
+  if (id != null) send({ id, result });
+}
+`;
+
+test("ACP refusal stop reasons and silent Kimi turns fail instead of reporting a false success", () => withProjectSandbox("acp-stop-reason", async dir => {
+  const script = path.join(dir, "acp-stop-fixture.mjs");
+  fs.writeFileSync(script, acpStopFixture);
+  const complete = async handle => { await within(handle.closed, 8000, "ACP cleanup"); return handle.result; };
+  const binary = scenario => () => ({ command: process.execPath, prefixArgs: [script, scenario] });
+  const kimi = async scenario => {
+    const events = [];
+    const result = await complete(runKimiTurn({ cwd: dir, prompt: "hi", permissionMode: "auto", onEvent: e => events.push(e),
+      resolveBinary: binary(scenario) }));
+    return { result, errors: events.filter(e => e.type === "error") };
+  };
+
+  let { result, errors } = await kimi("kimi-refusal");
+  assert.equal(result.status, "failed");
+  assert.equal(result.stopReason, "refusal");
+  assert.equal(result.code, "ACP_TURN_REFUSED");
+  assert.equal(result.category, "provider_error");
+  assert.equal(result.isRetryable, false);
+  assert.equal(errors[0]?.code, "ACP_TURN_REFUSED");
+
+  for (const scenario of ["kimi-empty-usage", "kimi-empty-agentinfo"]) {
+    ({ result, errors } = await kimi(scenario));
+    assert.equal(result.status, "failed", scenario);
+    assert.equal(result.stopReason, "empty_response", scenario);
+    assert.equal(result.code, "ACP_EMPTY_RESPONSE", scenario);
+    assert.equal(result.isRetryable, true, scenario);
+    assert.equal(errors[0]?.code, "ACP_EMPTY_RESPONSE", scenario);
+  }
+
+  // Real output, plan-only turns and bare protocol stubs (no agentInfo, no usage_update) keep the completed contract.
+  for (const scenario of ["kimi-text-usage", "kimi-plan-usage", "kimi-bare"]) {
+    ({ result, errors } = await kimi(scenario));
+    assert.equal(result.status, "completed", scenario);
+    assert.equal(errors.length, 0, scenario);
+  }
+  assert.equal(result.stopReason, "end_turn");
+
+  const genericEvents = [];
+  result = await complete(runGenericAcpTurn({ cwd: dir, provider: "custom-acp", prompt: "hi", onEvent: e => genericEvents.push(e),
+    providerConfig: { command: script, args: ["generic-refusal"] } }));
+  assert.equal(result.status, "failed");
+  assert.equal(result.stopReason, "refusal");
+  assert.equal(result.code, "ACP_TURN_REFUSED");
+  assert.ok(genericEvents.some(e => e.type === "error" && e.code === "ACP_TURN_REFUSED"));
+  result = await complete(runGenericAcpTurn({ cwd: dir, provider: "custom-acp", prompt: "hi",
+    providerConfig: { command: script, args: ["generic-bare"] } }));
+  assert.equal(result.status, "completed");
+
+  const agyEvents = [];
+  result = await complete(runAgyTurn({ cwd: dir, prompt: "hi", onEvent: e => agyEvents.push(e), resolveBinary: binary("agy-refusal") }));
+  assert.equal(result.status, "failed");
+  assert.equal(result.stopReason, "refusal");
+  assert.equal(result.code, "ACP_TURN_REFUSED");
+  assert.ok(agyEvents.some(e => e.type === "error" && e.code === "ACP_TURN_REFUSED"));
 }));

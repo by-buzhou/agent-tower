@@ -1034,7 +1034,11 @@ export function bindGlobalEvents() {
   document.getElementById('btn-comp-queue')?.addEventListener('click', () => void handleComposerSubmit('queue'));
   document.getElementById('btn-comp-stop')?.addEventListener('click', () => void handleTwoStageCancel(state.selectedThreadId));
 
-  document.getElementById('comp-prompt-input')?.addEventListener('keydown', (e) => {
+  const composerInput = document.getElementById('comp-prompt-input');
+  composerInput?.addEventListener('input', () => {
+    if (state.selectedThreadId && state.threadsMap.has(state.selectedThreadId)) state.manualTarget = true;
+  });
+  composerInput?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       const t = state.selectedThreadId ? state.threadsMap.get(state.selectedThreadId) : null;

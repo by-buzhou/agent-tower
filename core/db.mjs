@@ -117,7 +117,7 @@ const DEFAULT_USAGE = Object.freeze({
   contextUsed: 0,
   contextLimit: 0,
 });
-const SAME_ORDER_INTENTS = new Set(["steer", "steering_restart", "follow_up", "continue", "chat"]);
+const SAME_ORDER_INTENTS = new Set(["steer", "steering_restart", "follow_up", "continue", "chat", "retry"]);
 const RUN_TOKEN_FIELDS = ["inputTokens", "cachedTokens", "reasoningTokens", "outputTokens", "totalTokens"];
 
 // Hydrated threads retain access to their owning SQLite connection through the project-store facade.
@@ -812,6 +812,7 @@ export function openOrchestratorDb(dbPath) {
       error: row.error,
       usage: hydrateUsage(row.usage_json),
       ...(meta.role ? { role: meta.role } : {}),
+      stopReason: String(meta.stopReason || ""),
       meta,
       createdAt: row.created_at,
       startedAt: row.started_at ?? null,
@@ -1138,6 +1139,7 @@ export function openOrchestratorDb(dbPath) {
     const nextUsage = patch.usage ? { ...prevUsage, ...patch.usage } : prevUsage;
     const mergedMeta = { ...(prev?.meta || {}), ...(patch.meta || {}) };
     if (patch.role) mergedMeta.role = patch.role;
+    if (patch.stopReason !== undefined) mergedMeta.stopReason = String(patch.stopReason || "");
     // Stage timings arrive from different phases (prep, spawn, first event...); later patches must not erase earlier ones.
     const mergedTimings = prev?.meta?.timings || patch.meta?.timings
       ? { ...(prev?.meta?.timings || {}), ...(patch.meta?.timings || {}) } : undefined;

@@ -1,4 +1,4 @@
-# AgentTower v0.3.7
+# AgentTower v0.3.7.1
 
 专为 **Antigravity** 打造的多 Agent 协作编程插件 —— 充分发挥 **Gemini 4** 语言理解与表达优势，在 **AgentTower** 本地面板一站式完成多路派单、军师会审与代码审改。
 

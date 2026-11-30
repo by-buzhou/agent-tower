@@ -418,3 +418,104 @@ test("force kill cleans up real descendants after the parent has exited", () =>
       await forceKillProcessTree(parent, { processGroup: true });
     }
   }));
+
+test("retryRun stays in the work order, persists stopReason and getTaskStatus waits for the retried report", () =>
+  orchestratorFixture("v032-retry-claim", async (o, params) => {
+    const turns = driverFixture(o);
+    const first = await o.delegateTask({ ...params, task: "flaky order", title: "Flaky" });
+    await waitFor(() => turns[0], "first turn");
+    turns[0].resolve({ status: "failed", error: "provider rejected the turn", category: "validation_error", stopReason: "error" });
+    await waitFor(() => o.db.getRun(first.runId).status === "failed", "first failed");
+    assert.equal(o.db.getRun(first.runId).stopReason, "error");
+    assert.equal((await o.getTaskStatus({ taskId: first.taskId })).runId, first.runId, "no replacement yet: keep the failed run");
+
+    const retried = await o.retryRun({ threadId: first.threadId });
+    await waitFor(() => turns[1], "retry turn");
+    const retryRun = o.db.getRun(retried.runId);
+    assert.equal(retryRun.inputIntent, "retry");
+    assert.equal(retryRun.meta.taskId, first.taskId);
+    const waiting = o.getTaskStatus({ taskId: first.taskId, wait: true, timeoutMs: 5000 });
+    await delay(50);
+    turns[1].resolve({ status: "completed", assistantText: "retry report", stopReason: "end_turn" });
+    const settled = await waiting;
+    assert.equal(settled.runId, retried.runId, "wait:true must follow the in-flight retry");
+    assert.equal(settled.status, "completed");
+    assert.equal(settled.finalReport, "retry report");
+    assert.equal(o.db.getRun(retried.runId).stopReason, "end_turn");
+    assert.equal((await o.getTaskStatus({ taskId: first.taskId })).runId, retried.runId);
+    const { thread } = await o.readThread({ threadId: first.threadId });
+    assert.equal(thread.orderCount, 1, "retry belongs to the original work order");
+  }));
+
+test("a failed delegate repaired by a plain follow-up reports the follow-up result", () =>
+  orchestratorFixture("v032-failed-follow-up", async (o, params) => {
+    const turns = driverFixture(o);
+    const first = await o.delegateTask({ ...params, task: "broken order" });
+    await waitFor(() => turns[0], "first turn");
+    turns[0].resolve({ status: "failed", error: "provider rejected the turn", category: "validation_error" });
+    await waitFor(() => o.db.getRun(first.runId).status === "failed", "first failed");
+    const sent = await o.sendToThread({ threadId: first.threadId, message: "please try again" });
+    await waitFor(() => turns[1], "follow-up turn");
+    turns[1].resolve({ status: "completed", assistantText: "fixed report" });
+    await waitFor(() => o.db.getRun(sent.runId).status === "completed", "follow-up completed");
+    const status = await o.getTaskStatus({ taskId: first.taskId });
+    assert.equal(status.runId, sent.runId);
+    assert.equal(status.finalReport, "fixed report");
+  }));
+
+test("native Swarm member follow-up and retry become @mention host handoffs instead of managed turns", () =>
+  orchestratorFixture("v032-native-swarm-follow-up", async (o, params) => {
+    const turns = driverFixture(o);
+    const root = params.conversationId;
+    const hostId = `thr_native_${root}`;
+    o.db.upsertThread({ id: hostId, provider: "antigravity", hostConversationId: root, rootConversationId: root, workspace: params.cwd,
+      cwd: params.cwd, status: "running", role: "commander", meta: { isNativeHost: true, memberName: "coordinator", rootConversationId: root } });
+    const memberId = "thr_native_member-conv";
+    o.db.upsertThread({ id: memberId, parentThreadId: hostId, provider: "antigravity", model: "gemini-4-hydrogen", role: "executor",
+      hostConversationId: "member-conv", rootConversationId: root, workspace: params.cwd, cwd: params.cwd, status: "completed",
+      meta: { isNativeHost: true, isSwarmMember: true, memberName: "worker", rootConversationId: root, projectRoot: params.cwd } });
+
+    for (const res of [await o.sendToThread({ threadId: memberId, message: "continue the review" }), await o.retryRun({ threadId: memberId })]) {
+      assert.equal(res.code, "HOST_DISPATCH_REQUIRED");
+      assert.equal(res.status, "waiting_host_dispatch");
+      assert.equal(res.hostActions.length, 1);
+      assert.equal(res.hostAction.tool, "post_message");
+      assert.match(res.hostAction.args.text, /^@worker /);
+    }
+    assert.equal(turns.length, 0, "no managed agentapi/ACP turn may be started for a resident Swarm member");
+    assert.equal(o.db.listRuns({ threadId: memberId }).length, 0);
+  }));
+
+test("streamed text after a tool call is persisted as a new later segment", () =>
+  orchestratorFixture("v032-message-segments", async (o, params) => {
+    const turns = driverFixture(o);
+    const first = await o.delegateTask({ ...params, task: "segmented" });
+    await waitFor(() => turns[0], "first turn");
+    const emit = turns[0].config.onEvent;
+    emit({ type: "message_delta", delta: "Let me inspect. " });
+    emit({ type: "tool_call", toolCallId: "t1", title: "read_file", status: "completed" });
+    emit({ type: "tool_call", toolCallId: "t2", title: "grep", status: "completed" });
+    emit({ type: "message_delta", delta: "Final " });
+    emit({ type: "message_delta", delta: "report." });
+    emit({ type: "tool_call", toolCallId: "t3", title: "noop", status: "completed" });
+    turns[0].resolve({ status: "completed", assistantText: "Let me inspect. Final report." });
+    await waitFor(() => o.db.getRun(first.runId).status === "completed", "segmented run completed");
+    const items = o.db.listTurnItems({ threadId: first.threadId, runId: first.runId, limit: 100 });
+    const messages = items.filter(it => it.type === "assistant_message");
+    assert.deepEqual(messages.map(it => [it.id, it.text]), [
+      [`item_msg_${first.runId}`, "Let me inspect. "],
+      [`item_msg_${first.runId}_s1`, "Final report."],
+    ], "no empty segment after the trailing tool");
+    const lastTool = items.find(it => it.id.endsWith("_t2"));
+    assert.ok(messages[1].ordinal > lastTool.ordinal, "post-tool report sorts after the tools");
+
+    // A tool before any text keeps the single historic message key.
+    const second = await o.sendToThread({ threadId: first.threadId, message: "again" });
+    await waitFor(() => turns[1], "second turn");
+    turns[1].config.onEvent({ type: "tool_call", toolCallId: "t9", title: "ls", status: "completed" });
+    turns[1].config.onEvent({ type: "message_delta", delta: "only answer" });
+    turns[1].resolve({ status: "completed", assistantText: "only answer" });
+    await waitFor(() => o.db.getRun(second.runId).status === "completed", "second completed");
+    assert.deepEqual(o.db.listTurnItems({ threadId: first.threadId, runId: second.runId, limit: 100 })
+      .filter(it => it.type === "assistant_message").map(it => it.id), [`item_msg_${second.runId}`]);
+  }));

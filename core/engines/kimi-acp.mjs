@@ -14,6 +14,8 @@ import {
   resolveKimiBinary,
 } from "./proc-utils.mjs";
 
+const ACP_REFUSAL_STOP_REASONS = new Set(["refusal", "error", "failed"]);
+
 /** Kimi ACP native modes: plan / default (ask) / auto / yolo. Only explicit yolo-class values unlock yolo. */
 export function resolveKimiAcpMode(permissionMode, interactionMode) {
   const inter = String(interactionMode || "").trim().toLowerCase();
@@ -78,6 +80,8 @@ export function runKimiTurn({
   };
 
   const toolStates = new Map();
+  let usageReported = false;
+  let planReceived = false;
   const pendingPermissions = new Map();
   const pendingQuestions = new Map();
 
@@ -183,6 +187,7 @@ export function runKimiTurn({
           break;
         }
         case "plan": {
+          planReceived = true;
           if (Array.isArray(u.entries)) {
             emit({
               type: "todo_list",
@@ -198,6 +203,7 @@ export function runKimiTurn({
           break;
         }
         case "usage_update": {
+          usageReported = true;
           const used = Number(u.used) || 0;
           const size = Number(u.size) || 1048576;
           usage = {
@@ -390,6 +396,34 @@ export function runKimiTurn({
 
       const stopReason = promptRes?.stopReason || "end_turn";
       const isCancelled = cancelRequested || stopReason === "cancelled";
+
+      if (!isCancelled && ACP_REFUSAL_STOP_REASONS.has(String(stopReason).toLowerCase())) {
+        const failure = {
+          error: `Kimi ACP 回合被拒绝或失败终止（stopReason: ${stopReason}）。`,
+          code: "ACP_TURN_REFUSED", category: "provider_error", isRetryable: false,
+        };
+        emit({ type: "error", message: failure.error, ...failure });
+        return {
+          status: "failed", stopReason,
+          nativeSessionId: ephemeral ? undefined : boundSessionId,
+          assistantText, reasoningText, usage, ...failure,
+        };
+      }
+      // Real Kimi CLI turns always report usage or agentInfo; a silent turn with zero output is an early-exit failure.
+      // Minimal protocol stubs (no agentInfo, no usage_update) keep their original completed contract.
+      if (!isCancelled && !assistantText.trim() && !reasoningText.trim() && toolStates.size === 0 && !planReceived &&
+          (usageReported || Boolean(initialized?.agentInfo))) {
+        const failure = {
+          error: "Kimi ACP 本轮未产出任何正文、思考或工具调用即结束（静默空回合），可重试。",
+          code: "ACP_EMPTY_RESPONSE", category: "provider_error", isRetryable: true,
+        };
+        emit({ type: "error", message: failure.error, ...failure });
+        return {
+          status: "failed", stopReason: "empty_response",
+          nativeSessionId: ephemeral ? undefined : boundSessionId,
+          assistantText, reasoningText, usage, ...failure,
+        };
+      }
 
       return {
         status: isCancelled ? "interrupted" : "completed",

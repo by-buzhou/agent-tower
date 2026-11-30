@@ -48,6 +48,8 @@ function withoutReport(result) {
   return rest;
 }
 
+const TASK_ACTIVE_RUN_STATUSES = new Set(["starting", "preparing", "running", "waiting", "waiting_approval", "waiting_input"]);
+
 export function createDispatchModule(ctx) {
   const nativeHandoffs = new Map();
   let handoffSequence = 0;
@@ -91,9 +93,11 @@ export function createDispatchModule(ctx) {
 
   function createNativeHostHandoff({ params = {}, resolved, rootConversationId = "", role = "executor", brief = "", cwd = "", repoRoot = "", activeMode, curation } = {}) {
     if (resolved?.provider !== "antigravity") return null;
+    // An already-resident Swarm member is only reachable through the host board, never through a managed ACP/agentapi turn.
+    const existingSwarmMember = params.existingSwarmMember === true;
     const settings = ctx.db.getSettings(repoRoot);
     const acpMode = params.antigravityAcpMode || settings.antigravityAcpMode || "off";
-    if (acpMode === "api_key") return null;
+    if (acpMode === "api_key" && !existingSwarmMember) return null;
     const resolvedPresetKey = resolved.routing?.requestedPresetKey || params.presetKey || "";
     const preset = settings.presets?.[resolvedPresetKey] || {};
     const normalizedRole = resolved.role === "curator" ? "curator" :
@@ -105,9 +109,10 @@ export function createDispatchModule(ctx) {
     const requestedModel = resolved.model;
     const coarseModel = isInheritedModel(requestedModel) ? "inherit" : splitAgyModelVariant(requestedModel).model.toLowerCase();
     const resident = params.multiTurn === true || params.persistSession === true || params.nativeResident === true;
-    const nativeKind = (isInheritedModel(requestedModel) || ["pro", "flash", "flash_lite"].includes(coarseModel)) && !resident
+    const nativeKind = !existingSwarmMember && (isInheritedModel(requestedModel) || ["pro", "flash", "flash_lite"].includes(coarseModel)) && !resident
       ? "subagent" : "swarm";
-    let swarmName = swarmMemberName(resolvedPresetKey || params.memberName || normalizedRole);
+    const residentName = existingSwarmMember ? String(params.memberName || "").trim() : "";
+    let swarmName = residentName || swarmMemberName(resolvedPresetKey || params.memberName || normalizedRole);
     if (!swarmName || ["all", "coordinator"].includes(swarmName)) swarmName = "tower-agent";
     const label = preset.label || preset.title || resolvedPresetKey || normalizedRole;
     const rawTask = String(brief || "").trim();
@@ -139,12 +144,13 @@ export function createDispatchModule(ctx) {
       const snapshot = liveSnapshot?.found ? liveSnapshot : cachedSnapshot;
       if (liveSnapshot?.found) ctx.latestSwarmSnapshots.set(liveSnapshot.rootConversationId, liveSnapshot);
       boardHead = Number(snapshot?.head || 0);
-      const waiting = snapshot?.members?.find(member => member.name.toLowerCase() === swarmName.toLowerCase() &&
-        member.state === "waiting" && !member.killed);
-      if (waiting) {
+      // Any live (non-killed) member with this name is reused via @mention, whatever its waiting/working/stopped state.
+      const liveMember = snapshot?.members?.find(member => String(member.name || "").toLowerCase() === swarmName.toLowerCase() && !member.killed);
+      if (liveMember || existingSwarmMember) {
+        if (liveMember?.name) swarmName = liveMember.name;
         tool = "post_message";
         args = { text: `@${swarmName} ${nativeBrief}` };
-        residentConversationId = waiting.conversation_id;
+        residentConversationId = liveMember?.conversation_id || params.conversationId || undefined;
       } else {
         tool = "swarm";
         args = { action: "add", name: swarmName, model: buildAgyPinnedModelId(requestedModel, resolved.effort),
@@ -730,16 +736,31 @@ export function createDispatchModule(ctx) {
     };
   }
 
+  /**
+   * Pick the run that answers for a task: an in-flight retry/continuation first (so wait:true really waits),
+   * then the original run while it stands as a successful report, else the latest successful replacement.
+   */
+  function resolveTaskRun(indexedRun, taskId) {
+    const runs = ctx.db.listRuns({ threadId: indexedRun.threadId, taskId, limit: 200 })
+      .filter(run => run.status !== "queued" && run.status !== "cancelled");
+    if (!runs.length) return indexedRun;
+    const active = runs.filter(run => TASK_ACTIVE_RUN_STATUSES.has(run.status)).at(-1);
+    if (active) return active;
+    const hasReport = run => Boolean(String(run.assistantText || "").trim() ||
+      String(lastAssistantItem(run.threadId, run.id)?.text || "").trim());
+    const original = runs[0];
+    if (original.status === "completed" && hasReport(original) && !runs.some(run => run.inputIntent === "retry")) return original;
+    const completed = runs.filter(run => run.status === "completed");
+    return completed.filter(hasReport).at(-1) || completed.at(-1) || runs.at(-1);
+  }
+
   async function getTaskStatus(params = {}) {
     const key = params.taskId || params.threadId || params.id;
     if (!key) throw new Error("getTaskStatus 需要提供 taskId 或 threadId");
 
     // A task identifies a single run even after its member accepts another task.
     const indexedRun = ctx.db.getTaskRun(key);
-    // Follow-up runs carry the work order's taskId for Studio. Resolve the original run for task status.
-    const taskRun = indexedRun && indexedRun.inputIntent !== "delegate"
-      ? ctx.db.listRuns({ threadId: indexedRun.threadId, taskId: key, limit: 1 })[0] || indexedRun
-      : indexedRun;
+    const taskRun = indexedRun ? resolveTaskRun(indexedRun, key) : null;
     if (taskRun) {
       const thread = ctx.db.getThread(taskRun.threadId);
       const result = await waitForDelegateResult({ taskId: key, threadId: thread.id, runId: taskRun.id,

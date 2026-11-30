@@ -6,7 +6,7 @@ import { fileUriToPath, isWorktreeOrTempPath, normalizeProjectPath, projectPathK
 import { applySpecCurationPayload, currentOrchestrationMode, currentProjectConfig, currentProjectKey, emptySpecCuration, getEffectiveConversationId, getHostConversationId, getScopedThreads, isConversationCollaborationEmpty, isProjectEnabled, isStatusActive, isStatusPendingIntervention, normalizeModeId, normalizeProjectConfig, normalizeStatus, recomputeScopedStats, resetBoardWindowState, state, syncActiveTargetThread } from './state.js';
 import { resetBoardFollow, scheduleRender } from './render.js';
 import { checkAssetUpdate, httpGetJson, isEmbeddedHost, rpcCall, showToast } from './net.js';
-import { applySessionAndUpdatePayload, normalizeBoardMessage, normalizeCollaborationEdge, normalizeExtensionList, normalizeProvidersCatalog, normalizeQueueItem, normalizeRuntimeRequest, normalizeThread, normalizeTurnItem, normalizeWorktree, upsertLocalThread } from './normalize.js';
+import { WORK_ORDER_CONTINUE_INTENTS, applySessionAndUpdatePayload, normalizeBoardMessage, normalizeCollaborationEdge, normalizeExtensionList, normalizeProvidersCatalog, normalizeQueueItem, normalizeRuntimeRequest, normalizeThread, normalizeTurnItem, normalizeWorktree, upsertLocalThread } from './normalize.js';
 import { applyActiveModePayload, mergeRemotePresets, syncCurrentProjectSpecFromGlobal } from './presets.js';
 import { syncComposerSelects } from './options.js';
 
@@ -592,6 +592,7 @@ function requestMissingThreadsRefresh() {
 }
 
 let swarmBoardRefreshInFlight = false;
+let externalBoardRefreshPending = false;
 // Target watermark announced by slim swarm_snapshot signals; reset on conversation switch.
 let pendingSwarmBoardHead = 0;
 let pendingSwarmBoardCount = -1;
@@ -619,8 +620,11 @@ function swarmBoardBehindTarget() {
   return head < pendingSwarmBoardHead || (pendingSwarmBoardCount >= 0 && count !== pendingSwarmBoardCount);
 }
 
-function refreshSwarmBoardFromEvents() {
-  if (swarmBoardRefreshInFlight) return;
+function refreshSwarmBoardFromEvents(externalRunChanged = false) {
+  if (swarmBoardRefreshInFlight) {
+    if (externalRunChanged) externalBoardRefreshPending = true;
+    return;
+  }
   const curRoot = state.rootConversationId || state.activeConversationId || getEffectiveConversationId();
   if (!curRoot) return;
   const epoch = state.conversationEpoch;
@@ -645,7 +649,10 @@ function refreshSwarmBoardFromEvents() {
       // A newer target that arrived while this request was in flight gets exactly one trailing catch-up; an unchanged
       // target never re-requests, so a server board that cannot match the announced count cannot loop.
       const targetMoved = pendingSwarmBoardHead !== requestedHead || pendingSwarmBoardCount !== requestedCount;
-      if (targetMoved && epoch === state.conversationEpoch && state.connMode === 'sse' && swarmBoardBehindTarget()) {
+      const refreshExternal = externalBoardRefreshPending;
+      externalBoardRefreshPending = false;
+      if (state.connMode === 'sse' && (refreshExternal ||
+          (targetMoved && epoch === state.conversationEpoch && swarmBoardBehindTarget()))) {
         refreshSwarmBoardFromEvents();
       }
     });
@@ -772,8 +779,11 @@ function applySingleEvent(evt) {
     const msgs = Array.isArray(sw.messages) ? sw.messages : Array.isArray(data.boardMessages) ? data.boardMessages : null;
     const edges = Array.isArray(sw.edges) ? sw.edges : Array.isArray(data.collaborationEdges) ? data.collaborationEdges : null;
     if (msgs) {
-      state.boardMessages = msgs.map((m, i) => normalizeBoardMessage(m, i)).filter(Boolean);
-      // 原生快照只含黑板帖、不含编排汇总帖：作废签名，下一次轮询强制拉回完整看板
+      const normalized = msgs.map((m, i) => normalizeBoardMessage(m, i)).filter(Boolean);
+      state.boardMessages = Array.isArray(sw.messages)
+        ? [...normalized, ...state.boardMessages.filter((m) => m.source !== 'native-swarm')]
+        : normalized;
+      // 原生黑板与编排汇总分开更新，下一次轮询拉回完整看板。
       state.boardSig = '';
     }
     if (edges) state.collaborationEdges = edges.map((e) => normalizeCollaborationEdge(e)).filter(Boolean);
@@ -810,7 +820,10 @@ function applySingleEvent(evt) {
       for (const [reqId, req] of state.pendingRequests.entries()) {
         if (req.threadId === rid) state.pendingRequests.delete(reqId);
       }
-      if (state.selectedThreadId === rid) state.selectedThreadId = '';
+      if (state.selectedThreadId === rid) {
+        state.selectedThreadId = '';
+        state.manualTarget = false;
+      }
       if (state.detailDrawerThreadId === rid) closeMemberDrawer();
     }
     syncActiveTargetThread();
@@ -1034,7 +1047,7 @@ function applySingleEvent(evt) {
       if (trk?.runId && trk.runId !== runId) clearInterruptTracker(threadId);
       thread.activeRunId = runId;
     }
-    const continuation = ['steer', 'steering_restart', 'follow_up', 'continue', 'chat'].includes(inputIntent);
+    const continuation = WORK_ORDER_CONTINUE_INTENTS.has(inputIntent);
     const keepsSessionUsage = continuation && (
       (!data.runId && inputIntent === 'steer') ||
       (thread.provider === 'codex' && Boolean(thread.nativeSessionId))
@@ -1307,6 +1320,9 @@ function applySingleEvent(evt) {
       if (idx >= 0) thread.items[idx] = { ...thread.items[idx], ...norm };
       else thread.items.push(norm);
     }
+  }
+  if (state.connMode === 'sse' && !thread.isNativeHost && !thread.isSwarmMember && (isRunStart || isRunFinish)) {
+    refreshSwarmBoardFromEvents(true);
   }
 }
 
