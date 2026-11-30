@@ -110,7 +110,7 @@
       <section id="view-board" class="sw-tab-body active" role="tabpanel" aria-label="看板流">
         <!-- 安静的零协作引导页（对齐官方 swarm_board .empty-card，仅当当前对话暂无协作数据时展示） -->
         <div id="board-empty-state" class="empty-state" hidden>
-          <div class="empty-card">
+          <div id="board-empty-default" class="empty-card">
             <svg class="empty-icon" width="56" height="56" viewBox="0 0 96 96" aria-hidden="true">
               <g class="links">
                 <line x1="48" y1="26" x2="25" y2="66" />
@@ -126,6 +126,17 @@
             <div class="empty-actions">
               <button type="button" id="btn-empty-council" class="quick-pill-btn">🧠 召唤军师团评方案</button>
               <button type="button" id="btn-empty-dispatch" class="hdr-primary-btn">+ 派发子任务</button>
+            </div>
+          </div>
+          <!-- 方案 A：本项目未接管（纯原生透传）且看板为空时替换上方引导，一键选模式启用接管 -->
+          <div id="board-passthrough-guide" class="empty-card passthrough-guide" hidden>
+            <span class="passthrough-guide-icon" aria-hidden="true">🍃</span>
+            <h2 class="empty-title">纯原生透传 · 一键选模式启用接管</h2>
+            <p class="empty-body">本项目尚未启用 AgentTower 接管：宿主原生能力与内置子 Agent 原样可用，零注入、不建目录。选择一种模式即可开启接管，协作进展将在此看板呈现。</p>
+            <div class="empty-actions passthrough-guide-actions">
+              <button type="button" class="hdr-primary-btn" data-passthrough-enable="relay">⚡ 以简单模式启用接管</button>
+              <button type="button" class="quick-pill-btn" data-passthrough-enable="complex">🧠 以复杂模式启用接管</button>
+              <button type="button" class="quick-pill-btn" data-passthrough-enable="direct">仅启用接管（直出）</button>
             </div>
           </div>
         </div>

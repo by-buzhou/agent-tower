@@ -12,18 +12,25 @@ function open(dir, defaultStudioRoot) {
   return createOrchestrator({ dataDir: path.join(dir, "control"), defaultStudioRoot, catalogLoader: offlineCatalog });
 }
 
-test("大转录不阻断新会话读写，派发门禁仍严格检查不完整的父会话证据", () => withProjectSandbox("v028-large-parent", async dir => {
+test("超 6MB 健康大转录不连坐其他项目派发，父转录损坏不可读时派发门禁仍严格阻断", () => withProjectSandbox("v028-large-parent", async dir => {
   const workspace = project(dir, "workspace");
+  const otherWorkspace = project(dir, "other-project");
   const appDataDir = path.join(dir, "host");
   const oldRoot = "old-root";
+  const midChild = "mid-subagent-child";
   const parent = "known-parent";
   const child = "known-child";
   const fresh = "fresh-conversation";
+  const otherProjectConv = "other-project-conversation";
   fs.mkdirSync(appDataDir);
   const oldTranscript = resolveTranscriptPath(oldRoot, appDataDir);
   fs.mkdirSync(path.dirname(oldTranscript), { recursive: true });
   const filler = JSON.stringify({ type: "PLANNER_RESPONSE", content: "x".repeat(4096) }) + "\n";
-  fs.writeFileSync(oldTranscript, filler.repeat(1600));
+  const midInvoke = [
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent" }] },
+    { type: "GENERIC", content: midChild },
+  ].map(step => JSON.stringify(step)).join("\n") + "\n";
+  fs.writeFileSync(oldTranscript, filler.repeat(1100) + midInvoke + filler.repeat(650));
   const parentTranscript = resolveTranscriptPath(parent, appDataDir);
   fs.mkdirSync(path.dirname(parentTranscript), { recursive: true });
   fs.writeFileSync(parentTranscript, [
@@ -34,6 +41,23 @@ test("大转录不阻断新会话读写，派发门禁仍严格检查不完整�
   const tower = open(dir, workspace);
   tower.updateHostContext({ appDataDir });
   try {
+    // 1. Healthy >6MB transcripts are scanned completely: cross-project conversations can dispatch, and mid-file subagents still bind to parent.
+    assert.equal(resolveConversationRoot(otherProjectConv, appDataDir), otherProjectConv);
+    assert.equal(resolveConversationRoot(midChild, appDataDir), oldRoot);
+    assert.equal(resolveConversationRoot(child, appDataDir), parent);
+    await tower.setConversationPolicy({ conversationId: otherProjectConv, workspace: otherWorkspace, appDataDir, orchestrationMode: "relay" });
+    assert.equal(tower.getConversationPolicy({
+      conversationId: otherProjectConv, workspace: otherWorkspace, appDataDir, hostToolName: "swarm",
+    }).hostToolAllowed, true);
+    const healthyHook = JSON.parse(execFileSync(process.execPath, [path.join(repoRoot, "core/hooks/pre-tool-gate.mjs")], {
+      windowsHide: true, encoding: "utf8", timeout: 5000,
+      input: JSON.stringify({ conversationId: otherProjectConv, workspacePaths: [otherWorkspace], toolCall: { name: "swarm" } }),
+      env: { ...process.env, AGENT_TOWER_DATA_DIR: path.join(dir, "control"), ANTIGRAVITY_APP_DATA_DIR: appDataDir },
+    }));
+    assert.equal(healthyHook.decision, "allow");
+
+    // 2. Genuinely unreadable parent transcript evidence still fails closed under strictIncomplete: true while keeping Studio queries/policy writes open.
+    fs.mkdirSync(resolveTranscriptPath("unreadable-parent", appDataDir), { recursive: true });
     assert.equal(resolveConversationRoot(fresh, appDataDir), null);
     assert.equal(resolveConversationRoot(fresh, appDataDir, { strictIncomplete: false }), fresh);
     assert.equal(resolveConversationRoot(child, appDataDir), null);

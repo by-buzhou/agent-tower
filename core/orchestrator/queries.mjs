@@ -685,11 +685,12 @@ export function createQueriesModule(ctx) {
 
     effectiveWorkspace = ctx.scopePolicy.normalizeHostWorkspace(effectiveWorkspace);
     const config = ctx.catalogSettings.configPayload(effectiveWorkspace);
+    const { enabled, specEnabled } = config.projectConfig;
     return {
       version: VERSION,
       systemUpdate: ctx.updates.status(),
       ...config,
-      ...ctx.specs.projectSpecsSummary({ workspace: effectiveWorkspace }),
+      ...(enabled && specEnabled ? ctx.specs.projectSpecsSummary({ workspace: effectiveWorkspace }) : { projectSpecs: [] }),
       specCuration: ctx.specs.curationStatus(effectiveWorkspace),
       conversationPolicy: ctx.scopePolicy.getConversationPolicy({ conversationId: rootConvId, workspace: effectiveWorkspace }),
       activeMode: ctx.scopePolicy.getActiveModeSummary({ conversationId: rootConvId, workspace: effectiveWorkspace }),

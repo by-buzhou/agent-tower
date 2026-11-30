@@ -623,6 +623,8 @@ export const state = {
   relayTargetPresetKey: DEFAULT_RELAY_TARGET,
   deletedPresets: [],
   extensionTemplates: [...BUILTIN_EXTENSION_TEMPLATES_UI],
+  // 扩展模板按需懒加载：首屏不拉取，首次进入「扩展平台」子页或打开扩展向导时静默拉取一次（pending 为在途 Promise）
+  extensionTemplatesLoad: { loaded: false, failed: false, pending: null },
   customProviders: [],
   editingExtId: '',
   reviewDraft: {
@@ -795,6 +797,7 @@ export const state = {
   memberDraftKeyTouched: false, // 新增成员草稿：用户手动改过键名后不再随显示名自动生成
   openMemberKey: '', // 配置页当前展开内联抽屉的成员
   collapsedGroups: new Set(),
+  curatorSpecOffExpanded: false, // 项目未开启 Spec 时规范维护组默认折叠；用户点击展开后为 true
   // 顶栏模式胶囊
   modePopoverOpen: false,
   modeSwitching: null, // 乐观切换中的目标模式
@@ -1431,4 +1434,12 @@ export function isProjectEnabled() {
   if (cfg?.enabled === false) return false;
   if (state.conversationPolicy?.projectEnabled === false) return false;
   return true;
+}
+/** 方案 A 透传 UI：未绑定对话或本项目未接管时收起底部发送栏（顶栏 5 个 Tab 照常保留）。 */
+export function isPassthroughUi() {
+  return state.conversationUnbound || !isProjectEnabled();
+}
+/** 已绑定对话、本项目未接管且看板为空：在 #board-empty-state 展示一键选模式启用接管引导卡。 */
+export function shouldShowPassthroughGuide() {
+  return !state.conversationUnbound && !isProjectEnabled() && isConversationCollaborationEmpty();
 }

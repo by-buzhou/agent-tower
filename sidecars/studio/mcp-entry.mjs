@@ -79,101 +79,60 @@ export function readPluginVersion() {
 // ---------------------------------------------------------------------------
 
 const SPEC_SELECTION_PROPERTIES = {
-  specIds: { type: 'array', items: { type: 'string' }, description: '显式选择项目规范 ID 或 kind/id。' },
-  targetPaths: { type: 'array', items: { type: 'string' }, description: '用于匹配规范范围的仓库内路径。' },
-  planPath: { type: 'string', description: '仓库内 .agent-tower/plans/*.md，内联正文按会话去重。' },
-  readPaths: { type: 'array', items: { type: 'string' }, description: '只读参考路径，仅引导查阅规范。' },
+  specIds: { type: 'array', items: { type: 'string' }, description: '规范 ID 或 kind/id。' },
+  targetPaths: { type: 'array', items: { type: 'string' }, description: '仓库内目标路径，匹配规范范围。' },
+  planPath: { type: 'string', description: '.agent-tower/plans/*.md，正文按会话去重。' },
+  readPaths: { type: 'array', items: { type: 'string' }, description: '只读参考路径。' },
 };
 
 const SESSION_REPORT_PROPERTIES = {
-  inheritHostMcp: { type: "boolean", description: "允许本轮外部引擎继承宿主 MCP 配置，默认关闭。" },
-  continueSession: {
-    type: 'boolean',
-    default: false,
-    description: '默认开新会话。返工续接上一单时传 true。',
-  },
+  inheritHostMcp: { type: "boolean", description: "继承宿主 MCP，默认关。" },
+  continueSession: { type: 'boolean', default: false, description: '返工续接上一单传 true。' },
   includeReport: {
     type: 'boolean',
     default: true,
-    description: '结算附 finalReport（军师 6,000 / 执行 4,000 / 批量合计 12,000 字）。超长用 itemId + nextTextOffset 经 thread_read 续读。',
+    description: '结算附 finalReport（军师 6,000 / 执行 4,000 / 批量合计 12,000 字），超长用 itemId + nextTextOffset 经 thread_read 续读。',
   },
 };
 
 const EXECUTION_INTENT_DESCRIPTION = 'relay 模式下本轮执行意图：省略时默认可写 write，仅显式传 read 才启用只读约束。';
+// Non-canonical copies drop descriptions: field semantics are documented once on delegate_task.
+const bare = props => Object.fromEntries(Object.entries(props).map(([key, { description, ...fields }]) => [key, fields]));
+const BARE_SPEC_SELECTION = bare(SPEC_SELECTION_PROPERTIES);
+const BARE_SESSION_REPORT = bare(SESSION_REPORT_PROPERTIES);
 
 const DELEGATE_TASK_PROPERTIES = {
   ...SPEC_SELECTION_PROPERTIES,
   ...SESSION_REPORT_PROPERTIES,
-  task: {
-    type: 'string',
-    description: '任务指令，含背景、目标范围与验收标准。',
-  },
-  title: {
-    type: 'string',
-    description: '任务标题。',
-  },
-  cwd: {
-    type: 'string',
-    description: '项目根目录绝对路径。',
-  },
-  conversationId: {
-    type: 'string',
-    description: '当前 <user_information> 中的 Conversation ID。',
-  },
-  createNewThread: { type: 'boolean', description: '强制新建成员，默认复用同角色空闲成员。' },
+  task: { type: 'string', description: '任务指令，含背景、范围与验收标准。' },
+  title: { type: 'string' },
+  cwd: { type: 'string', description: '项目根目录绝对路径。' },
+  conversationId: { type: 'string', description: '当前 <user_information> 的 Conversation ID。' },
+  createNewThread: { type: 'boolean', description: '强制新建，默认复用空闲成员。' },
   presetKey: {
     type: 'string',
     description:
-      '选当前启用成员，全成员同权。按用户点名 → ★ 首选（单兵默认选 ★；多路并派主力轨必含 ★，其余并发轨再按专长/空闲复用补位）选人，多路拆单严禁绕开已标 ★ 的宿主原生成员。presetKey 按面板配置路由，和 provider / model / effort / permissionMode / interactionMode / target 互斥。',
+      '选当前启用成员，全成员同权。按用户点名 → ★ 首选（单兵默认选 ★；多路并派主力轨必含 ★，其余并发轨再按专长/空闲复用补位）选人，多路拆单严禁绕开已标 ★ 的宿主原生成员。与 provider/model/effort/permissionMode/interactionMode/target 互斥。',
   },
   role: {
     type: 'string',
     enum: ['implementation', 'research', 'review', 'design', 'test', 'general', 'curator'],
-    description: '角色，默认按 presetKey 匹配或 general。',
   },
-  provider: {
-    type: 'string',
-    description: '自定义引擎或扩展平台 ID。',
-  },
-  model: {
-    type: 'string',
-    description: '自定义模型 ID，"__default__" 跟随客户端。',
-  },
-  effort: {
-    type: 'string',
-    description: '自定义思考档位，"inherit" 跟随客户端。',
-  },
-  permissionMode: {
-    type: 'string',
-    description: '自定义引擎原生权限，取值见 capabilities full。auto 带审查，禁止跨引擎提权。',
-  },
+  provider: { type: 'string' },
+  model: { type: 'string', description: '"__default__" 跟随客户端。' },
+  effort: { type: 'string', description: '"inherit" 跟随客户端。' },
+  permissionMode: { type: 'string', description: '原生权限，禁跨引擎提权。' },
   interactionMode: {
     type: 'string',
     enum: ['default', 'plan', 'inherit'],
-    description: '自定义交互模式，与 presetKey 并传报 PRESET_TARGET_CONFLICT。',
+    description: '与 presetKey 并传报 PRESET_TARGET_CONFLICT。',
   },
-  isolation: {
-    type: 'string',
-    enum: ['shared', 'worktree'],
-    description: 'shared 共用目录，外部多轨并行改代码用 worktree。',
-  },
-  mode: {
-    type: 'string',
-    enum: ['async', 'wait'],
-    description: 'async 立即回 taskId，wait 等结算或需人工处理。',
-  },
-  executionIntent: {
-    type: 'string',
-    enum: ['read', 'write'],
-    description: EXECUTION_INTENT_DESCRIPTION,
-  },
-  allowDisabledPreset: {
-    type: 'boolean',
-    description: '允许本轮临时点名使用已停用成员。',
-  },
+  isolation: { type: 'string', enum: ['shared', 'worktree'], description: '外部多轨并行改代码用 worktree。' },
+  mode: { type: 'string', enum: ['async', 'wait'], description: 'async 回 taskId，wait 等结算。' },
+  executionIntent: { type: 'string', enum: ['read', 'write'], description: EXECUTION_INTENT_DESCRIPTION },
+  allowDisabledPreset: { type: 'boolean', description: '本轮临时点名已停用成员。' },
   target: {
     type: 'object',
-    description: '显式模型路由。',
     properties: {
       provider: { type: 'string' },
       driverKind: { type: 'string' },
@@ -182,35 +141,20 @@ const DELEGATE_TASK_PROPERTIES = {
       options: { type: 'object' },
     },
   },
-  timeoutMs: {
-    type: 'number',
-    description: 'wait 超时毫秒数，超时后用 task_status 查询。',
-  },
-  ephemeral: {
-    type: 'boolean',
-    description: 'true 使用无痕临时会话。',
-  },
-  parentThreadId: {
-    type: 'string',
-    description: '可选父编排线程 ID。',
-  },
-  clientRequestId: {
-    type: 'string',
-    description: '幂等请求 ID。',
-  },
+  timeoutMs: { type: 'number', description: 'wait 超时毫秒，超时用 task_status。' },
+  ephemeral: { type: 'boolean' },
+  parentThreadId: { type: 'string' },
+  clientRequestId: { type: 'string' },
 };
 
 // Batch items reuse the delegate_task schema without repeating its descriptions.
-const BATCH_TASK_PROPERTIES = Object.fromEntries(Object.entries(DELEGATE_TASK_PROPERTIES).map(([key, schema]) => {
-  const { description, ...fields } = schema;
-  return [key, fields];
-}));
-BATCH_TASK_PROPERTIES.taskSuffix = { type: 'string', description: '追加到本项 task 或 sharedTask 的补充指令。' };
+const BATCH_TASK_PROPERTIES = bare(DELEGATE_TASK_PROPERTIES);
+BATCH_TASK_PROPERTIES.taskSuffix = { type: 'string', description: '追加到 task 或 sharedTask 的补充指令。' };
 
 export const MCP_TOOLS = Object.freeze([
   {
     name: 'spec_curation',
-    description: '仅在用户明确要求维护项目规范时调用。begin 获取只读准则，submit 送交 Studio 预检及用户确认。',
+    description: '仅用户明确要求维护项目规范时调用：begin 取只读准则，submit 送 Studio 预检待用户确认。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -231,18 +175,14 @@ export const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'orchestrator_capabilities',
-    description:
-      '查询当前阵容与引擎摘要。传 scope="full" 查看完整脱敏目录，或用 search 查找匹配模型。',
+    description: '查阵容与引擎摘要，scope="full" 看完整目录。',
     inputSchema: {
       type: 'object',
       properties: {
-        cwd: { type: 'string', description: '可选项目目录，用于附带只读项目规范摘要。' },
-        scope: { type: 'string', enum: ['roster', 'full'], default: 'roster', description: '默认 roster，有搜索词时返回匹配模型。' },
-        search: { type: 'string', description: '按关键词过滤引擎或模型名称。' },
-        refresh: {
-          type: 'boolean',
-          description: '是否强制重新探测本机引擎目录；等同点击「↻ 重新探测引擎目录」，仅以只读 CLI 输出同步 agy 可选模型，不启动 agy acp。',
-        },
+        cwd: { type: 'string', description: '附带该项目只读规范摘要。' },
+        scope: { type: 'string', enum: ['roster', 'full'], default: 'roster' },
+        search: { type: 'string' },
+        refresh: { type: 'boolean', description: '强制重新探测本机引擎目录（不启动 agy acp）。' },
       },
     },
   },
@@ -263,37 +203,20 @@ export const MCP_TOOLS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        allowLargeBatch: { type: 'boolean', default: false, description: '允许单批超过 6 个任务。' },
-        cwd: {
-          type: 'string',
-          description: '子项默认项目根目录绝对路径。',
-        },
-        conversationId: {
-          type: 'string',
-          description: DELEGATE_TASK_PROPERTIES.conversationId.description,
-        },
-        planPath: SPEC_SELECTION_PROPERTIES.planPath,
-        readPaths: SPEC_SELECTION_PROPERTIES.readPaths,
-        continueSession: SESSION_REPORT_PROPERTIES.continueSession,
-        includeReport: SESSION_REPORT_PROPERTIES.includeReport,
-        mode: {
-          type: 'string',
-          enum: ['async', 'wait_all', 'wait'],
-          description: 'async 立即回 taskId，wait_all 等待整批结算。',
-        },
-        timeoutMs: {
-          type: 'number',
-          description: '批次等待超时毫秒数。',
-        },
-        parentThreadId: {
-          type: 'string',
-          description: '可选父线程 ID。',
-        },
-        sharedTask: { type: 'string', description: '子项省略 task 时继承的任务正文。' },
+        allowLargeBatch: { type: 'boolean', default: false, description: '允许单批超过 6 项。' },
+        cwd: { type: 'string' },
+        conversationId: { type: 'string' },
+        planPath: BARE_SPEC_SELECTION.planPath,
+        readPaths: BARE_SPEC_SELECTION.readPaths,
+        continueSession: BARE_SESSION_REPORT.continueSession,
+        includeReport: BARE_SESSION_REPORT.includeReport,
+        mode: { type: 'string', enum: ['async', 'wait_all', 'wait'], description: 'wait_all 等整批结算。' },
+        timeoutMs: { type: 'number' },
+        parentThreadId: { type: 'string' },
+        sharedTask: { type: 'string', description: '子项省略 task 时继承的正文。' },
         tasks: {
           type: 'array',
           minItems: 1,
-          description: '每项至少提供一段任务正文。',
           items: {
             type: 'object',
             properties: BATCH_TASK_PROPERTIES,
@@ -305,208 +228,151 @@ export const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'task_status',
-    description:
-      '查询委派子任务的实时状态、三态 workState（working / waiting_for_children / result_available）、Token 用量、挂起审批/提问及最终产出总结。',
+    description: '查子任务状态、workState、用量、挂起审批与总结。',
     inputSchema: {
       type: 'object',
       properties: {
-        taskId: { type: 'string', description: 'delegate_task 返回的子任务 ID。' },
-        threadId: { type: 'string', description: '可选按子线程 ID 查询。' },
-        wait: { type: 'boolean', description: '若任务仍在运行，是否阻塞等待其结算。' },
-        timeoutMs: { type: 'number', description: 'wait=true 时的最大等待毫秒数。' },
-        includeReport: SESSION_REPORT_PROPERTIES.includeReport,
+        taskId: { type: 'string' },
+        threadId: { type: 'string' },
+        wait: { type: 'boolean', description: '运行中则阻塞至结算。' },
+        timeoutMs: { type: 'number' },
+        includeReport: BARE_SESSION_REPORT.includeReport,
       },
       required: ['taskId'],
     },
   },
   {
     name: 'task_cancel',
-    description:
-      '中断或强制终止正在运行/排队中的子任务及其下属进程树（支持优雅取消及超时自动升级 taskkill /T /F 强杀）。',
+    description: '中断子任务及进程树，超时升级强杀。',
     inputSchema: {
       type: 'object',
       properties: {
-        taskId: { type: 'string', description: '要取消的子任务 ID。' },
-        threadId: { type: 'string', description: '可选直接按线程 ID 终止。' },
-        force: { type: 'boolean', description: '是否立即强制强杀整棵子进程树（默认先尝试优雅中断）。' },
-        expectedRunId: { type: 'string', description: '可选：只中断该回合；若成员已结束该回合或进入新回合，返回 cancelState "stale_run" 而不会误杀下一轮。' },
-        reason: { type: 'string', description: '取消原因备注。' },
-        clientRequestId: { type: 'string', description: '可选幂等请求 ID。' },
+        taskId: { type: 'string' },
+        threadId: { type: 'string' },
+        force: { type: 'boolean', description: '立即强杀进程树。' },
+        expectedRunId: { type: 'string', description: '只中断该回合，已换回合报 stale_run。' },
+        reason: { type: 'string' },
+        clientRequestId: { type: 'string' },
       },
     },
   },
   {
     name: 'thread_launch',
-    description:
-      '创建并可选立即启动一个顶层独立会话线程（支持绑定独立 Git Worktree 与任意已启用引擎/扩展平台）。',
+    description: '创建顶层独立线程，可绑 Worktree。',
     inputSchema: {
       type: 'object',
       properties: {
-        ...SPEC_SELECTION_PROPERTIES,
-        title: { type: 'string', description: '会话线程标题。' },
-        message: { type: 'string', description: '可选首轮立即发送的指令文本。' },
-        cwd: { type: 'string', description: '项目工作区根目录路径。' },
-        conversationId: {
-          type: 'string',
-          description: '传入当前 <user_information> 中的 Conversation ID，将该线程绑定到当前对话看板。',
-        },
-        presetKey: { type: 'string', description: '可选切换到当前模式已勾选的成员 presetKey（规则同 delegate_task）。' },
-        role: { type: 'string', description: '可选角色分类。' },
-        provider: { type: 'string', description: '目标引擎或扩展平台 ID。' },
-        model: {
-          type: 'string',
-          description: '模型 ID，如 "gpt-6.2-sol" 或 "gpt-6.2-astra"；省略时使用角色预设模型；显式传 "__default__" 跟随客户端 / CC Switch 默认配置（Router Passthrough）。',
-        },
-        effort: {
-          type: 'string',
-          description: '思考/推理强度；省略时使用角色预设强度；显式传 "inherit" 跟随客户端默认强度，Kimi 支持 "medium" / "xhigh" 等模型原生五档。',
-        },
-        permissionMode: { type: 'string', description: '权限/沙盒模式。' },
+        ...BARE_SPEC_SELECTION,
+        title: { type: 'string' },
+        message: { type: 'string' },
+        cwd: { type: 'string' },
+        conversationId: { type: 'string' },
+        presetKey: { type: 'string' },
+        role: { type: 'string' },
+        provider: { type: 'string' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        permissionMode: { type: 'string' },
         interactionMode: { type: 'string', enum: ['default', 'plan'] },
         isolation: { type: 'string', enum: ['shared', 'worktree'] },
-        workspaceStrategy: {
-          type: 'object',
-          description: '可选高级工作区策略 { type: "root"|"existing_worktree"|"worktree", worktreePath?, baseRef?, branch? }。',
-        },
+        workspaceStrategy: { type: 'object', description: '{ type: "root"|"existing_worktree"|"worktree", worktreePath?, baseRef?, branch? }' },
         mode: { type: 'string', enum: ['async', 'wait'] },
-        ephemeral: {
-          type: 'boolean',
-          description:
-            '无痕临时会话开关：默认 false（连贯持久化以便续聊）；设为 true 则不在外部客户端留存历史记录。',
-        },
+        ephemeral: { type: 'boolean', description: 'true 不在外部客户端留存历史。' },
       },
       required: ['title'],
     },
   },
   {
     name: 'thread_list',
-    description: '列出或全文检索主/子 Agent 线程列表（含自动纳管的宿主原生对话与外部引擎线程），支持按状态、工作区与关键词过滤。',
+    description: '列出或检索主/子线程。',
     inputSchema: {
       type: 'object',
       properties: {
-        statuses: {
-          type: 'array',
-          items: { type: 'string' },
-          description: '按状态列表过滤，如 ["running", "waiting", "completed", "failed"]。',
-        },
-        status: { type: 'string', description: '单个状态过滤简写。' },
-        conversationId: {
-          type: 'string',
-          description: '传入当前 Conversation ID，仅列出归属当前对话独立看板的主/子线程。',
-        },
-        workspace: { type: 'string', description: '按工作区路径过滤。' },
-        includeSubagents: {
-          type: 'boolean',
-          description: '是否包含委派的子 Agent 线程（默认 true）。',
-        },
-        query: { type: 'string', description: '搜索标题或消息内容的关键词。' },
-        limit: { type: 'number', description: '返回数量上限（默认 50）。' },
-        cursor: { type: 'number', description: '分页偏移游标。' },
+        statuses: { type: 'array', items: { type: 'string' } },
+        status: { type: 'string' },
+        conversationId: { type: 'string', description: '仅列当前对话看板线程。' },
+        workspace: { type: 'string' },
+        includeSubagents: { type: 'boolean' },
+        query: { type: 'string' },
+        limit: { type: 'number', description: '默认 50。' },
+        cursor: { type: 'number' },
       },
     },
   },
   {
     name: 'thread_read',
-    description:
-      '分页读取指定主/子线程的时间线内容：messages 视图仅看对话结论，activity 视图包含完整思维链（Reasoning）、命令输出与文件 Diff 卡片。',
+    description: '分页读线程：messages 仅结论，activity 含推理、命令与 Diff。',
     inputSchema: {
       type: 'object',
       properties: {
-        threadId: { type: 'string', description: '目标线程 ID（childThreadId 或顶层 threadId）。' },
-        view: {
-          type: 'string',
-          enum: ['messages', 'activity', 'full'],
-          description: '读取粒度：默认 "messages"（仅对话结论）；需要思维链、命令输出与 Diff 卡片时传 "activity"。',
-        },
-        afterPosition: { type: 'number', description: '增量读取起始序号（传入后按正序向后翻页）。' },
-        limit: { type: 'number', description: '最大返回条目数（默认最近 20 条，按时间正序）。' },
-        maxCharsPerItem: { type: 'number', description: '单条文本截断上限字符数（默认 8000）。' },
-        itemId: { type: 'string', description: '针对单条超长条目（如 finalReport 截断返回的 itemId）精确切片读取的条目 ID。' },
-        textOffset: { type: 'number', description: '配合 itemId 使用的字符偏移量。' },
+        threadId: { type: 'string' },
+        view: { type: 'string', enum: ['messages', 'activity', 'full'] },
+        afterPosition: { type: 'number', description: '增量正序起始序号。' },
+        limit: { type: 'number', description: '默认最近 20 条。' },
+        maxCharsPerItem: { type: 'number', description: '默认 8000。' },
+        itemId: { type: 'string', description: '切片读单条超长条目。' },
+        textOffset: { type: 'number', description: '配合 itemId 的字符偏移。' },
       },
       required: ['threadId'],
     },
   },
   {
     name: 'thread_send',
-    description:
-      '向空闲或运行中的子 Agent 线程发送后续指令：空闲时通过原生 Session Resume 多轮无损续聊；运行中支持 Steer 即时纠偏、Queue 排入队列或 Restart 重启。',
+    description: '向子线程续发指令，运行中可 Steer、排队或重启。',
     inputSchema: {
       type: 'object',
       properties: {
-        ...SPEC_SELECTION_PROPERTIES,
-        threadId: { type: 'string', description: '目标线程 ID。' },
-        presetKey: { type: 'string', description: '可选切换到当前模式已勾选的成员 presetKey（规则同 delegate_task）。' },
-        message: { type: 'string', description: '发送给该线程的指令文本。' },
+        ...BARE_SPEC_SELECTION,
+        threadId: { type: 'string' },
+        presetKey: { type: 'string' },
+        message: { type: 'string' },
         mode: {
           type: 'string',
           enum: ['auto', 'steer', 'queue', 'restart'],
-          description:
-            '"auto"（空闲启动续聊，运行中优先 Steer 否则入队）、"steer"（运行中动态插话纠偏）、"queue"（排入下一轮队列）、"restart"（中断当前轮并以新指令重跑）。',
+          description: 'auto 空闲续聊、运行中优先 Steer 否则入队；restart 中断重跑。',
         },
-        wait: { type: 'boolean', description: '是否同步等待本轮执行完毕后返回回复。' },
-        timeoutMs: { type: 'number', description: 'wait=true 时的超时毫秒数。' },
-        freshContext: {
-          type: 'boolean',
-          description: '是否清空底层原生会话上下文重新开启新会话（默认 false 保留完整记忆）。',
-        },
-        provider: { type: 'string', description: '可选跨引擎接力切换目标引擎或扩展平台 ID。' },
-        model: {
-          type: 'string',
-          description: '可选切换本轮及后续模型，如 "gpt-6.2-sol" / "gpt-6.2-astra"；传 "__default__" 跟随客户端 / CC Switch 默认配置。',
-        },
-        effort: {
-          type: 'string',
-          description: '可选切换本轮及后续思考强度；传 "inherit" 跟随客户端默认值，Kimi 支持 "medium" / "xhigh" 等模型原生五档。',
-        },
+        wait: { type: 'boolean', description: '同步等待本轮回复。' },
+        timeoutMs: { type: 'number' },
+        freshContext: { type: 'boolean', description: '开干净新会话，默认保留记忆。' },
+        provider: { type: 'string' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
         executionIntent: { type: 'string', enum: ['read', 'write'], description: EXECUTION_INTENT_DESCRIPTION },
-        allowDisabledPreset: { type: 'boolean', description: '允许本轮临时点名使用已停用成员。' },
+        allowDisabledPreset: { type: 'boolean' },
       },
       required: ['threadId', 'message'],
     },
   },
   {
     name: 'thread_queue',
-    description:
-      '管理指定线程的待办排队消息（查看队列、修改文案、调整顺序、取消排队项、或一键 promote_to_steer 立即插队注入当前活跃轮次）。',
+    description: '管理线程排队消息，promote_to_steer 插队。',
     inputSchema: {
       type: 'object',
       properties: {
-        threadId: { type: 'string', description: '目标线程 ID。' },
-        action: {
-          type: 'string',
-          enum: ['list', 'read', 'enqueue', 'edit', 'cancel', 'reorder', 'promote_to_steer', 'clear'],
-          description: '队列管理操作类型。',
-        },
-        queueId: { type: 'string', description: '目标队列项 ID（兼容别名 queuedRunId）。' },
-        queuedRunId: { type: 'string', description: '目标队列项 ID 别名。' },
-        text: { type: 'string', description: 'edit 或 enqueue 时的消息文本。' },
-        beforeRunId: { type: 'string', description: 'reorder 时移动到该队列项之前（空则移至末尾）。' },
-        position: { type: 'number', description: 'reorder 时的目标索引位置（0-based）。' },
+        threadId: { type: 'string' },
+        action: { type: 'string', enum: ['list', 'read', 'enqueue', 'edit', 'cancel', 'reorder', 'promote_to_steer', 'clear'] },
+        queueId: { type: 'string' },
+        queuedRunId: { type: 'string' },
+        text: { type: 'string' },
+        beforeRunId: { type: 'string', description: '插到该项前，空则末尾。' },
+        position: { type: 'number' },
       },
       required: ['threadId', 'action'],
     },
   },
   {
     name: 'thread_configure',
-    description:
-      '动态调整线程绑定的引擎/扩展平台（Provider）、模型（Model）、思考强度（Effort）或权限/规划模式；省略的字段保持原值；跨引擎切换时自动准备上下文交接摘要。',
+    description: '改线程引擎、模型、档位或权限，省略保持原值。',
     inputSchema: {
       type: 'object',
       properties: {
-        threadId: { type: 'string', description: '目标线程 ID。' },
-        title: { type: 'string', description: '可选更新线程标题。' },
-        presetKey: { type: 'string', description: '可选切换到当前模式已勾选的成员 presetKey（规则同 delegate_task）。' },
-        provider: { type: 'string', description: '新引擎或扩展平台 ID。' },
-        model: {
-          type: 'string',
-          description: '新模型 ID，如 "gpt-6.2-sol" / "gpt-6.2-astra"；省略则保持原值；显式传 "__default__" 跟随客户端 / CC Switch 默认配置（Router Passthrough）。',
-        },
-        effort: {
-          type: 'string',
-          description: '新思考强度；省略则保持原值；显式传 "inherit" 跟随客户端默认值，Kimi 支持 "medium" / "xhigh" 等模型原生五档。',
-        },
-        permissionMode: { type: 'string', description: '新权限/沙盒模式。' },
+        threadId: { type: 'string' },
+        title: { type: 'string' },
+        presetKey: { type: 'string' },
+        provider: { type: 'string' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        permissionMode: { type: 'string' },
         interactionMode: { type: 'string', enum: ['default', 'plan'] },
       },
       required: ['threadId'],
@@ -519,194 +385,106 @@ export const MCP_TOOLS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        ...SPEC_SELECTION_PROPERTIES,
-        cwd: { type: 'string', description: '被审查的 Git 仓库或 Worktree 绝对路径。' },
-        conversationId: {
-          type: 'string',
-          description: DELEGATE_TASK_PROPERTIES.conversationId.description,
-        },
-        threadId: { type: 'string', description: '按线程定位 Worktree。' },
-        worktreeId: { type: 'string', description: '隔离 Worktree ID。' },
+        ...BARE_SPEC_SELECTION,
+        cwd: { type: 'string', description: '被审 Git 仓库或 Worktree 绝对路径。' },
+        conversationId: { type: 'string' },
+        threadId: { type: 'string' },
+        worktreeId: { type: 'string' },
         reviewMode: {
           type: 'string', enum: ['review_and_fix', 'read_only', 'ephemeral', 'persistent'], default: 'review_and_fix',
-          description: '默认审改并复用终审成员。ephemeral 为单次无痕。',
+          description: 'ephemeral 为单次无痕。',
         },
         readOnly: { type: 'boolean', default: false, description: '强制只读沙盒，仅 Codex 支持。' },
-        presetKey: { type: 'string', description: '选已启用评审成员，缺省取 ★ 首选。' },
-        degradeToHostSelfReview: { type: 'boolean', description: '评审组为空时确认降级为主会话自行审查。' },
-        allowModeOverride: { type: 'boolean', description: '保留的旧参数，无法覆盖模式策略。' },
-        allowDisabledPreset: { type: 'boolean', description: '允许本轮临时点名使用已停用评审成员。' },
-        provider: { type: 'string', description: '终审引擎，默认跟随所选评审成员配置。' },
-        permissionMode: { type: 'string', description: '覆盖终审权限，read-only 强制只读。' },
-        ephemeral: { type: 'boolean', default: false, description: '仅本轮无痕，不复用成员。' },
-        scope: {
-          type: 'string',
-          enum: ['uncommitted', 'branch', 'commit'],
-          description: '默认未提交改动。branch 对比基准分支，commit 审查指定提交。',
-        },
-        baseBranch: { type: 'string', description: 'branch 范围的基准分支。' },
-        commitSha: { type: 'string', description: 'commit 范围的提交 SHA。' },
-        model: {
-          type: 'string',
-          description: '缺省用评审预设，"__default__" 跟随客户端。',
-        },
-        effort: {
-          type: 'string',
-          description: '缺省用评审预设，"inherit" 跟随客户端。',
-        },
-        prompt: { type: 'string', description: '可选附加审查重点提示词。' },
-        mode: {
-          type: 'string',
-          enum: ['async', 'wait'],
-          default: 'async',
-          description: 'async 回 taskId，用 task_status 查结算。wait 同步等待。',
-        },
-        timeoutMs: {
-          type: 'number',
-          description: DELEGATE_TASK_PROPERTIES.timeoutMs.description,
-        },
-        ...SESSION_REPORT_PROPERTIES,
+        presetKey: { type: 'string', description: '已启用评审成员，缺省取 ★。' },
+        degradeToHostSelfReview: { type: 'boolean', description: '评审组为空时降级主会话自审。' },
+        allowModeOverride: { type: 'boolean' },
+        allowDisabledPreset: { type: 'boolean' },
+        provider: { type: 'string' },
+        permissionMode: { type: 'string', description: 'read-only 强制只读。' },
+        ephemeral: { type: 'boolean', default: false },
+        scope: { type: 'string', enum: ['uncommitted', 'branch', 'commit'] },
+        baseBranch: { type: 'string' },
+        commitSha: { type: 'string' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        prompt: { type: 'string' },
+        mode: { type: 'string', enum: ['async', 'wait'], default: 'async', description: 'async 回 taskId 经 task_status 查结算。' },
+        timeoutMs: { type: 'number' },
+        ...BARE_SESSION_REPORT,
       },
     },
   },
   {
     name: 'worktree_diff',
-    description:
-      '查看变更文件、增删行数、规范触碰与越界路径。按需取 Unified Diff，listOnly 可列出托管 Worktrees。',
+    description: '查变更文件、增删行数、规范触碰与越界路径。',
     inputSchema: {
       type: 'object',
       properties: {
-        threadId: { type: 'string', description: '关联该 Worktree 的线程 ID。' },
-        worktreeId: { type: 'string', description: 'Worktree 记录 ID。' },
-        worktreePath: { type: 'string', description: '可选直接指定 Worktree 目录路径。' },
-        cwd: { type: 'string', description: '主仓库路径（用于 listOnly 过滤）。' },
-        filePath: { type: 'string', description: '可选仅查看指定相对路径单文件的 Diff。' },
-        includePatch: { type: 'boolean', default: false, description: '传 true 或指定 filePath 时附 Unified Diff。' },
-        expectedTargetPaths: { type: 'array', items: { type: 'string' }, description: '用于检测越界的路径或匹配规则，缺省使用线程声明。' },
-        listOnly: { type: 'boolean', description: '设为 true 时仅列出活跃 Worktrees 摘要列表。' },
+        threadId: { type: 'string' },
+        worktreeId: { type: 'string' },
+        worktreePath: { type: 'string' },
+        cwd: { type: 'string', description: '主仓库路径（listOnly 过滤）。' },
+        filePath: { type: 'string', description: '仅看该相对路径单文件 Diff。' },
+        includePatch: { type: 'boolean', default: false, description: 'true 或传 filePath 时附 Unified Diff。' },
+        expectedTargetPaths: { type: 'array', items: { type: 'string' }, description: '越界检测路径，缺省用线程声明。' },
+        listOnly: { type: 'boolean' },
       },
     },
   },
   {
     name: 'worktree_integrate',
-    description:
-      '将子 Agent 在独立 Git Worktree 中完成的修改经冲突预检后一键合入主工作区（支持 apply_unstaged 补丁应用、squash_merge、merge_noff 及安全清理 Worktree）。',
+    description: '预检冲突后把 Worktree 改动合入主工作区。',
     inputSchema: {
       type: 'object',
       properties: {
-        threadId: { type: 'string', description: '关联该 Worktree 的线程 ID。' },
-        worktreeId: { type: 'string', description: '目标 Worktree ID。' },
-        worktreePath: { type: 'string', description: '可选直接传入 Worktree 路径。' },
-        cwd: { type: 'string', description: '主工作区 Git 仓库路径。' },
+        threadId: { type: 'string' },
+        worktreeId: { type: 'string' },
+        worktreePath: { type: 'string' },
+        cwd: { type: 'string' },
         strategy: {
           type: 'string',
           enum: ['apply_unstaged', 'squash_merge', 'merge_noff', 'cherry_pick', 'cleanup_only'],
-          description:
-            '合入方式：默认 "apply_unstaged"（不切换主分支直接应用补丁）；"squash_merge"（压缩合并提交）；"merge_noff"（保留分支历史合并）；"cleanup_only"（仅安全卸载清理 Worktree）。',
+          description: '默认 apply_unstaged 不切分支应用补丁。',
         },
-        targetBranch: { type: 'string', description: '分支合并策略下的目标分支。' },
-        commitMessage: { type: 'string', description: '自动提交或 Squash 时的提交信息。' },
-        cleanupAfter: {
-          type: 'boolean',
-          description: '合入成功后是否自动执行 Windows NTFS Junction 安全清理移除该 Worktree（默认 false）。',
-        },
-        forceCleanup: {
-          type: 'boolean',
-          description: 'strategy="cleanup_only" 时是否允许强制移除含未合入修改的 Worktree。',
-        },
+        targetBranch: { type: 'string' },
+        commitMessage: { type: 'string' },
+        cleanupAfter: { type: 'boolean', description: '合入后清理 Worktree，默认 false。' },
+        forceCleanup: { type: 'boolean', description: 'cleanup_only 时强删含未合入改动的 Worktree。' },
       },
     },
   },
   {
     name: 'studio_status',
-    description:
-      '查询 AgentTower 守护进程健康状况、当前活跃运行数、三档编排模式与分模式阵容、已接入扩展平台数量、独立浏览器监控台 URL（studioUrl）以及右侧面板一键唤起胶囊链接。',
+    description: '查守护进程健康、编排模式、阵容与 studioUrl。',
     inputSchema: {
       type: 'object',
       properties: {
-        conversationId: {
-          type: 'string',
-          description: '传入当前 <user_information> 中的 Conversation ID，查询该独立对话看板的实时统计。',
-        },
-        workspace: { type: 'string', description: '可选按项目工作区过滤统计。' },
+        conversationId: { type: 'string' },
+        workspace: { type: 'string' },
       },
     },
   },
   {
     name: 'manage_providers',
-    description:
-      '开放平台扩展中心（Provider & ACP Extension Hub）管理工具：支持列出内置主流扩展平台预设（OpenCode / DSH / ZCode / Gemini CLI / Qwen Code / Cursor / Grok / Kiro / Goose / Aider）及本机二进制探测状态（list_templates）、真机握手探测并自动拉取模型列表（probe）、保存/启用自定义 ACP、ZCode 或 CLI 平台（save）、以及停用移除平台（remove）。',
+    description: '扩展平台：list_templates 列模板，probe 拉模型，save 保存启用，remove 移除。',
     inputSchema: {
       type: 'object',
       properties: {
-        action: {
-          type: 'string',
-          enum: ['list_templates', 'probe', 'save', 'remove'],
-          description:
-            '"list_templates" 查看内置模板与已接入平台；"probe" 实时握手探测平台支持的模型与模式；"save" 保存并启用扩展平台；"remove" 移除扩展平台。',
-        },
-        id: {
-          type: 'string',
-          description: '扩展平台唯一标识 ID（如 "opencode"、"dsh"、"zcode"、"gemini-cli"、"qwen-code"、"cursor"、"grok"、"kiro"、"goose"、"aider" 或自定义 ID）。',
-        },
-        name: {
-          type: 'string',
-          description: '平台显示名称（save 时使用，如 "OpenCode ACP"）。',
-        },
-        protocol: {
-          type: 'string',
-          enum: ['acp', 'cli', 'zcode'],
-          description: '接入协议类型："acp" 为标准 JSON-RPC 2.0 over Stdio ACP 协议；"zcode" 为 ZCode 官方 app-server stdio 协议；"cli" 为命令行占位符模板模式。',
-        },
-        envPolicy: {
-          type: 'string',
-          enum: ['minimal', 'inherit'],
-          description: '子进程环境变量策略："minimal" 极简隔离（仅透传基础运行环境与本平台密钥），"inherit" 继承当前终端全部环境变量。',
-        },
-        command: {
-          type: 'string',
-          description: '可执行文件名称或绝对路径（如 "opencode"、"dsh"、"zcode"、"gemini"、"aider"）。',
-        },
-        args: {
-          type: 'array',
-          items: { type: 'string' },
-          description: '启动参数数组（如 ["acp"]、["--profile", "acp"] 或 ["app-server", "--stdio"]）。',
-        },
-        argsTemplate: {
-          type: 'array',
-          items: { type: 'string' },
-          description:
-            'CLI 模板参数数组（支持占位符 {{model}}、{{effort}}、{{prompt}}、{{cwd}}，如 ["--model", "{{model}}", "--yes-always", "--message", "{{prompt}}"]）。',
-        },
-        env: {
-          type: 'object',
-          description: '可选自定义环境变量键值对（服务端仅持久化并回显脱敏键名，绝不明文回显敏感值）。',
-        },
-        cwd: {
-          type: 'string',
-          description: 'probe 探测时使用的工作目录路径。',
-        },
-        models: {
-          type: 'array',
-          items: { type: 'object' },
-          description: 'save 时可选传入的模型列表（若省略可由 probe 结果或默认模型自动填充）。',
-        },
-        defaultModel: {
-          type: 'string',
-          description: '该扩展平台的默认模型 ID。',
-        },
-        enabled: {
-          type: 'boolean',
-          description: 'save 时是否立即启用该平台（默认 true）。',
-        },
-        timeoutMs: {
-          type: 'number',
-          description: 'probe 握手探测超时毫秒数（默认 6000）。',
-        },
-        config: {
-          type: 'object',
-          description: 'save 操作时可选嵌套传入的完整平台配置对象。',
-        },
+        action: { type: 'string', enum: ['list_templates', 'probe', 'save', 'remove'] },
+        id: { type: 'string' },
+        name: { type: 'string' },
+        protocol: { type: 'string', enum: ['acp', 'cli', 'zcode'], description: 'cli 走参数模板，其余走 stdio 协议。' },
+        envPolicy: { type: 'string', enum: ['minimal', 'inherit'], description: 'minimal 仅透传基础环境与本平台密钥。' },
+        command: { type: 'string' },
+        args: { type: 'array', items: { type: 'string' } },
+        argsTemplate: { type: 'array', items: { type: 'string' }, description: 'CLI 参数模板，占位符 {{model}} {{effort}} {{prompt}} {{cwd}}。' },
+        env: { type: 'object', description: '自定义环境变量，仅回显脱敏键名。' },
+        cwd: { type: 'string' },
+        models: { type: 'array', items: { type: 'object' } },
+        defaultModel: { type: 'string' },
+        enabled: { type: 'boolean' },
+        timeoutMs: { type: 'number', description: 'probe 超时，默认 6000。' },
+        config: { type: 'object' },
       },
       required: ['action'],
     },

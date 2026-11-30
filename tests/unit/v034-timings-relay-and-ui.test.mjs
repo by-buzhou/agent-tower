@@ -362,6 +362,23 @@ test("v0.3.4 relay 模式 4KB 轻量规范预算：保留 00-plugin 与强命中
   assert.match(relayRes.full.prompt, /^\.agent-tower\/spec\/02-coding\/fuzzy-path\.md$/m);
   assert.doesNotMatch(relayRes.full.prompt, /仅靠关键词命中的可选参考规范/);
 
+  // When singleMaxKb is raised (e.g. 3 KB), relay budget adapts to max(4096, 2 * singleMaxBytes) = 6144 B
+  const relayAdaptive = assembleSpecPrompt({
+    inventory,
+    cwd: repo,
+    repoRoot: repo,
+    role: "executor",
+    rawPrompt,
+    dynamicPrompt: rawPrompt,
+    selection,
+    transport: "stdin",
+    orchestrationMode: "relay",
+    specLimits: { singleMaxKb: 3, totalMaxKb: 16 },
+  });
+  const adaptiveItems = new Map(relayAdaptive.full.meta.items.map(it => [it.id, it]));
+  assert.equal(adaptiveItems.get("req-core")?.tier, "inline");
+  assert.equal(adaptiveItems.get("opt-core-heavy")?.tier, "inline", "调高单篇上限后 relay 自适应保底 2×单篇上限可容纳第二张强命中卡");
+
   // Compare with complex (standard) mode and argv mode
   const complexRes = assembleSpecPrompt({
     inventory,

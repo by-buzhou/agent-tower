@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createOrchestrator } from "../../core/orchestrator.mjs";
+import { createScopePolicyModule } from "../../core/orchestrator/scope-policy.mjs";
 import { inferCallingHostConversation } from "../../core/engines/agy-native.mjs";
 import { offlineCatalog, project } from "../helpers/fixtures.mjs";
 import { runsRoot, withProjectSandbox } from "../helpers/sandbox.mjs";
@@ -72,6 +73,7 @@ test("陌生空白项目与无目录闲聊 direct 轮询零注入零写盘，rel
 
     const blankBootstrap = await tower.getBootstrap({ conversationId: blankConversation, appDataDir, workspace: blankDir });
     assert.equal(blankBootstrap.threads.length, 0);
+    assert.deepEqual(blankBootstrap.projectSpecs, []);
     await tower.getEvents({ conversationId: blankConversation, appDataDir, workspace: blankDir });
     await tower.getEvents({ conversationId: blankConversation, appDataDir, workspace: blankDir });
 
@@ -93,6 +95,68 @@ test("陌生空白项目与无目录闲聊 direct 轮询零注入零写盘，rel
     assert.ok(relayBootstrap.threads.some(thread => thread.id === nativeThread.id));
     assert.equal(fs.existsSync(path.join(blankDir, ".agent-tower", "conversations", "tower.sqlite")), true);
   } finally {
+    await tower.shutdown();
+  }
+}));
+
+test("未接管宿主同步保留活跃绑定并清除旧指纹，跳过 SQLite 工单计数", () => withProjectSandbox("v028-sync-fast", async dir => {
+  const cwd = project(dir, "repo");
+  const dataDir = path.join(dir, "control");
+  const conversationId = "f37c2da6-9725-4f39-b9ea-2411e3b17fa8";
+  const tower = createOrchestrator({ dataDir, defaultStudioRoot: cwd, catalogLoader: offlineCatalog });
+  try {
+    const playbookFingerprints = new Map([[conversationId, { modeFingerprint: "relay" }]]);
+    const db = { ...tower.db, listWorkCountsByThread: () => assert.fail("未接管宿主同步不得跨库计数") };
+    const scope = createScopePolicyModule({
+      db, dataDir, repoRootCache: new Map(), activeRuns: new Map(), playbookFingerprints,
+      hostContext: {}, hostSync: { buildHostEnvForDriver: () => ({}), findThreadByHostConversationId: () => null },
+    });
+    const result = scope.getConversationPolicy({ conversationId, workspace: cwd, syncHostPlaybook: true });
+    assert.deepEqual([result.projectEnabled, result.runningCount, result.queuedCount, result.playbookInject], [false, 0, 0, null]);
+    assert.equal(scope.getLastActiveHost()?.rootConversationId, conversationId);
+    assert.equal(path.normalize(scope.getLastActiveHost().workspace), path.normalize(cwd));
+    assert.equal(playbookFingerprints.has(conversationId), false);
+  } finally {
+    await tower.shutdown();
+  }
+}));
+
+test("Bootstrap 只在接管且启用 Spec 时返回规范，关闭接管等待温热池排空", () => withProjectSandbox("v028-bootstrap-spec", async dir => {
+  const cwd = project(dir, "repo");
+  const tower = createOrchestrator({ dataDir: path.join(dir, "control"), defaultStudioRoot: cwd, catalogLoader: offlineCatalog });
+  const file = path.join(cwd, ".agent-tower", "spec", "01-business", "rule.md");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "---\nid: rule\n---\n规范正文");
+  const conversationId = "bootstrap-spec";
+  let drained = 0;
+  let finishDrain;
+  const drain = new Promise(resolve => { finishDrain = resolve; });
+  tower.engineManager.drainWarmPool = async () => {
+    drained++;
+    await drain;
+  };
+  try {
+    tower.db.setProjectEnabled(cwd, true);
+    const bootstrap = () => tower.getBootstrap({ workspace: cwd });
+    assert.deepEqual((await bootstrap()).projectSpecs.map(row => row.key), ["business/rule"]);
+    tower.db.setProjectSpecEnabled(cwd, false);
+    assert.deepEqual((await bootstrap()).projectSpecs, []);
+    tower.db.setProjectSpecEnabled(cwd, true);
+    assert.equal(drained, 0);
+
+    let settled = false;
+    const disabled = tower.setConversationPolicy({ conversationId, workspace: cwd, projectEnabled: false })
+      .then(result => { settled = true; return result; });
+    await tickUntil(() => drained === 1, "关闭接管应调用温热池排空");
+    assert.equal(settled, false);
+    finishDrain();
+    await disabled;
+    const passive = await bootstrap();
+    assert.equal(passive.projectConfig.specEnabled, true);
+    assert.equal(passive.projectConfig.enabled, false);
+    assert.deepEqual(passive.projectSpecs, []);
+  } finally {
+    finishDrain();
     await tower.shutdown();
   }
 }));

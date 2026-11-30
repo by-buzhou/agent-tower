@@ -191,6 +191,7 @@ const C = await mod("config-view.js");
 const M = await mod("members-view.js");
 const ST = await mod("stream.js");
 const COMP = await mod("composer.js");
+const BV = await mod("board-view.js");
 const { state } = S;
 const flush = () => new Promise((r) => nativeSetTimeout(r, 0));
 const until = async (fn, label) => {
@@ -524,17 +525,41 @@ test("可插拔 Spec 关停：总开关 setEnabled、项目规范卡片折叠、
   assert.match(els.get("project-specs-summary").innerHTML, /未接入/);
   assert.match(els.get("btn-project-spec-enabled").title, /未接入项目规范（点击开启）/);
 
-  // 阵容页：复杂阶段栏「规范维护」置灰已停用；维护组折叠为停用引导；军师 / 执行 / 评审组照常
+  // 阵容页：复杂阶段栏「规范维护」置灰已停用；维护组默认折叠（组头提示点击展开）；军师 / 执行 / 评审组照常
+  state.curatorSpecOffExpanded = false;
   C.setSettingsPane("roles");
   C.renderSettingsView();
-  const grid = els.get("role-presets-grid").innerHTML;
+  let grid = els.get("role-presets-grid").innerHTML;
+  const curatorPart = () => grid.slice(grid.indexOf('class="pool-curator-row"'));
   assert.match(grid, /class="mode-flow-stage is-curation is-off is-spec-off" data-curation-auto-toggle data-fk="flow:curator" aria-pressed="false" disabled/);
   assert.match(grid, /<span class="mode-flow-state">已停用<\/span>/);
-  assert.match(grid, /data-curation-spec-off>本项目未开启项目规范，规范维护官已停用/);
-  assert.match(grid, /data-goto-project-pane[^>]*>前往「项目规范」开启<\/button>/);
+  assert.match(curatorPart(), /class="pool-group pool-group--curator is-collapsed is-spec-off"/);
+  assert.match(curatorPart(), /data-pool-toggle="curator"[^>]*aria-expanded="false"/);
+  assert.match(curatorPart(), /data-curator-fold-hint>开启项目规范后生效 · 点击展开<\/span>/);
+  assert.doesNotMatch(curatorPart(), /data-curation-spec-off|data-member-key=/, "默认折叠成员行与停用引导");
   assert.match(grid, /role="switch" aria-checked="false" data-curation-auto-toggle data-fk="stage:curator" disabled/);
-  assert.doesNotMatch(grid.slice(grid.indexOf('class="pool-curator-row"')), /data-member-key="curator_codex"/);
   assert.match(grid, /data-pool-group="reviewer"[\s\S]*data-member-key="reviewer"/, "评审组不受影响");
+  // 点击组头展开：停用引导与成员行出现；不污染常规折叠集合，再次点击收起
+  C.togglePoolGroup("curator");
+  assert.equal(state.curatorSpecOffExpanded, true);
+  assert.equal(state.collapsedGroups.has("curator"), false);
+  C.renderSettingsView();
+  grid = els.get("role-presets-grid").innerHTML;
+  assert.match(curatorPart(), /data-pool-toggle="curator"[^>]*aria-expanded="true"/);
+  assert.match(curatorPart(), /data-curator-fold-hint>开启项目规范后生效 · 点击收起<\/span>/);
+  assert.match(curatorPart(), /data-curation-spec-off>本项目未开启项目规范，规范维护官已停用/);
+  assert.match(curatorPart(), /data-goto-project-pane[^>]*>前往「项目规范」开启<\/button>/);
+  assert.match(curatorPart(), /class="set-group pool-list"/);
+  C.togglePoolGroup("curator");
+  assert.equal(state.curatorSpecOffExpanded, false);
+  // 全局默认成员池始终按常规折叠集合（默认展开，无折叠提示）
+  C.setSettingsPane("global-roles");
+  C.renderSettingsView();
+  const globalGrid = els.get("global-role-presets-grid").innerHTML;
+  assert.match(globalGrid, /class="pool-group pool-group--curator"[^>]*data-pool-group="curator"/);
+  assert.match(globalGrid, /data-pool-toggle="curator"[^>]*aria-expanded="true"/);
+  assert.doesNotMatch(globalGrid, /data-curator-fold-hint/);
+  C.setSettingsPane("roles");
   assert.deepEqual(S.modeProfileIssues("complex").filter((i) => i.group === "curator"), []);
 
   // 维护官全入口在前端先行拦截（不发 RPC）
@@ -877,4 +902,96 @@ test("按项目接管开关、纯原生透传胶囊/浮层/横幅、事件同步
   await saving;
   assert.equal(S.currentProjectConfig().workspace, B);
   assert.equal(S.isProjectEnabled(), true);
+});
+
+test("v0.3.8 方案 A：未接管保留 5 Tab、收起底栏、空看板一键选模式接管引导卡且不重复堆叠顶部横幅，接管后恢复", async () => {
+  const html = read("index.html");
+  const empty = html.slice(html.indexOf('id="board-empty-state"'), html.indexOf('id="board-toolbar"'));
+  assert.match(empty, /<div id="board-empty-default" class="empty-card">/);
+  assert.match(empty, /<div id="board-passthrough-guide" class="empty-card passthrough-guide" hidden>[\s\S]*纯原生透传 · 一键选模式启用接管/);
+  assert.deepEqual([...empty.matchAll(/data-passthrough-enable="(\w+)">([^<]+)</g)].map((m) => [m[1], m[2]]),
+    [["relay", "⚡ 以简单模式启用接管"], ["complex", "🧠 以复杂模式启用接管"], ["direct", "仅启用接管（直出）"]]);
+  assert.deepEqual([...html.matchAll(/<button[^>]*role="tab"[^>]*data-view="([^"]+)"/g)].map((m) => m[1]), ["board", "members", "diff", "settings", "global"]);
+  assert.match(read("ui", "events.js"), /board-passthrough-guide[\s\S]*?data-passthrough-enable[\s\S]*?handleEnableFromPassthroughGuide/);
+
+  resetAll();
+  const guideBtns = ["relay", "complex", "direct"].map((m) => makeEl("", { passthroughEnable: m }));
+  els.set("board-passthrough-guide", Object.assign(makeEl("board-passthrough-guide"), { querySelectorAll: () => guideBtns }));
+  state.boardMessages = [];
+  state.projectConfig = S.normalizeProjectConfig(cfgOf(A, { enabled: false, enabledCustomized: true }));
+  state.activeView = "board";
+  state.composerPopoverOpen = true;
+  const renderAll = () => {
+    COMP.renderMainViewTabs();
+    COMP.renderDispatchPausedStrip();
+    COMP.renderComposerState();
+    BV.renderBoardView();
+  };
+  renderAll();
+  assert.deepEqual([S.isPassthroughUi(), S.shouldShowPassthroughGuide()], [true, true]);
+  assert.equal(els.get("studio-app").dataset.passthrough, "true");
+  assert.equal(els.get("at-composer").hidden, true, "未接管收起底部发送栏");
+  assert.equal(state.composerPopoverOpen, false);
+  assert.equal(els.get("composer-config-popover").hidden, true);
+  assert.deepEqual([els.get("board-empty-state").hidden, els.get("board-passthrough-guide").hidden, els.get("board-empty-default").hidden], [false, false, true]);
+  assert.equal(els.get("dispatch-paused-strip").hidden, true, "空看板不重复堆叠顶部透传横幅");
+  assert.ok(guideBtns.every((b) => b.disabled === false));
+  // members / diff 视图保留顶部开启接管入口
+  for (const view of ["members", "diff"]) {
+    state.activeView = view;
+    COMP.renderDispatchPausedStrip();
+    assert.equal(els.get("dispatch-paused-strip").hidden, false, view);
+    assert.match(els.get("dispatch-paused-strip").innerHTML, /data-project-passthrough="enable"/);
+  }
+  state.activeView = "board";
+
+  // 非法模式 / 在途切换期间忽略点击
+  assert.equal(await COMP.handleEnableFromPassthroughGuide("bogus"), false);
+  state.modeSwitching = "relay";
+  BV.renderBoardView();
+  assert.ok(guideBtns.every((b) => b.disabled === true), "切换在途禁用引导按钮");
+  assert.equal(guideBtns[0].attrs["aria-busy"], "true");
+  assert.equal(await COMP.handleEnableFromPassthroughGuide("complex"), false);
+  state.modeSwitching = null;
+  assert.equal(rpcLog.length, 0);
+
+  // 一键以复杂模式启用接管 → setConversationPolicy；启用后在看板恢复底栏、回到默认空态引导
+  rpcHandler = (method, params) => (method === "setConversationPolicy" ? {
+    ok: true,
+    projectConfig: cfgOf(A, { enabled: true, enabledCustomized: true }),
+    conversationPolicy: { conversationId: "conv-v030", rootConversationId: "conv-v030", orchestrationMode: params.orchestrationMode, dispatchEnabled: params.orchestrationMode !== "direct", projectEnabled: true, nativePassthrough: false, policyRevision: 1, source: "explicit" },
+  } : {});
+  assert.equal(await COMP.handleEnableFromPassthroughGuide("complex"), true);
+  const call = rpcLog.find((r) => r.method === "setConversationPolicy").params;
+  assert.deepEqual([call.conversationId, call.workspace, call.projectEnabled, call.orchestrationMode], ["conv-v030", A, true, "complex"]);
+  assert.equal(S.isProjectEnabled(), true);
+  renderAll();
+  assert.equal(els.get("studio-app").dataset.passthrough, undefined);
+  assert.equal(els.get("at-composer").hidden, false, "启用接管后恢复底栏");
+  assert.deepEqual([els.get("board-passthrough-guide").hidden, els.get("board-empty-default").hidden], [true, false]);
+  assert.equal(els.get("dispatch-paused-strip").hidden, true, "复杂模式派发开启无横幅");
+
+  // 仅启用接管（直出）：同样带 projectEnabled: true
+  state.projectConfig = S.normalizeProjectConfig(cfgOf(A, { enabled: false, enabledCustomized: true }));
+  rpcLog.length = 0;
+  assert.equal(await COMP.handleEnableFromPassthroughGuide("direct"), true);
+  assert.deepEqual([rpcLog[0].params.projectEnabled, rpcLog[0].params.orchestrationMode], [true, "direct"]);
+
+  // 非空看板：未接管仍收起底栏，但不展示引导卡，顶部横幅保留开启入口
+  state.projectConfig = S.normalizeProjectConfig(cfgOf(A, { enabled: false, enabledCustomized: true }));
+  state.boardMessages = [{ id: "m1", text: "hi" }];
+  renderAll();
+  assert.deepEqual([S.isPassthroughUi(), S.shouldShowPassthroughGuide()], [true, false]);
+  assert.equal(els.get("at-composer").hidden, true);
+  assert.equal(els.get("dispatch-paused-strip").hidden, false);
+
+  // 未绑定对话：收起底栏但不展示接管引导卡（顶部为中性未绑定提示）
+  state.boardMessages = [];
+  state.conversationUnbound = true;
+  renderAll();
+  assert.deepEqual([S.isPassthroughUi(), S.shouldShowPassthroughGuide()], [true, false]);
+  assert.equal(els.get("at-composer").hidden, true);
+  assert.deepEqual([els.get("board-passthrough-guide").hidden, els.get("board-empty-default").hidden], [true, false]);
+  assert.equal(els.get("dispatch-paused-strip").hidden, false);
+  state.conversationUnbound = false;
 });

@@ -73,7 +73,7 @@ test("成员池归一化、三档手册与自定义模式归一化", () => {
     assert.match(text, new RegExp(`mode="${mode}" rev="4"`));
     if (mode !== "direct") assert.match(text, /swarm:executor_hydrogen\/gemini-4-hydrogen-high/);
     assert.match(text, /<agent_tower_mode mode="[^"]+"[\s\S]*<\/agent_tower_mode>/);
-    assert.ok(text.split("\n").length >= 6 && text.split("\n").length <= 8);
+    assert.ok(Buffer.byteLength(text) <= 1400);
   }
   assert.match(buildModePlaybook({ orchestrationMode: "custom:alpha", customPipelines: { alpha: { identity: "I", dispatch: "D", review: "R", output: "O" } } }), /复杂自定义模式/);
   assert.equal(normalizeOrchestrationMode("simple"), "relay");

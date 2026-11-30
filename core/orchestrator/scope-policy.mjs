@@ -31,10 +31,9 @@ const SPEC_INDEX_LINK = ".agent-tower/spec/INDEX.md";
 const SPEC_MAINTENANCE = "【规范维护】主会话与干活成员只读消费项目规范，由专职规范维护官提案，经用户确认后落盘。";
 const singleLine = text => text.replace(/[<>]/g, char => char === "<" ? "&lt;" : "&gt;").replace(/[\r\n\t]+/g, " ");
 
-const HOST_DOC_PATHS = [
-  ".agent-tower/docs/ROADMAP.md", ".agent-tower/docs/evolution/INDEX.md",
-  ".agent-tower/councils/INDEX.md", ".agent-tower/plans/INDEX.md",
-];
+const DIRECT_DOC_PATHS = [".agent-tower/docs/ROADMAP.md", ".agent-tower/docs/evolution/INDEX.md"];
+const RELAY_DOC_PATHS = [".agent-tower/docs/ROADMAP.md", ".agent-tower/plans/INDEX.md"];
+const COMPLEX_DOC_PATHS = [...RELAY_DOC_PATHS, ".agent-tower/docs/evolution/INDEX.md", ".agent-tower/councils/INDEX.md"];
 
 function fileStamp(file) {
   try {
@@ -43,14 +42,14 @@ function fileStamp(file) {
   } catch { return null; }
 }
 
-function readHostProjectContext(root, specEnabled) {
+function readHostProjectContext(root, specEnabled, orchestrationMode) {
   const empty = { projectContextBlock: "", contextHash: "" };
   if (!root) return empty;
   const specs = specEnabled ? readProjectSpecs(root).specs : [];
   const roadmap = resolveRoadmapDocPath(root);
-  const evolution = resolveEvolutionIndexPath(root);
-  const councils = hasCouncilsIndex(root);
-  const plans = hasPlansIndex(root);
+  const evolution = orchestrationMode !== "relay" ? resolveEvolutionIndexPath(root) : "";
+  const councils = orchestrationMode === "complex" && hasCouncilsIndex(root);
+  const plans = orchestrationMode !== "direct" && hasPlansIndex(root);
   if (!specs.length && !roadmap && !evolution && !councils && !plans) return empty;
 
   // Include spec revisions and titles in the fingerprint even when their visible path has not changed.
@@ -71,7 +70,8 @@ function readHostProjectContext(root, specEnabled) {
   for (const [index, spec] of specs.entries()) {
     const rawTitle = spec.title && spec.title !== spec.id ? spec.title.trim() : "";
     const shortTitle = rawTitle ? ` · ${rawTitle.length > 26 ? `${rawTitle.slice(0, 25)}…` : rawTitle}` : "";
-    const line = singleLine(`- ${spec.key}${spec.required ? " [必读]" : ""}${spec.scopes.length ? ` · scopes: ${spec.scopes.join(", ")}` : ""}${shortTitle} (${spec.relPath})`);
+    const shortScopes = spec.scopes.length ? ` · scopes: ${spec.scopes.slice(0, 3).join(", ")}${spec.scopes.length > 3 ? ", …" : ""}` : "";
+    const line = singleLine(`- ${spec.key}${spec.required ? " [必读]" : ""}${shortScopes}${shortTitle} (${spec.relPath})`);
     const remaining = specs.length - index - 1;
     const preview = render(remaining ? [line, overflow(remaining)] : [line]);
     if (Buffer.byteLength(preview) > PROJECT_CONTEXT_LIMIT) {
@@ -591,19 +591,20 @@ export function createScopePolicyModule(ctx) {
   function getConversationPolicy(params = {}) {
     const guardedTool = guardedHostTools.has(params?.hostToolName) || (!params?.hostToolName && params?.hostToolArgs !== undefined);
     const root = typeof params === "string" ? params : policyRoot(params, { strictIncomplete: guardedTool });
-    const globalSettingsStamp = params?.syncHostPlaybook === true && ctx.dataDir ? fileStamp(path.join(ctx.dataDir, "global-settings.json")) : null;
+    const syncHostPlaybook = params?.syncHostPlaybook === true;
     const scopeParams = typeof params === "string" ? {} : params;
     const hostWorkspaceId = (params?.syncHostPlaybook === true || guardedTool) && (root || params.conversationId);
     const candidate = hostWorkspaceId ? hostProjectRoot(hostWorkspaceId, scopeParams) : configWorkspace(scopeParams, root);
     const workspace = normalizeProjectPath(resolveSyncWorkspace(candidate));
     const settings = ctx.db.getSettings(workspace);
     const policy = readConversationPolicy(root, settings, workspace);
-    const counts = conversationWorkCounts(root);
+    const passthrough = syncHostPlaybook && !policy.projectEnabled;
+    const counts = passthrough ? { runningCount: 0, queuedCount: 0 } : conversationWorkCounts(root);
     let activeMode;
     const readActiveMode = () => activeMode ??= getActiveModeSummary(root, { policy, settings, counts });
     const responseBase = () => ({ ...policy, ...counts, ...hostToolGate(root, params || {}, settings, policy, readActiveMode, workspace), activeMode: readActiveMode() });
-    if (params?.syncHostPlaybook !== true) return responseBase();
-    if (!policy.projectEnabled) {
+    if (!syncHostPlaybook) return responseBase();
+    if (passthrough) {
       recordActiveHost(root, params, workspace || null);
       if (root) ctx.playbookFingerprints.delete(root.toLowerCase());
       return { ...responseBase(), playbookInject: null };
@@ -635,32 +636,38 @@ export function createScopePolicyModule(ctx) {
     const previous = ctx.playbookFingerprints.get(key);
     const lastInitialNumSteps = typeof params.initialNumSteps === "number" ? params.initialNumSteps : previous?.lastInitialNumSteps;
     const compacted = previous?.lastInitialNumSteps != null && lastInitialNumSteps < previous.lastInitialNumSteps;
-    const fastSig = JSON.stringify([policy.orchestrationMode, policy.policyRevision, MODE_PLAYBOOK_REVISION,
+    const { orchestrationMode } = policy;
+    const direct = orchestrationMode === "direct";
+    const docPaths = direct ? DIRECT_DOC_PATHS : orchestrationMode === "relay" ? RELAY_DOC_PATHS : COMPLEX_DOC_PATHS;
+    const globalSettingsStamp = ctx.dataDir ? fileStamp(path.join(ctx.dataDir, "global-settings.json")) : null;
+    const fastSig = JSON.stringify([orchestrationMode, policy.policyRevision, MODE_PLAYBOOK_REVISION,
       settings.presetRevision || 0, specEnabled, globalSettingsStamp, workspace,
       specEnabled ? projectSpecFileStamps(workspace) : [],
-      workspace ? HOST_DOC_PATHS.map(rel => fileStamp(path.join(workspace, rel))) : []]);
+      workspace ? docPaths.map(rel => fileStamp(path.join(workspace, rel))) : []]);
     if (!compacted && previous?.fastSig === fastSig) {
       previous.lastInitialNumSteps = lastInitialNumSteps;
       activeMode = structuredClone(previous.activeMode);
       activeMode.queueFrozen = !policy.dispatchEnabled && counts.queuedCount > 0;
       return { ...responseBase(), playbookInject: null };
     }
-    const direct = policy.orchestrationMode === "direct";
     const renderPlaybook = () => buildModePlaybook({
-      orchestrationMode: policy.orchestrationMode,
+      orchestrationMode,
       presetRevision: settings.presetRevision || 0,
       presets: settings.presets || settings.rolePresets,
       memberPool: settings.memberPool,
       modeProfiles: settings.modeProfiles,
       relayTargetPresetKey: settings.relayTargetPresetKey,
       customPipelines: settings.customPipelines,
+      specEnabled,
     });
     // Hash the rendered playbook so wording or roster model changes re-inject even without a preset revision bump.
     const candidateModeBlock = direct ? "" : renderPlaybook();
     const playbookHash = direct ? "" : createHash("sha256").update(candidateModeBlock).digest("hex").slice(0, 12);
-    const modeFingerprint = direct ? "direct" : `${MODE_PLAYBOOK_REVISION}:${policy.orchestrationMode}:${settings.presetRevision || 0}:${playbookHash}`;
-    const { projectContextBlock, contextHash } = readHostProjectContext(workspace, specEnabled);
-    const needMode = (previous ? previous.modeFingerprint !== modeFingerprint : !direct) || (!direct && compacted);
+    const modeFingerprint = direct ? `direct:${specEnabled}` : `${MODE_PLAYBOOK_REVISION}:${orchestrationMode}:${settings.presetRevision || 0}:${specEnabled}:${playbookHash}`;
+    const { projectContextBlock, contextHash } = readHostProjectContext(workspace, specEnabled, orchestrationMode);
+    const needMode = direct
+      ? Boolean(previous && previous.modeFingerprint.split(":")[0] !== "direct")
+      : previous?.modeFingerprint !== modeFingerprint || compacted;
     const needContext = Boolean(contextHash) && (!previous || previous.contextHash !== contextHash || compacted);
     const next = {
       fingerprint: `${modeFingerprint}:${contextHash}`,
@@ -790,6 +797,7 @@ export function createScopePolicyModule(ctx) {
     if (hasDefaultChange && (previousDefaultMode !== nextSettings.defaultOrchestrationMode || previousDefaultDispatch !== nextSettings.defaultDispatchEnabled)) {
       ctx.context.emitEvent({ type: "settings_updated", scope: "global", ...ctx.catalogSettings.configPayload("", nextSettings) });
     }
+    if (disableProject) await ctx.engineManager?.drainWarmPool?.();
     let cancelledCount = 0;
     let reconciledCount = 0;
     if ((disableProject || requestedDispatch === false) && params.cancelRunning === true) {

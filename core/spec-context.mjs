@@ -182,6 +182,7 @@ export function pluginSpec(role, docs = {}) {
     evolutionPath = ".agent-tower/docs/evolution/INDEX.md",
     specLimits,
     specEnabled = true,
+    repoRoot,
   } = typeof docs === "boolean" ? { withEvolution: docs } : docs;
   const id = normalizeSpecRole(role);
   let prefix = ROLE_SYSTEM_PREFIXES[id];
@@ -195,8 +196,18 @@ export function pluginSpec(role, docs = {}) {
   const [heading, responsibility] = prefix.split("\n");
   const sections = id === "curator" ? [prefix] : [prefix, HYGIENE];
   if (withEvolution) sections.push(resolveEvolutionPromptHint({ role: id, evolutionPath }).trimEnd());
-  if (DEFAULT_ROLES.business.includes(id)) sections.push(specEnabled ? GOVERNANCE_BOUNDARY :
-    "[GOVERNANCE BOUNDARY]\n遵循目标仓库自有规则文件。未经任务明确指派，不得新建或修改 .agent-tower/councils/**、.agent-tower/plans/**、.agent-tower/docs/**。");
+  if (DEFAULT_ROLES.business.includes(id)) {
+    if (specEnabled) sections.push(GOVERNANCE_BOUNDARY);
+    else {
+      const governed = ["councils", "plans", "docs"].filter(dir => {
+        if (!repoRoot) return false;
+        try { return inspectSpecPath(path.join(repoRoot, ".agent-tower", dir), repoRoot)?.isDirectory(); }
+        catch { return false; }
+      }).map(dir => `.agent-tower/${dir}/**`);
+      const boundary = governed.length ? `未经任务明确指派，不得新建或修改 ${governed.join("、")}。` : "";
+      sections.push(`[GOVERNANCE BOUNDARY]\n遵循目标仓库自有规则文件。${boundary}`);
+    }
+  }
   const body = sections.join("\n\n");
   return { key: `plugin/${id}`, id, title: heading.slice(7, -1), kind: "plugin",
     summary: responsibility.split(/(?<=\.) /, 1)[0], body, bytes: bytes(body), sha256: hash(body),
@@ -543,28 +554,31 @@ function evolutionRows(cwd, repoRoot, evolutionPath, target, rawPrompt) {
   return rows;
 }
 
-function quickTestStems(repoRoot, role, target, matched = []) {
-  if (!repoRoot || !["executor", "review"].includes(role)) return [];
+function quickTestStems(checkout, role, target, matched = []) {
+  if (!checkout || !["executor", "review"].includes(role)) return [];
   const declared = matched
     .filter(entry => ["explicit", "target_path", "diff_path"].includes(entry.reason))
     .flatMap(entry => entry.tests ?? []);
   if (!target.length && !declared.length) return [];
-  const wanted = new Set([...target, ...declared].map(file => pathKey(fileStem(file))));
-  const found = new Set();
-  for (const suite of ["unit", "integration"]) {
-    const dir = path.join(repoRoot, "tests", suite);
-    try {
-      if (!inspectSpecPath(dir, repoRoot)?.isDirectory()) continue;
-      for (const name of fs.readdirSync(dir).sort()) {
-        if (!name.endsWith(testSuffix)) continue;
-        const stem = name.slice(0, -testSuffix.length);
-        if (wanted.has(pathKey(stem)) && /^[a-z0-9][a-z0-9_.-]*$/i.test(stem) && !["unit", "integration", "fast", "edge"].includes(stem.toLowerCase()) &&
-          inspectSpecPath(path.join(dir, name), repoRoot)?.isFile()) found.add(stem);
-        if (found.size === 3) return [...found];
-      }
-    } catch { /* Optional navigation. */ }
+  try {
+    if (!inspectSpecPath(path.join(checkout, "scripts", "test.mjs"), checkout)?.isFile()) return [];
+  } catch { return []; }
+  const found = [];
+  const seen = new Set();
+  for (const raw of [...target, ...declared]) {
+    const stem = fileStem(posix(raw));
+    const key = pathKey(stem);
+    if (seen.has(key) || !/^[a-z0-9][a-z0-9_.-]*$/i.test(stem) || ["unit", "integration", "fast", "edge"].includes(stem.toLowerCase())) continue;
+    seen.add(key);
+    const exists = ["unit", "integration"].some(suite => {
+      const file = path.join(checkout, "tests", suite, stem + testSuffix);
+      try { return inspectSpecPath(file, checkout)?.isFile(); }
+      catch { return false; }
+    });
+    if (exists) found.push(stem);
+    if (found.length === 3) break;
   }
-  return [...found];
+  return found;
 }
 
 const PROBE_SKIP_DIRS = new Set([
@@ -813,10 +827,10 @@ export function assembleSpecPrompt({ inventory, cwd, repoRoot = cwd, role, rawPr
     (codingFirst && a.kind !== b.kind ? (a.kind === "coding" ? -1 : a.kind === "business" && b.kind === "coding" ? 1 : 0) : 0) ||
     a.key.localeCompare(b.key));
   const docs = projectDocFlags(cwd, repoRoot);
-  const plugin = pluginSpec(roleName, { ...docs, specLimits: limits, specEnabled });
+  const plugin = pluginSpec(roleName, { ...docs, specLimits: limits, specEnabled, repoRoot });
   // Per-task navigation never participates in spec/session deduplication.
   const rows = curate || relaySlim ? [] : evolutionRows(cwd, repoRoot, docs.evolutionPath, target, rawPrompt);
-  const stems = curate ? [] : quickTestStems(repoRoot, roleName, target, matched);
+  const stems = curate ? [] : quickTestStems(cwd, roleName, target, matched);
   const probe = curate && transport !== "argv" ? buildCuratorStaticProbe(repoRoot || cwd, { curatedHead, specLimits: limits }) : "";
   const extraCurator = curate && transport !== "argv" && curatorContext ? curatorContext.trim() : "";
   const navigation = [
@@ -850,7 +864,7 @@ export function assembleSpecPrompt({ inventory, cwd, repoRoot = cwd, role, rawPr
     issues.push(...plan.warnings);
     let budget = argv
       ? Math.max(0, ARGV_BUDGET - argvReserve - bytes(plan.prompt))
-      : (relaySlim ? Math.min(limits.totalMaxBytes, 4096) : limits.totalMaxBytes);
+      : (relaySlim ? Math.min(limits.totalMaxBytes, Math.max(4096, limits.singleMaxBytes * 2)) : limits.totalMaxBytes);
     const summaryBudgetLimit = relaySlim ? 1536 : 4096;
     let argvCapped = false;
     function addArgvChunk(text) {
@@ -1134,7 +1148,7 @@ export function projectSpecStatus(root, { specId, includeBody = false, repoRoot 
   };
   const docs = projectDocFlags(root, repoRoot);
   const mirrorCards = Object.keys(ROLE_SYSTEM_PREFIXES).map(role => pluginSpec(role, docs));
-  const pluginCards = Object.keys(ROLE_SYSTEM_PREFIXES).map(role => pluginSpec(role, { ...docs, specLimits: limits, specEnabled }));
+  const pluginCards = Object.keys(ROLE_SYSTEM_PREFIXES).map(role => pluginSpec(role, { ...docs, specLimits: limits, specEnabled, repoRoot }));
   const pluginSpecs = pluginCards.map(card => {
     const { key, id, kind, title, summary, relPath, bytes, body } = card;
     return { key, id, kind, title, summary, relPath, bytes, materialized: exists(relPath),

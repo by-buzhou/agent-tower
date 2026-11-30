@@ -98,14 +98,16 @@ test("direct 绑定项目在守护进程重启后仍用于宿主错拼路径", (
   } finally { await reopened.shutdown(); }
 }));
 
-test("主会话索引最多 1536 UTF-8 字节，保留文档入口与防忘钩子", () => withProjectSandbox("v021-index-limit", async dir => {
+test("主会话索引最多 1536 UTF-8 字节，长 scopes 截断前 3 项，保留文档入口与防忘钩子", () => withProjectSandbox("v021-index-limit", async dir => {
   const cwd = project(dir, "index");
+  card(cwd, "business", "multi-scope", "scopes: [a.mjs, b.mjs, c.mjs, d.mjs, e.mjs]");
   for (let i = 0; i < 30; i++) card(cwd, "business", `spec-${i}`, `scopes: [${"中文".repeat(15)}/**]`);
   write(cwd, ".agent-tower/docs/ROADMAP.md", "ROADMAP_SECRET");
   write(cwd, ".agent-tower/docs/evolution/INDEX.md", "EVOLUTION_SECRET");
   await withOrchestrator(dir, cwd, o => {
     const result = o.getConversationPolicy({ conversationId: "limited", cwd, syncHostPlaybook: true }).playbookInject;
     assert.ok(Buffer.byteLength(result) <= 1536);
+    assert.match(result, /- business\/multi-scope · scopes: a\.mjs, b\.mjs, c\.mjs, … \(\.agent-tower\/spec\/01-business\/multi-scope\.md\)/);
     assert.match(result, /另有 \d+ 份规范，查阅 \.agent-tower\/spec\/INDEX\.md/);
     assert.match(result, /docs\/ROADMAP\.md[\s\S]+docs\/evolution\/INDEX\.md[\s\S]+【规范维护】/);
     assert.doesNotMatch(result, /_SECRET|规范正文/);

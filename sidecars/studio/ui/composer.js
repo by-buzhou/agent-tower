@@ -5,7 +5,7 @@
 import { deriveInteractionMode, normalizePermissionForProvider } from './permissions.js';
 import { escapeHtml, formatCompactNumber, formatExactNumber } from './format.js';
 import { setText } from './dom-guards.js';
-import { MEMBER_GROUPS, ORCHESTRATION_MODE_META, STATUS_LABELS, activeGroupMembers, applyThreadToComposerConfig, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, getEffectiveConversationId, getEffectiveCwd, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isModeStageEnabled, isProjectEnabled, isStatusActive, modeRosterSummary, normalizeModeId, normalizeProjectConfig, normalizeStatus, orchestrationModeMeta, recomputeScopedStats, state } from './state.js';
+import { MEMBER_GROUPS, ORCHESTRATION_MODE_META, STATUS_LABELS, activeGroupMembers, applyThreadToComposerConfig, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, getEffectiveConversationId, getEffectiveCwd, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isModeStageEnabled, isPassthroughUi, isProjectEnabled, isStatusActive, modeRosterSummary, normalizeModeId, normalizeProjectConfig, normalizeStatus, orchestrationModeMeta, recomputeScopedStats, shouldShowPassthroughGuide, state } from './state.js';
 import { scheduleRender } from './render.js';
 import { describeRpcError, isEmbeddedHost, relayHostActions, requiresHostDispatch, rpcCall, showToast } from './net.js';
 import { normalizeQueueItem, normalizeThread, normalizeTurnItem, presetDispatchRoute, shortMemberName, threadCancelCapability } from './normalize.js';
@@ -105,6 +105,12 @@ export async function handleSetOrchestrationMode(nextMode, { cancelRunning = fal
     showToast(describeRpcError(err), 'error');
     return false;
   }
+}
+
+/** 空看板透传引导卡：一键以简单 / 复杂 / 直出模式启用本项目接管（在途切换期间忽略重复点击）。 */
+export async function handleEnableFromPassthroughGuide(mode) {
+  if (state.modeSwitching || !['relay', 'complex', 'direct'].includes(mode)) return false;
+  return handleSetOrchestrationMode(mode, { projectEnabled: true });
 }
 
 /** 一键开启或停用当前项目的 AgentTower 接管（停用即恢复纯原生透传，零注入、不建目录）。 */
@@ -791,6 +797,11 @@ export function renderMainViewTabs() {
   // 供 CSS 按视图收起底栏：#studio-app[data-view="settings"] / [data-view="global"] #at-composer
   const appEl = document.getElementById('studio-app');
   if (appEl && appEl.dataset.view !== state.activeView) appEl.dataset.view = state.activeView;
+  // 方案 A：未绑定 / 未接管时标记透传态（底栏由 renderComposerState 收起，顶栏 5 个 Tab 照常保留）
+  if (appEl) {
+    if (isPassthroughUi()) appEl.dataset.passthrough = 'true';
+    else delete appEl.dataset.passthrough;
+  }
 
   const viewIds = ['board', 'members', 'diff', 'settings', 'global'];
   for (const v of viewIds) {
@@ -820,6 +831,13 @@ export function renderDispatchPausedStrip() {
   }
   strip.classList.remove('is-unbound');
   if (!isProjectEnabled()) {
+    // 空看板已由透传引导卡承载开启接管入口：看板视图下不再重复堆叠顶部横幅
+    if (state.activeView === 'board' && shouldShowPassthroughGuide()) {
+      strip.hidden = true;
+      strip.classList.remove('is-passthrough');
+      strip.innerHTML = '';
+      return;
+    }
     strip.hidden = false;
     strip.classList.remove('is-frozen');
     strip.classList.add('is-passthrough');
@@ -915,6 +933,12 @@ export function renderGlobalRequestsBanner() {
 }
 
 export function renderComposerState() {
+  // 0. 方案 A：未绑定对话或本项目未接管时收起底部发送栏并关闭参数浮层；启用接管后恢复（配置视图仍由 CSS 收起）
+  const passthrough = isPassthroughUi();
+  const composerEl = document.getElementById('at-composer');
+  if (composerEl && composerEl.hidden !== passthrough) composerEl.hidden = passthrough;
+  if (passthrough) state.composerPopoverOpen = false;
+
   // 1. Popover 显示与目标线程列表同步
   const popEl = document.getElementById('composer-config-popover');
   if (popEl) popEl.hidden = !state.composerPopoverOpen;

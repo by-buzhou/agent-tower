@@ -7,7 +7,7 @@ import { GLOBAL_SETTINGS_PANES, PROJECT_SETTINGS_PANES, state } from './state.js
 import { resetBoardFollow, scheduleRender } from './render.js';
 import { copyPlainText, showToast } from './net.js';
 import { refreshWorktreesList } from './worktree-view.js';
-import { refreshExtensionProviders } from './config-view.js';
+import { ensureExtensionProvidersLoaded } from './config-view.js';
 
 export function setActiveView(viewName) {
   const nextView = ['board', 'members', 'diff', 'settings', 'global'].includes(viewName) ? viewName : 'board';
@@ -37,7 +37,7 @@ export function setActiveView(viewName) {
     state.mainScrollResetPending = true;
   }
   if (nextView === 'diff') void refreshWorktreesList();
-  else if (nextView === 'global') void refreshExtensionProviders(true);
+  else if (nextView === 'global' && state.settingsPane === 'extensions') void ensureExtensionProvidersLoaded();
   document.querySelector(`#main-view-tabs .sw-tab[data-view="${nextView}"]`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   scheduleRender();
 }

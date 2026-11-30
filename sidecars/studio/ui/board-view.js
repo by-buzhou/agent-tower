@@ -3,7 +3,7 @@
 
  */
 import { escapeHtml, formatDurationMs, formatTimeShort, renderMarkdownSafe, stripAnsi } from './format.js';
-import { STATUS_LABELS, currentOrchestrationMode, getHostConversationId, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isStatusActive, isStatusPendingIntervention, modeRosterSummary, normalizeStatus, orchestrationModeMeta, state } from './state.js';
+import { STATUS_LABELS, currentOrchestrationMode, getHostConversationId, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isStatusActive, isStatusPendingIntervention, modeRosterSummary, normalizeStatus, orchestrationModeMeta, shouldShowPassthroughGuide, state } from './state.js';
 import { scrollMainToBottom, updateJumpLatestButtonVisibility } from './render.js';
 import { agentPastelColor, groupThreadWorkOrders, normalizeInjectedSpecs, shortMemberName } from './normalize.js';
 import { formatModelDisplay, renderSpecBadgeHtml, renderThreadHealthBadgeHtml, renderThreadModeBadgesHtml, resolveInjectedSpecs, setTimelineHtml } from './widgets.js';
@@ -476,6 +476,23 @@ function renderBoardOlderBarHtml(hiddenCount) {
 let boardWindowFirstPostId = '';
 let boardWindowLimit = 0;
 
+/** 空看板双态引导：本项目未接管时以一键选模式启用接管卡替换默认协作引导（静态节点仅切换显隐，保留按钮节点）。 */
+function renderPassthroughGuide() {
+  const guide = document.getElementById('board-passthrough-guide');
+  const defaultCard = document.getElementById('board-empty-default');
+  const showGuide = shouldShowPassthroughGuide();
+  if (guide) guide.hidden = !showGuide;
+  if (defaultCard) defaultCard.hidden = showGuide;
+  if (!showGuide || !guide) return;
+  const switching = state.modeSwitching;
+  guide.querySelectorAll('[data-passthrough-enable]').forEach((btn) => {
+    btn.disabled = Boolean(switching);
+    const busy = switching === btn.dataset.passthroughEnable;
+    if (busy) btn.setAttribute('aria-busy', 'true');
+    else btn.removeAttribute('aria-busy');
+  });
+}
+
 export function renderBoardView() {
   const scopedThreads = getScopedThreads();
   renderBoardSideRail(scopedThreads);
@@ -487,6 +504,7 @@ export function renderBoardView() {
 
   if (isEmpty) {
     if (emptyBox) emptyBox.hidden = false;
+    renderPassthroughGuide();
     if (toolbarEl) toolbarEl.hidden = true;
     if (feedEl) {
       feedEl.hidden = true;

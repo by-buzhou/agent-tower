@@ -17,7 +17,7 @@ import { hasPendingGlobalPresetChanges, hasPendingPresetChanges, restorePresetDr
 import { presetOptions, syncComposerSelects } from './ui/options.js';
 import { applyHostWorkspaceChange, connectRealtimeStream, loadBootstrap, recoverBootstrap, resolveEmbeddedHostWorkspace, resetForConversation } from './ui/stream.js';
 import { renderDiffView } from './ui/worktree-view.js';
-import { editGlobalRolePreset, editRolePreset, refreshExtensionProviders, renderGlobalSettingsView, renderSettingsView } from './ui/config-view.js';
+import { editGlobalRolePreset, editRolePreset, renderGlobalSettingsView, renderSettingsView } from './ui/config-view.js';
 import { renderBoardView } from './ui/board-view.js';
 import { renderMemberDrawer, renderMembersView, startLiveStopwatchTicker } from './ui/members-view.js';
 import { renderComposerState, renderDispatchPausedStrip, renderGlobalRequestsBanner, renderHeaderAndTitleBar, renderMainViewTabs, renderWatchdogIncidentsBanner } from './ui/composer.js';
@@ -48,8 +48,8 @@ function startDeferredNetworkSync() {
   const workspaceReady = resolveEmbeddedHostWorkspace();
   const bootstrap = workspaceReady.then(() => loadBootstrap());
   bootstrap
+    // 扩展模板不在首屏拉取：首次进入「扩展平台」子页或打开扩展向导时由 ensureExtensionProvidersLoaded 按需加载
     .then(() => flushPendingAllPresets())
-    .then(() => void refreshExtensionProviders(true))
     .catch((err) => {
       state.connMode = 'offline';
       scheduleRender();

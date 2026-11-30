@@ -19,6 +19,7 @@ import { refreshWorktreesList } from './worktree-view.js';
  * 9. 🧩 AgentTower 开放平台扩展中心
  * ======================================================================== */
 export async function refreshExtensionProviders(silent = false) {
+  const load = state.extensionTemplatesLoad;
   try {
     const res = await rpcCall('listExtensionProviders', {});
     const rawTpls = Array.isArray(res)
@@ -29,12 +30,30 @@ export async function refreshExtensionProviders(silent = false) {
     state.extensionTemplates = norm.templates;
     state.customProviders = norm.customProviders;
     state.providers = normalizeProvidersCatalog(state.providers, state.customProviders);
+    load.loaded = true;
+    load.failed = false;
     syncComposerSelects();
     scheduleRender();
     if (!silent) showToast('已刷新本地 CLI 扩展探测状态', 'success');
+    return true;
   } catch (err) {
+    load.failed = true;
     if (!silent) showToast(err.message, 'error');
+    return false;
   }
+}
+
+/**
+ * 扩展模板按需懒加载：已加载直接复用，在途复用同一 Promise；auto（渲染触发）失败后不再自动重试，
+ * 用户再次切入子页、打开扩展向导或点「↻」时才重拉。
+ */
+export function ensureExtensionProvidersLoaded({ auto = false } = {}) {
+  const load = state.extensionTemplatesLoad;
+  if (load.loaded) return Promise.resolve(true);
+  if (load.pending) return load.pending;
+  if (auto && load.failed) return Promise.resolve(false);
+  load.pending = refreshExtensionProviders(true).finally(() => { load.pending = null; });
+  return load.pending;
 }
 
 export function parseArgsInput(str) {
@@ -419,9 +438,15 @@ export function toggleMemberDrawer(key, scope = 'project') {
 export function toggleGlobalMemberDrawer(key) {
   return toggleMemberDrawer(key, 'global');
 }
+/** 项目未开启 Spec 时规范维护组默认折叠（用户点击展开后记住），其余组与全局成员池按常规折叠集合。 */
+function isPoolGroupCollapsed(ctx, group) {
+  if (ctx.scope === 'project' && group === 'curator' && !isProjectSpecEnabled()) return !state.curatorSpecOffExpanded;
+  return ctx.collapsedGroups.has(group);
+}
 export function togglePoolGroup(group, scope = 'project') {
   const ctx = rosterCtx(scope);
-  if (ctx.collapsedGroups.has(group)) ctx.collapsedGroups.delete(group);
+  if (ctx.scope === 'project' && group === 'curator' && !isProjectSpecEnabled()) state.curatorSpecOffExpanded = !state.curatorSpecOffExpanded;
+  else if (ctx.collapsedGroups.has(group)) ctx.collapsedGroups.delete(group);
   else ctx.collapsedGroups.add(group);
   state.pendingSettingsFocus = { keys: [`${ctx.fkPrefix}pool-toggle:${group}`] };
   scheduleRender();
@@ -583,6 +608,7 @@ export function setSettingsPane(pane, { resetScroll = true } = {}) {
     if (vg) vg.hidden = targetView !== 'global';
   }
   try { sessionStorage.setItem(settingsPaneKey(), pane); } catch { /* Storage is optional. */ }
+  if (pane === 'extensions') void ensureExtensionProvidersLoaded();
   if (resetScroll) {
     state.mainScrollResetPending = true;
     const area = document.getElementById('studio-main');
@@ -606,6 +632,7 @@ export function gotoProjectSpecsSection() {
 export function gotoRolePreset(key) {
   const group = state.presets[key]?.group;
   if (group) state.collapsedGroups.delete(group);
+  if (group === 'curator') state.curatorSpecOffExpanded = true;
   // 简单模式阵容只有执行组：跳转军师 / 评审成员时切到复杂阵容编辑
   if (group && !MODE_PROFILE_GROUPS[editingModeProfile()].includes(group)) state.editingModeProfile = 'complex';
   state.openMemberKey = key;
@@ -667,7 +694,10 @@ export function renderGlobalSettingsView() {
   renderSettingsSubnav();
   if (isUserInteractingWithin(document.getElementById('view-global'))) return;
   if (state.settingsPane === 'global-roles') renderGlobalRolesPane();
-  else if (state.settingsPane === 'extensions') renderExtensionsPane();
+  else if (state.settingsPane === 'extensions') {
+    void ensureExtensionProvidersLoaded({ auto: true });
+    renderExtensionsPane();
+  }
   else if (state.settingsPane === 'catalog') renderCatalogPane();
   else renderGeneralPane();
   flushPendingSettingsFocus();
@@ -886,7 +916,7 @@ function renderCuratorGroupHtml(group, mode, issues, scope = 'project') {
   const ctx = rosterCtx(scope);
   const members = listPoolMembers(group.id, scope);
   const checkedCount = modeEnabledMembers(mode, group.id, scope).length;
-  const collapsed = ctx.collapsedGroups.has(group.id);
+  const collapsed = isPoolGroupCollapsed(ctx, group.id);
   const gid = escapeHtml(group.id);
   const draft = ctx.presets[MEMBER_DRAFT_KEY];
   if (scope === 'global') {
@@ -918,15 +948,19 @@ function renderCuratorGroupHtml(group, mode, issues, scope = 'project') {
   const issuesHtml = specOn ? issues.map((i) => `<div class="pool-issue is-blocking" role="alert" data-pool-issue="${escapeHtml(i.kind)}">${escapeHtml(i.message)}</div>`).join('') : '';
   // 本项目未接入项目规范：维护组置灰收起，只展示停用引导（成员定义保留，开启项目规范后恢复）
   const offHtml = '<p class="pool-curation-off" data-curation-spec-off>本项目未开启项目规范，规范维护官已停用 <button type="button" class="set-mini-btn" data-goto-project-pane data-fk="curation:goto-project">前往「项目规范」开启</button></p>';
-  const bodyHtml = collapsed ? '' : !specOn ? offHtml : `${runningHtml}${pendingHtml}
+  const listHtml = `<div class="set-group pool-list">${members.length ? members.map((p) => renderMemberRowHtml(p, group, mode, checkedCount, scope)).join('') : '<p class="pool-curator-empty">暂无规范维护官：点击「+ 添加」选择外部 CLI 或宿主原生引擎，恒为只读提案</p>'}</div>`;
+  // 未开启 Spec：默认折叠成员行，用户点击组头展开后展示停用引导与成员行（成员定义保留，开启项目规范后生效）
+  const bodyHtml = collapsed ? '' : !specOn ? `${offHtml}${listHtml}` : `${runningHtml}${pendingHtml}
       ${draftHere ? renderMemberDraftHtml(draft, mode, scope) : ''}
-      <div class="set-group pool-list">${members.length ? members.map((p) => renderMemberRowHtml(p, group, mode, checkedCount, scope)).join('') : '<p class="pool-curator-empty">暂无规范维护官：点击「+ 添加」选择外部 CLI 或宿主原生引擎，恒为只读提案</p>'}</div>`;
+      ${listHtml}`;
+  const foldHint = specOn ? '' : `<span class="pool-group-fold-hint" data-curator-fold-hint>开启项目规范后生效 · ${collapsed ? '点击展开' : '点击收起'}</span>`;
   return `<section class="pool-group pool-group--curator${collapsed ? ' is-collapsed' : ''}${specOn ? '' : ' is-spec-off'}" data-role-group="${gid}" data-pool-group="${gid}" data-mode-scope-group="${mode}" aria-label="${escapeHtml(group.title)}">
       <div class="pool-group-head">
         <button type="button" class="pool-group-toggle" data-pool-toggle="${gid}" data-fk="pool-toggle:${gid}" aria-expanded="${!collapsed}" title="${escapeHtml(group.hint)}">
           <span class="cat-caret" aria-hidden="true"></span>
           <span class="pool-group-title">${escapeHtml(group.title)}</span>
           <span class="pool-group-count num" data-pool-count="${gid}">${specOn ? `已启用 ${checkedCount} / ${members.length} 名维护官` : '已停用'}</span>
+          ${foldHint}
         </button>
         <span class="pool-curation-auto-lbl" aria-hidden="true">自动</span>
         ${curationAutoSwitchHtml('stage:curator')}

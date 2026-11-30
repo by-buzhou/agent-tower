@@ -288,16 +288,17 @@ test("C10 Claude strict MCP 隔离仅追加一次且 inheritHostMcp 放行", () 
   assert.ok(JSON.parse(fs.readFileSync(path.join(dir, "claude-args.json"))).includes("--strict-mcp-config"));
 }));
 
-test("C10 AGY 跨 64 KiB 块边界识别 invoke_subagent 并保持工具结果配对", () => withProjectSandbox("v0210-agy", async dir => {
+test("C10 AGY 跨 256 KiB 块边界识别 invoke_subagent，追加与重写后保持工具结果配对", () => withProjectSandbox("v0210-agy", async dir => {
   const appDataDir = path.join(dir, "host");
   const parent = "11111111-1111-4111-8111-111111111111";
   const child = "22222222-2222-4222-8222-222222222222";
   const unrelated = "33333333-3333-4333-8333-333333333333";
   const padPrefix = '{"type":"PLANNER_RESPONSE","pad":"';
   const padSuffix = '","tool_calls":[{"name":"read_file"},{"name":"';
-  const padding = "x".repeat(65530 - Buffer.byteLength(padPrefix) - Buffer.byteLength(padSuffix));
+  const firstLine = JSON.stringify({ type: "SYSTEM_MESSAGE", content: `not a call: ${child}` });
+  const padding = "x".repeat(256 * 1024 - 6 - Buffer.byteLength(firstLine + "\n" + padPrefix + padSuffix));
   const lines = [
-    JSON.stringify({ type: "SYSTEM_MESSAGE", content: `not a call: ${child}` }),
+    firstLine,
     `${padPrefix}${padding}${padSuffix}invoke_subagent"}]}`,
     JSON.stringify({ type: "GENERIC", content: "read result without child id" }),
     JSON.stringify({ type: "GENERIC", content: `spawned ${child}` }),
@@ -307,7 +308,25 @@ test("C10 AGY 跨 64 KiB 块边界识别 invoke_subagent 并保持工具结果�
   write(appDataDir, path.join("brain", unrelated, ".system_generated", "logs", "transcript.jsonl"), "");
   assert.equal(resolveConversationRoot(child, appDataDir), parent);
   assert.equal(resolveConversationRoot(unrelated, appDataDir), unrelated);
-  // A bounded scan cannot disprove a parent link in the unexamined middle.
-  fs.appendFileSync(transcript, "{}\n".repeat(2100000));
+  // Incremental full-file scan handles >6MB transcripts without falsely locking out unrelated conversations.
+  const lateChild = "44444444-4444-4444-8444-444444444444";
+  fs.appendFileSync(transcript, "{}\n".repeat(2100000) + [
+    JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent" }] }),
+    JSON.stringify({ type: "GENERIC", content: `spawned ${lateChild}` }),
+  ].join("\n") + "\n");
+  assert.equal(resolveConversationRoot(unrelated, appDataDir), unrelated);
+  assert.equal(resolveConversationRoot(lateChild, appDataDir), parent);
+  // Replacing a receipt in a same-sized transcript must also replace its cached parent binding.
+  const updated = fs.readFileSync(transcript, "utf8").replace(lateChild, unrelated);
+  fs.writeFileSync(transcript, updated);
+  const changedTime = new Date(Date.now() + 2000);
+  fs.utimesSync(transcript, changedTime, changedTime);
+  assert.equal(resolveConversationRoot(lateChild, appDataDir), lateChild);
+  assert.equal(resolveConversationRoot(unrelated, appDataDir), parent);
+  fs.writeFileSync(transcript, updated.replace(unrelated, lateChild) + "{}\n");
+  assert.equal(resolveConversationRoot(unrelated, appDataDir), unrelated);
+  assert.equal(resolveConversationRoot(lateChild, appDataDir), parent);
+  // Genuinely unreadable transcript evidence still fails closed under strictIncomplete: true.
+  fs.mkdirSync(path.join(appDataDir, "brain", "55555555-5555-4555-8555-555555555555", ".system_generated", "logs", "transcript.jsonl"), { recursive: true });
   assert.equal(resolveConversationRoot(unrelated, appDataDir), null);
 }));

@@ -2037,7 +2037,7 @@ export function normalizeMemberPool(rawPool = {}, activePresets = DEFAULT_ROLE_P
   }
   return result;
 }
-export const MODE_PLAYBOOK_REVISION = 6;
+export const MODE_PLAYBOOK_REVISION = 7;
 export const INLINE_PLAIN_REPORT_RULE = "自然融合白话汇报取代段末白话:先讲效果,带机制/文件/结果/风险,禁口头禅,简答/子Agent豁免。";
 export function modeRosterSummary(profile, activePresets, { preferred = false, descriptionLimit = 20, compact = false } = {}) {
   const keys = Array.isArray(profile?.enabledKeys) ? profile.enabledKeys : [];
@@ -2063,7 +2063,7 @@ export function modeRosterSummary(profile, activePresets, { preferred = false, d
     return compact ? `${star}${body}` : `${star}${label}[${body}]`;
   }).join(sep) || "无可用成员";
 }
-export function buildModePlaybook({ orchestrationMode, presetRevision = 0, presets, modeProfiles, memberPool, relayTargetPresetKey = "executor_codex", customPipelines = {} } = {}) {
+export function buildModePlaybook({ orchestrationMode, presetRevision = 0, presets, modeProfiles, memberPool, relayTargetPresetKey = "executor_codex", customPipelines = {}, specEnabled = false } = {}) {
   const mode = normalizeOrchestrationMode(orchestrationMode, "direct", customPipelines);
   const header = `<agent_tower_mode mode="${mode}" rev="${Number(presetRevision) || 0}">`;
   const end = "</agent_tower_mode>";
@@ -2074,22 +2074,38 @@ export function buildModePlaybook({ orchestrationMode, presetRevision = 0, prese
 
   const activePresets = mergeActivePresets(presets, [], { rosterVersion: presets === undefined ? 1 : 2 });
   const profile = normalizeModeProfiles(modeProfiles, activePresets, { memberPool, relayTargetPresetKey })[mode];
-  const intent = "可用上限池 L0 问答/拍板/明确改动<=4核心文件(不含单测)0派直答;L1 强耦合1人shared禁拆单测;L2 独立低耦合读agent-tower-plan,2~4轨Worktree(原生workspace:\"share\"禁绕开★);点名→★(单兵/并派主力) ";
+  const parallel = mode === "complex" || profile.executor.enabledKeys.length >= 2;
+  const intent = "可用上限池 L0 问答/拍板/明确改动<=4核心文件(不含单测)0派直答、跑快检快测;L1 单域强耦合1人shared，禁拆源码与单测。点名→★(单兵/并派主力)，余轨按专长/空闲复用。";
+  const worktree = 'L2 多个独立低耦合模块读agent-tower-plan，并派Worktree(先worktree_diff后合入清理)。禁为worktree_integrate绕开★宿主原生成员，走hostActions + workspace: "share"混编。';
+  const followUp = "新单干净会话，返工thread_send，读finalReport(截断itemId+nextTextOffset续读)。";
+  const curation = "spec/按用户要求派curator或spec_curation，targetPaths写审/readPaths只读。";
   function render(group) {
-    const lines = mode === "relay" ? ["[⚡ 简单模式]", `1. ${intent}`, `2. 执行官单派或并发派发:${group("executor")}。只读传 executionIntent:"read",默认可写;禁调军师团与 review_code。`,
-      "3. 有 Worktree 成果才查 worktree_diff、合入并验证。"] : ["复杂自定义模式", `1. ${intent}执行:${group("executor")}`,
-      profile.advisor.stageEnabled ? `2. L3军师开(应邀讨论/分歧才读agent-tower-council盲评):${group("advisor")}` : "2. 军师阶段已关闭，不调军师。",
-      profile.reviewer.stageEnabled ? `3. L3审核开(代码/配置合入后调review_code,讨论跳过):${group("reviewer")}` : "3. 独立审核阶段已关闭，不调 review_code，主会话自审。"];
-    return [header, ...lines, `4. ${INLINE_PLAIN_REPORT_RULE}`, end].join("\n");
+    const lines = [mode === "relay" ? "[⚡ 简单模式]" : "复杂自定义模式", intent];
+    if (parallel) lines.push(worktree);
+    lines.push(`执行:${group("executor")}`);
+    if (mode === "relay") {
+      lines.push('默认可写，executionIntent:"read"只读。禁军师与评审。');
+    } else {
+      lines.push(profile.advisor.stageEnabled
+        ? `L3 应邀讨论/有分歧读agent-tower-council盲评，.agent-tower/councils/禁投子Agent:${group("advisor")}`
+        : "军师关闭。");
+      lines.push(profile.reviewer.stageEnabled
+        ? `L3 合入后review_code默认审改一体、异步回taskId(task_status查结算)，只读传readOnly:true，纯讨论跳过:${group("reviewer")}`
+        : "评审关闭，主会话自审。");
+    }
+    lines.push(followUp);
+    if (specEnabled === true) lines.push(curation);
+    return [header, ...lines, INLINE_PLAIN_REPORT_RULE, end].join("\n");
   }
   const summary = (descriptionLimit, compact = false) => render(name => modeRosterSummary(profile[name], activePresets, {
     preferred: name !== "advisor", descriptionLimit, compact,
   }));
+  const budget = 1400;
   const full = summary(20);
-  if (Buffer.byteLength(full) <= 1024) return full;
+  if (Buffer.byteLength(full) <= budget) return full;
   for (const length of [8, 0]) {
     const compact = summary(length, true);
-    if (Buffer.byteLength(compact) <= 1024) return compact;
+    if (Buffer.byteLength(compact) <= budget) return compact;
   }
   // Even IDs alone can exceed the budget. Refer to the complete authorized roster, never a partial ID.
   const digest = createHash("sha256").update(full).digest("hex").slice(0, 12);

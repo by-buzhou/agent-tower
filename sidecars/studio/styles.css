@@ -6134,3 +6134,36 @@ button.mode-flow-stage:hover {
   opacity: 0.55;
   cursor: default;
 }
+
+/* v0.3.8 方案 A：未接管项目纯原生透传引导卡与规范维护组折叠提示（仅引用内部 --sw-* / --r-* / --text-* 变量） */
+.passthrough-guide {
+  max-width: 420px;
+}
+.passthrough-guide-icon {
+  font-size: 32px;
+  line-height: 1;
+  margin-bottom: 4px;
+}
+.passthrough-guide-actions {
+  flex-direction: column;
+  align-items: stretch;
+  width: 100%;
+  max-width: 280px;
+}
+.passthrough-guide-actions > button {
+  justify-content: center;
+  white-space: normal;
+}
+.passthrough-guide-actions > button:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+.pool-group-fold-hint {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-2xs);
+  color: var(--sw-fg-faint);
+}

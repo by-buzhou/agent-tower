@@ -39,9 +39,9 @@ function tenMemberRoster() {
 test("v0.2.4 三档 Playbook：自然融合白话取代段末白话解读，意图前置分流与上限池选人", () => {
   const { presets, modeProfiles, total } = tenMemberRoster();
   assert.equal(total, 10);
-  assert.ok(MODE_PLAYBOOK_REVISION >= 6, "Playbook 修订号至少为 6，后续版本只增不减");
+  assert.equal(MODE_PLAYBOOK_REVISION, 7);
   assert.match(INLINE_PLAIN_REPORT_RULE, /自然融合白话汇报/);
-  const render = (orchestrationMode, profiles = modeProfiles) => buildModePlaybook({ orchestrationMode, presets, modeProfiles: profiles, presetRevision: 7 });
+  const render = (orchestrationMode, profiles = modeProfiles, specEnabled) => buildModePlaybook({ orchestrationMode, presets, modeProfiles: profiles, presetRevision: 7, specEnabled });
   const direct = render("direct");
   const relay = render("relay");
   const complex = render("complex");
@@ -61,31 +61,34 @@ test("v0.2.4 三档 Playbook：自然融合白话取代段末白话解读，意�
     advisor: { ...modeProfiles.complex.advisor, stageEnabled: false }, reviewer: { ...modeProfiles.complex.reviewer, stageEnabled: false } } });
   for (const text of [relay, complex, closed]) {
     assert.match(text, /可用上限池/);
-    assert.match(text, /L0 .*<=4核心文件\(不含单测\)0派直答/);
-    assert.match(text, /L1 .*强耦合1人shared禁拆单测.*L2 独立低耦合.*agent-tower-plan.*2~4轨Worktree.*原生workspace:"share"禁绕开★/);
+    assert.match(text, /L0 .*<=4核心文件\(不含单测\)0派直答、跑快检快测/);
+    assert.match(text, /L1 .*强耦合1人shared，禁拆源码与单测/);
+    assert.match(text, /L2 .*低耦合.*agent-tower-plan.*Worktree.*worktree_diff.*worktree_integrate绕开★宿主原生成员.*hostActions \+ workspace: "share"/);
     assert.doesNotMatch(text, />=6文件/);
     assert.match(text, /点名→★\(单兵\/并派主力\)/);
+    assert.match(text, /余轨按专长\/空闲复用/);
+    assert.match(text, /新单干净会话.*thread_send.*finalReport.*itemId\+nextTextOffset/);
     assert.doesNotMatch(text, /空闲对口线程→模型\/专长→★/);
+    assert.doesNotMatch(text, /spec_curation|targetPaths|readPaths/);
     assert.ok(text.includes(INLINE_PLAIN_REPORT_RULE));
   }
-  assert.match(relay, /单派或并发派发/);
   assert.match(relay, /executionIntent:"read"/);
-  assert.match(relay, /禁调军师团与 review_code/);
-  assert.match(relay, /有 Worktree 成果才查 worktree_diff/);
-  assert.match(complex, /L3军师开.*应邀讨论\/分歧才读agent-tower-council盲评/);
-  assert.match(complex, /L3审核开.*代码\/配置合入后调review_code,讨论跳过/);
-  assert.match(closed, /军师阶段已关闭，不调军师/);
-  assert.match(closed, /独立审核阶段已关闭，不调 review_code/);
-  assert.doesNotMatch(closed, /advisor_kimi|reviewer[: ·]|L3军师开|L3审核开/);
+  assert.match(relay, /禁军师与评审/);
+  assert.match(complex, /agent-tower-council盲评.*\.agent-tower\/councils\/禁投子Agent/);
+  assert.match(complex, /review_code默认审改一体、异步回taskId\(task_status查结算\)，只读传readOnly:true，纯讨论跳过/);
+  assert.match(closed, /军师关闭.*\n评审关闭，主会话自审/);
+  assert.doesNotMatch(closed, /advisor_kimi|reviewer[: ·]|agent-tower-council|review_code|readOnly:true/);
   for (const key of Object.values(modeProfiles.complex).flatMap(g => g.enabledKeys)) {
     assert.ok(complex.includes(key), `10 人预算内仍须保留成员 ${key}`);
   }
   assert.match(complex, /swarm:executor_hydrogen\/gemini-4-hydrogen-high/);
   assert.match(complex, /codex\/gpt-6.2-sol\(high\)/);
-  for (const text of [direct, relay, complex, closed]) assert.ok(Buffer.byteLength(text) <= 1024, `${Buffer.byteLength(text)} B`);
+  const withSpec = [render("complex", modeProfiles, true), render("relay", modeProfiles, true)];
+  for (const text of withSpec) assert.match(text, /spec\/按用户要求派curator或spec_curation，targetPaths写审\/readPaths只读/);
+  for (const text of [direct, relay, complex, closed, ...withSpec]) assert.ok(Buffer.byteLength(text) <= 1400, `${Buffer.byteLength(text)} B`);
   const long = { ...presets, executor_extra: { ...presets.executor_extra, model: "model".repeat(400) } };
   const large = buildModePlaybook({ orchestrationMode: "complex", presets: long, modeProfiles });
-  assert.ok(Buffer.byteLength(large) <= 1024, `${Buffer.byteLength(large)} B`);
+  assert.ok(Buffer.byteLength(large) <= 1400, `${Buffer.byteLength(large)} B`);
   assert.match(large, /orchestrator_capabilities.*activeMode.groups.executor.enabledKeys/);
   assert.ok(large.includes(INLINE_PLAIN_REPORT_RULE));
 });
@@ -147,12 +150,13 @@ test("v0.2.4 modeFingerprint：Playbook 内容变化即单次重注，direct 零
       modeProfiles: { relay: { executor: { enabledKeys: ["executor_v024"], preferredKey: "executor_v024" } } },
     });
 
-    // direct：空白项目零注入；有规范项目只投递目录卡，绝不混入模式块。
+    // direct：空白或关闭 Spec 的项目零注入；开启 Spec 的项目仅发超薄目录卡、零 <agent_tower_mode> 注入。
     assert.equal(sync("direct-blank", blank), null);
     const directSpec = sync("direct-spec", withSpec);
-    assert.match(directSpec, /^<agent_tower_project_context sha="[0-9a-f]+">/);
+    assert.match(directSpec, /^<agent_tower_project_context sha="[0-9a-f]+">[\s\S]*business\/rule/);
     assert.doesNotMatch(directSpec, /agent_tower_mode/);
-    assert.equal(sync("direct-spec", withSpec), null);
+    o.db.setProjectSpecEnabled(withSpec, false);
+    assert.equal(sync("direct-spec-off", withSpec), null);
 
     await o.setConversationPolicy({ conversationId: "relay-conv", workspace: blank, orchestrationMode: "relay" });
     const first = sync("relay-conv", blank);
@@ -191,7 +195,7 @@ test("v0.2.4 随包规则、README、配置页与本仓业务规范同步自然�
     assertNoOldReportRule(text, rel);
   }
   for (const rel of ["rules/AGENTS.md", "skills/agent-tower/SKILL.md", "README.md"]) assert.match(read(rel), /AgentTower v0\.(?:2\.(?:[4-9]|\d{2,})|[3-9]\.\d+)/);
-  for (const rel of ["rules/AGENTS.md", "skills/agent-tower/SKILL.md"]) {
+  for (const rel of ["skills/agent-tower/SKILL.md"]) {
     const text = read(rel);
     assert.match(text, /可用上限池[\s\S]*0 派直答/);
     assert.doesNotMatch(text, /未点名时优先该组 ★/);
@@ -201,10 +205,15 @@ test("v0.2.4 随包规则、README、配置页与本仓业务规范同步自然�
   }
   const agentsDoc = read("rules/AGENTS.md");
   const agentsBytes = Buffer.byteLength(agentsDoc);
-  assert.ok(agentsBytes <= 2300, `rules/AGENTS.md 超过 2300 字节红线（当前 ${agentsBytes} B）`);
-  assert.match(agentsDoc, /核心 `<=4` 文件（不含单测）明确改动 0 派直答（跑快检快测） \/ 单域强耦合单兵（禁拆源码与单测） \/ 多独立低耦合模块读 `agent-tower-plan` 并派/);
-  assert.match(agentsDoc, /`review_code` 默认审改一体且异步回 `taskId`（`task_status` 查结算）/);
-  assert.doesNotMatch(agentsDoc, />=6 文件必读/);
+  assert.ok(agentsBytes <= 1100, `rules/AGENTS.md 超过 1100 字节红线（当前 ${agentsBytes} B）`);
+  assert.match(agentsDoc, /^# AgentTower v[\d.]+ 编排准则\n/);
+  assert.match(agentsDoc, /未收 .*agent_tower_mode.*未接管.*project_disabled.*原生作答.*勿调 `agent-tower_orchestrator`/);
+  assert.match(agentsDoc, /direct.*仅关编程编排.*browser.*research.*image-generator.*firestore-rules-author.*host_direct_only.*PreToolUse.*拒勿重试/);
+  assert.match(agentsDoc, /cwd.*conversationId.*antigravity.*hostActions.*post_message.*invoke_subagent.*官方 Swarm 链接/);
+  assert.ok(agentsDoc.includes("[AgentTower](sidecar://agent-tower/studio/)"));
+  assert.match(agentsDoc, /审批交用户.*凭据脱敏.*非法 .*cwd.*拒.*tmp\/.*并清.*spec\/.*禁直写删/);
+  assert.match(agentsDoc, /先说效果再带机制与风险.*禁段末白话与口头禅.*简答\/子 Agent 豁免/);
+  assert.doesNotMatch(agentsDoc, /agent-tower-plan|agent-tower-council|worktree_integrate|review_code|finalReport|spec_curation/);
   const towerSkill = read("skills/agent-tower/SKILL.md");
   assert.ok(Buffer.byteLength(towerSkill) <= 3200, `skills/agent-tower/SKILL.md 超过 3200 B（当前 ${Buffer.byteLength(towerSkill)} B）`);
   assert.match(towerSkill, /常驻规则 rules\/AGENTS\.md 已生效时免读/);

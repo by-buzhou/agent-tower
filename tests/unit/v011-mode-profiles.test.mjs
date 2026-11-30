@@ -167,7 +167,8 @@ test("PreInvocation Playbook 包含动态阵容与自然融合白话汇报准则
   assert.match(text, /mode="relay" rev="23"/);
   assert.match(text, /⚡ 简单模式/);
   assert.match(text, /★/);
-  assert.match(text, /单派或并发派发/);
+  assert.match(text, /L1 .*1人shared/);
+  assert.match(text, /L2 .*并派Worktree/);
   assert.match(text, /自然融合白话汇报/);
   assert.ok(!text.includes("再附一段「白话解读」"));
   const complex = buildModePlaybook({ orchestrationMode: "complex", presets, modeProfiles: {
@@ -177,8 +178,8 @@ test("PreInvocation Playbook 包含动态阵容与自然融合白话汇报准则
       reviewer: { stageEnabled: false, enabledKeys: ["reviewer"], preferredKey: "reviewer" },
     },
   } });
-  assert.match(complex, /军师阶段已关闭/);
-  assert.match(complex, /独立审核阶段已关闭/);
+  assert.match(complex, /军师关闭/);
+  assert.match(complex, /评审关闭，主会话自审/);
   assert.match(complex, /自然融合白话汇报/);
   assert.ok(!complex.includes("再附一段「白话解读」"));
 });

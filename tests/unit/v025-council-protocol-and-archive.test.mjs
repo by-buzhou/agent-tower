@@ -192,28 +192,29 @@ function tenMemberRoster() {
   return { presets, modeProfiles, keys: Object.values(modeProfiles.complex).flatMap((g) => g.enabledKeys) };
 }
 
-test("v0.2.5 Playbook：修订号 6，complex/relay 按需路由至 council 与 plan 技能，10 成员保留全部路由且 <= 1024 B", () => {
-  assert.equal(MODE_PLAYBOOK_REVISION, 6);
+test("Playbook rev 7 按需路由至 council 与 plan 技能，10 成员保留全部路由且 <= 1400 B", () => {
+  assert.equal(MODE_PLAYBOOK_REVISION, 7);
   const { presets, modeProfiles, keys } = tenMemberRoster();
   assert.equal(keys.length, 10);
   const complex = buildModePlaybook({ orchestrationMode: "complex", presets, modeProfiles });
-  assert.match(complex, /L3军师开.*应邀讨论\/分歧才读agent-tower-council盲评/);
-  assert.match(complex, /L1 .*强耦合1人shared禁拆单测.*L2 .*低耦合.*agent-tower-plan/);
+  assert.match(complex, /L3 应邀讨论\/有分歧读agent-tower-council盲评.*\.agent-tower\/councils\/禁投子Agent/);
+  assert.match(complex, /L1 .*强耦合1人shared.*\nL2 .*低耦合.*agent-tower-plan/);
   assert.doesNotMatch(complex, />=6文件/);
-  assert.doesNotMatch(complex, /共同决断|councils/);
-  assert.ok(Buffer.byteLength(complex) <= 1024, `${Buffer.byteLength(complex)} B`);
+  assert.doesNotMatch(complex, /共同决断/);
+  assert.ok(Buffer.byteLength(complex) <= 1400, `${Buffer.byteLength(complex)} B`);
   for (const key of keys) assert.ok(complex.includes(key), `10 人预算内仍须保留成员 ${key}`);
   assert.doesNotMatch(complex, /orchestrator_capabilities/);
   assert.doesNotMatch(complex, /curator_codex|业务规范、/);
   assert.doesNotMatch(complex, /\[\]|、、/);
   const closed = buildModePlaybook({ orchestrationMode: "complex", presets, modeProfiles: { complex: {
     ...modeProfiles.complex, advisor: { ...modeProfiles.complex.advisor, stageEnabled: false } } } });
-  assert.match(closed, /2\. 军师阶段已关闭，不调军师。/);
+  assert.match(closed, /军师关闭/);
+  assert.match(closed, /review_code/);
   assert.doesNotMatch(closed, /agent-tower-council|councils/);
   for (const mode of ["direct", "relay"]) assert.doesNotMatch(buildModePlaybook({ orchestrationMode: mode, presets, modeProfiles }), /agent-tower-council|councils/);
 });
 
-test("modeFingerprint：修订号 5 的旧指纹触发单次重注新版 complex Playbook，次轮返回 null", () => withProjectSandbox("v025-fingerprint", async (dir) => {
+test("Playbook 升版与 Spec 开关变化各触发一次重注", () => withProjectSandbox("v025-fingerprint", async (dir) => {
   const blank = project(dir, "blank");
   const appDataDir = path.join(dir, "host");
   fs.mkdirSync(appDataDir);
@@ -229,7 +230,7 @@ test("modeFingerprint：修订号 5 的旧指纹触发单次重注新版 complex
     });
     const hash = createHash("sha256").update(current).digest("hex").slice(0, 12);
     // Even if the rendered content matches, the previous revision must force a re-injection.
-    const staleMode = `5:complex:${settings.presetRevision || 0}:${hash}`;
+    const staleMode = `6:complex:${settings.presetRevision || 0}:false:${hash}`;
     const playbookFingerprints = new Map([["council-conv", { fingerprint: `${staleMode}:`, modeFingerprint: staleMode, contextHash: "", lastInitialNumSteps: 3 }]]);
     const scope = createScopePolicyModule({
       db: o.db, dataDir: path.join(dir, "control"), repoRootCache: new Map(), activeRuns: new Map(), playbookFingerprints,
@@ -239,7 +240,14 @@ test("modeFingerprint：修订号 5 的旧指纹触发单次重注新版 complex
     const injected = sync();
     assert.equal(injected, current);
     assert.match(injected, /agent-tower-council/);
-    assert.equal(playbookFingerprints.get("council-conv").modeFingerprint, `${MODE_PLAYBOOK_REVISION}:complex:${settings.presetRevision || 0}:${hash}`);
+    assert.equal(playbookFingerprints.get("council-conv").modeFingerprint, `${MODE_PLAYBOOK_REVISION}:complex:${settings.presetRevision || 0}:false:${hash}`);
+    assert.equal(sync(), null);
+    o.db.setProjectSpecEnabled(blank, true);
+    assert.match(sync(), /spec\/按用户要求派curator或spec_curation/);
+    assert.match(playbookFingerprints.get("council-conv").modeFingerprint, /:true:/);
+    assert.equal(sync(), null);
+    o.db.setProjectSpecEnabled(blank, false);
+    assert.equal(sync(), current);
     assert.equal(sync(), null);
   } finally {
     await o.shutdown();
@@ -314,6 +322,8 @@ test("v0.2.5 治理边界与目录卡：子 Agent 禁改且不投递 councils/**
   const withCouncils = project(dir, "with-councils");
   write(path.join(withCouncils, ".agent-tower", "councils", "INDEX.md"), "| 日期 | 议题 |\n| 2026-11-23 | demo |\n");
   write(path.join(withCouncils, ".agent-tower", "councils", "2026-11-23-demo.md"), "COUNCIL_SECRET_MARKER 主会话主观评价");
+  write(path.join(withCouncils, ".agent-tower", "docs", "evolution", "INDEX.md"), "EVOLUTION_MARKER");
+  write(path.join(withCouncils, ".agent-tower", "plans", "INDEX.md"), "# 规划");
   assert.equal(hasCouncilsIndex(withCouncils), true);
   assert.equal(hasCouncilsIndex(blank), false);
 
@@ -342,12 +352,21 @@ test("v0.2.5 治理边界与目录卡：子 Agent 禁改且不投递 councils/**
     const nativeChild = sync("swarm-child", withCouncils);
     assert.match(nativeChild, /\[ROLE: GENERAL\]/);
     assert.doesNotMatch(nativeChild, /agent_tower_mode|COUNCIL_SECRET_MARKER|agent_tower_project_context/);
-    const card = sync("council-direct", withCouncils);
+    const directCard = sync("council-direct", withCouncils);
+    assert.match(directCard, /docs\/evolution\/INDEX\.md/);
+    assert.doesNotMatch(directCard, /councils\/INDEX\.md|plans\/INDEX\.md|agent_tower_mode/);
+    await o.setConversationPolicy({ conversationId: "council-relay", workspace: withCouncils, orchestrationMode: "relay" });
+    const relay = sync("council-relay", withCouncils);
+    assert.match(relay, /<agent_tower_project_context[^>]*>[\s\S]*plans\/INDEX\.md/);
+    assert.doesNotMatch(relay, /councils\/INDEX\.md|evolution\/INDEX\.md/);
+    await o.setConversationPolicy({ conversationId: "council-complex", workspace: withCouncils, orchestrationMode: "complex" });
+    const card = sync("council-complex", withCouncils).split("\n\n")[1];
     assert.match(card, /^<agent_tower_project_context sha="[0-9a-f]+">/);
     assert.match(card, /\n- \.agent-tower\/councils\/INDEX\.md · 军师会审纪要索引（续议同题可查阅，新会审按四段式归档）。\n/);
-    assert.doesNotMatch(card, /agent_tower_mode|COUNCIL_SECRET_MARKER/);
+    assert.match(card, /docs\/evolution\/INDEX\.md/);
+    assert.doesNotMatch(card, /COUNCIL_SECRET_MARKER|EVOLUTION_MARKER/);
     assert.ok(Buffer.byteLength(card) <= 1536);
-    assert.equal(sync("council-direct", withCouncils), null);
+    assert.equal(sync("council-complex", withCouncils), null);
   } finally {
     await o.shutdown();
   }
@@ -364,14 +383,12 @@ test("v0.2.5 随包规则与文档去重指向按需技能，完整会审/规划
     const doc = read(rel);
     assert.ok(doc.includes(`AgentTower v${version}`), `${rel} 版本标识须与 plugin.json (${version}) 一致`);
   }
-  for (const rel of ["rules/AGENTS.md", "skills/agent-tower/SKILL.md"]) {
-    const doc = read(rel);
-    assert.match(doc, /自然融合白话/);
-    assert.match(doc, /agent-tower-council/);
-    assert.match(doc, /agent-tower-plan/);
-    assert.match(doc, /\.agent-tower\/councils\//);
-    assert.doesNotMatch(doc, /共同决断 \/ 分歧点|YYYY-MM-DD-<topic>\.md|<agent_tower_plan>/, `${rel} 仍残留已抽离技能的展开细则`);
-  }
+  const towerSkill = read("skills/agent-tower/SKILL.md");
+  assert.match(towerSkill, /自然融合白话/);
+  assert.match(towerSkill, /agent-tower-council/);
+  assert.match(towerSkill, /agent-tower-plan/);
+  assert.match(towerSkill, /\.agent-tower\/councils\//);
+  assert.doesNotMatch(towerSkill, /共同决断 \/ 分歧点|YYYY-MM-DD-<topic>\.md|<agent_tower_plan>/);
   const councilSkill = read("skills/agent-tower-council/SKILL.md");
   assert.ok(Buffer.byteLength(councilSkill) <= 3200, `agent-tower-council/SKILL.md 超过 3200 B (${Buffer.byteLength(councilSkill)} B)`);
   assert.match(councilSkill, /同题原话盲评/);

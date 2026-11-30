@@ -86,6 +86,7 @@ test("演进按指定检索列筛选，快测仅精确匹配执行和评审的�
     "| v0.2.15 | epsilon | 探测、成员池 |",
   ];
   write(cwd, evolutionIndex, ["| 版本 | 主题 | 关键模块与检索关键词 |", "| --- | --- | --- |", ...rows].join("\n"));
+  write(cwd, "scripts/test.mjs", "");
   write(cwd, "tests/unit/router.test.mjs", "");
   write(cwd, "tests/integration/route.test.mjs", "");
   write(cwd, "tests/integration/router-extra.test.mjs", "");

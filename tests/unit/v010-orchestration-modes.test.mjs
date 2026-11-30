@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import { buildModePlaybook } from "../../core/catalog.mjs";
 import { createOrchestrator } from "../../core/orchestrator.mjs";
 import { createDispatchModule } from "../../core/orchestrator/dispatch.mjs";
 import { ROLE_SYSTEM_PREFIXES } from "../../core/spec-context.mjs";
@@ -27,6 +28,22 @@ async function open(dir, name, mode = "complex") {
   await o.saveSettings({ defaultOrchestrationMode: mode });
   return { o, cwd };
 }
+
+test("relay 仅在至少两名执行官可用时给出 Worktree 派工指引", () => {
+  for (const enabledKeys of [[], ["executor_codex"], ["executor_codex", "executor_claude"]]) {
+    const modeProfiles = {
+      relay: { executor: { enabledKeys } },
+      complex: { executor: { enabledKeys } },
+    };
+    const relay = buildModePlaybook({ orchestrationMode: "relay", modeProfiles, specEnabled: true });
+    const complex = buildModePlaybook({ orchestrationMode: "complex", modeProfiles });
+    assert.equal(relay.includes("agent-tower-plan"), enabledKeys.length >= 2);
+    assert.equal(relay.includes("worktree_diff"), enabledKeys.length >= 2);
+    assert.match(relay, /可用上限池.*点名→★/);
+    assert.match(relay, /spec_curation/);
+    assert.match(complex, /agent-tower-plan.*worktree_diff/);
+  }
+});
 
 test("direct 是新会话默认总闸，显式点名也零副作用，并返回 activeMode", () => withProjectSandbox("v010-direct-gate", async dir => {
   const { o, cwd } = await open(dir, "repo", "direct");

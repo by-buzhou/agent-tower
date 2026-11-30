@@ -13,11 +13,11 @@ import { cancelCustomModelModal, confirmCustomModelModal, handleModelSelectChang
 import { UNBOUND_CONVERSATION_HINT, closeMemberDrawer, hydrateOrderRunItems, isConversationDispatchEnabled, loadBootstrap, resetForConversation } from './stream.js';
 import { applySystemUpdate, cancelSystemUpdate, checkSystemUpdates, dismissSystemUpdate, handleTwoStageCancel, respondToRequest, rollbackSystemUpdate, setProjectExternalSessionMode, toggleAutoCheckUpdates, toggleDefaultExternalSessionVisible } from './actions.js';
 import { handleCleanupWorktree, handleIntegrateWorktree, loadSelectedWorktreeDiff, refreshWorktreesList, selectWorktree } from './worktree-view.js';
-import { applyCatalogFilter, applyExtLibState, cancelAddGlobalMember, cancelAddMember, cancelSpecCurationTicket, confirmAddGlobalMember, confirmAddMember, confirmSpecProposal, copyText, deleteCustomMember, deleteGlobalCustomMember, dismissSpecProposal, editGlobalRolePreset, editRolePreset, editingGlobalModeProfile, editingModeProfile, gotoProjectSpecsSection, gotoRolePreset, handleArchiveProjectSpecs, handleCleanRuntimeCache, handleInitProjectSpecs, handleResetRosterToGlobal, handleRestoreProjectSpecs, handleSyncPluginSpecTemplates, handleSyncRosterToGlobal, openProjectSpecInEditor, quickEnableTemplateProvider, refreshExtensionProviders, refreshRuntimeCacheStatus, reloadProjectSpecs, removeOrDisableExtension, revealSpecCurationPanel, saveSpecCurationLimits, setEditingModeProfile, setGlobalEditingModeProfile, setGlobalMemberDraftGroup, setGlobalMemberLabel, setGlobalModePreferred, setMemberDraftGroup, setMemberLabel, setModePreferred, setSettingsPane, setSpecCurationDetailOpen, startAddGlobalMember, startAddMember, submitSpecCurationTrigger, submitSpecProposalRevise, toggleCatalogProvider, toggleDefaultProjectEnabled, toggleDefaultSpecEnabled, toggleGlobalMemberDrawer, toggleGlobalModeMember, toggleGlobalModeStage, toggleGlobalPoolGroup, toggleMemberDrawer, toggleModeMember, toggleModeStage, togglePoolGroup, toggleProjectEnabled, toggleProjectSpec, toggleProjectSpecEnabled, toggleSpecCurationAuto, toggleSpecCurationTriggerBar, toggleSpecProposalRevise, updateGlobalMemberDraftField, updateMemberDraftField, updateSpecCurationDraft } from './config-view.js';
+import { applyCatalogFilter, applyExtLibState, cancelAddGlobalMember, cancelAddMember, cancelSpecCurationTicket, confirmAddGlobalMember, confirmAddMember, confirmSpecProposal, copyText, deleteCustomMember, deleteGlobalCustomMember, dismissSpecProposal, editGlobalRolePreset, ensureExtensionProvidersLoaded, editRolePreset, editingGlobalModeProfile, editingModeProfile, gotoProjectSpecsSection, gotoRolePreset, handleArchiveProjectSpecs, handleCleanRuntimeCache, handleInitProjectSpecs, handleResetRosterToGlobal, handleRestoreProjectSpecs, handleSyncPluginSpecTemplates, handleSyncRosterToGlobal, openProjectSpecInEditor, quickEnableTemplateProvider, refreshExtensionProviders, refreshRuntimeCacheStatus, reloadProjectSpecs, removeOrDisableExtension, revealSpecCurationPanel, saveSpecCurationLimits, setEditingModeProfile, setGlobalEditingModeProfile, setGlobalMemberDraftGroup, setGlobalMemberLabel, setGlobalModePreferred, setMemberDraftGroup, setMemberLabel, setModePreferred, setSettingsPane, setSpecCurationDetailOpen, startAddGlobalMember, startAddMember, submitSpecCurationTrigger, submitSpecProposalRevise, toggleCatalogProvider, toggleDefaultProjectEnabled, toggleDefaultSpecEnabled, toggleGlobalMemberDrawer, toggleGlobalModeMember, toggleGlobalModeStage, toggleGlobalPoolGroup, toggleMemberDrawer, toggleModeMember, toggleModeStage, togglePoolGroup, toggleProjectEnabled, toggleProjectSpec, toggleProjectSpecEnabled, toggleSpecCurationAuto, toggleSpecCurationTriggerBar, toggleSpecProposalRevise, updateGlobalMemberDraftField, updateMemberDraftField, updateSpecCurationDraft } from './config-view.js';
 import { openFileInHostOrInspector, setActiveView } from './nav.js';
 import { handleArchiveIdleMembers, handleDeleteThread, jumpToNativeHostConversation, openMemberDrawer } from './members-view.js';
 import { renderBoardView, revealBoardSeq } from './board-view.js';
-import { closeModePopover, focusThreadInComposer, handleChangeDefaultOrchestrationMode, handleComposerSubmit, handleDismissHealthIncident, handleQueueAction, handleSetOrchestrationMode, handleSetProjectEnabled, handleToggleConversationDispatch, openModePopover, positionModePopover, renderComposerState } from './composer.js';
+import { closeModePopover, focusThreadInComposer, handleChangeDefaultOrchestrationMode, handleEnableFromPassthroughGuide, handleComposerSubmit, handleDismissHealthIncident, handleQueueAction, handleSetOrchestrationMode, handleSetProjectEnabled, handleToggleConversationDispatch, openModePopover, positionModePopover, renderComposerState } from './composer.js';
 import { applyPresetToDispatchForm, batchRowFromPreset, closeCodeReviewModal, closeCouncilModal, executeRetry, fillBatchTemplate, handleReviewPoolAction, openCouncilModal, openDispatchDrawer, openExtensionWizard, openRetryModal, probeWizardExtension, renderBatchDraftRows, renderDispatchDrawerMode, renderDispatchPermSelect, renderReviewModalState, saveWizardExtension, selectReviewMember, submitCodeReviewModal, submitCouncilSummon, submitDispatchDrawer, triggerAstraCodeReview } from './modals.js';
 import { setThemeMode, toggleStudioTheme } from './theme.js';
 import { toggleSpecBadge } from './widgets.js';
@@ -62,6 +62,11 @@ export function bindGlobalEvents() {
   });
 
   // 2. 官方空状态引导卡片快捷入口
+  // 方案 A 纯原生透传引导卡：一键以简单 / 复杂 / 直出模式启用本项目接管
+  document.getElementById('board-passthrough-guide')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-passthrough-enable]');
+    if (btn) void handleEnableFromPassthroughGuide(btn.dataset.passthroughEnable);
+  });
   document.getElementById('btn-empty-council')?.addEventListener('click', () => {
     openCouncilModal();
   });
@@ -861,7 +866,10 @@ export function bindGlobalEvents() {
     const row = e.target.closest('[data-spec-open]');
     if (row) toggleProjectSpec(row.dataset.specOpen);
   });
-  document.getElementById('btn-open-ext-wizard')?.addEventListener('click', () => openExtensionWizard(''));
+  document.getElementById('btn-open-ext-wizard')?.addEventListener('click', () => {
+    void ensureExtensionProvidersLoaded();
+    openExtensionWizard('');
+  });
   document.getElementById('extension-hub-grid')?.addEventListener('click', (e) => {
     if (e.target.closest('[data-ext-lib-toggle]')) {
       state.extLibOpen = !state.extLibOpen;
@@ -870,6 +878,7 @@ export function bindGlobalEvents() {
     }
     const editBtn = e.target.closest('[data-ext-edit]');
     if (editBtn) {
+      void ensureExtensionProvidersLoaded();
       openExtensionWizard(editBtn.dataset.extEdit);
       return;
     }

@@ -16,7 +16,7 @@ import { MCP_TOOLS, executeMcpToolCall } from "../../sidecars/studio/mcp-entry.m
 import { BUILTIN_EXTENSION_TEMPLATES_UI, state as studioState } from "../../sidecars/studio/ui/state.js";
 import { normalizeExtensionList, normalizeProvidersCatalog } from "../../sidecars/studio/ui/normalize.js";
 import { presetOptions } from "../../sidecars/studio/ui/options.js";
-import { quickEnableTemplateProvider, renderExtRowHtml, toggleExtensionEnvPolicy } from "../../sidecars/studio/ui/config-view.js";
+import { ensureExtensionProvidersLoaded, quickEnableTemplateProvider, refreshExtensionProviders, renderExtRowHtml, renderGlobalSettingsView, setSettingsPane, toggleExtensionEnvPolicy } from "../../sidecars/studio/ui/config-view.js";
 import { openExtensionWizard, probeWizardExtension, saveWizardExtension } from "../../sidecars/studio/ui/modals.js";
 import { offlineCatalog, project } from "../helpers/fixtures.mjs";
 import { spawnSupervised, within } from "../helpers/process.mjs";
@@ -920,3 +920,92 @@ test("v0.3.5 扩展模型元数据透传（真实 contextWindow / group / 每模
     studioState.customProviders = prevCustom;
   }
 }));
+
+test("v0.3.8 Studio 首屏扩展懒加载：首屏零 listExtensionProviders，首次进扩展子页 / 向导单次静默加载，手动刷新强制重拉", async () => {
+  const appSrc = fs.readFileSync(path.join(repoRoot, "sidecars", "studio", "app.js"), "utf8");
+  const deferred = appSrc.slice(appSrc.indexOf("function startDeferredNetworkSync"), appSrc.indexOf("function initStudioShellSync"));
+  assert.ok(deferred.includes("loadBootstrap"), "首屏仍走 Bootstrap");
+  assert.doesNotMatch(deferred, /refreshExtensionProviders|listExtensionProviders/, "首屏不再无条件拉取扩展模板");
+  const eventsSrc = fs.readFileSync(path.join(repoRoot, "sidecars", "studio", "ui", "events.js"), "utf8");
+  assert.match(eventsSrc, /btn-open-ext-wizard'\)\?\.addEventListener\('click', \(\) => \{\s*void ensureExtensionProvidersLoaded\(\);\s*openExtensionWizard\(''\);/);
+  assert.match(eventsSrc, /btn-refresh-extensions'\)\?\.addEventListener\('click', \(\) => void refreshExtensionProviders\(false\)\)/);
+
+  const rpcCalls = [];
+  let fail = false;
+  let release = null;
+  const elements = new Map();
+  const el = (id) => {
+    if (!elements.has(id)) elements.set(id, { id, hidden: false, innerHTML: "", textContent: "", dataset: {}, attrs: {}, classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+      setAttribute(k, v) { this.attrs[k] = String(v); }, querySelectorAll: () => [], appendChild() {}, addEventListener() {}, contains: () => false });
+    return elements.get(id);
+  };
+  const prev = { document: globalThis.document, window: globalThis.window, raf: globalThis.requestAnimationFrame, session: globalThis.sessionStorage,
+    templates: studioState.extensionTemplates, custom: studioState.customProviders, view: studioState.activeView, pane: studioState.settingsPane,
+    scope: studioState.settingsScope, panes: { ...studioState.settingsScopePanes }, load: { ...studioState.extensionTemplatesLoad } };
+  try {
+    globalThis.requestAnimationFrame = () => 0;
+    globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+    globalThis.document = { activeElement: null, getElementById: el, querySelector: () => null, querySelectorAll: () => [],
+      createElement: () => ({ className: "", textContent: "", style: {}, remove() {} }) };
+    globalThis.window = { sidecar: { conversationId: "conv-v038", fetch: async (_url, init) => {
+      const { method } = JSON.parse(init.body);
+      rpcCalls.push(method);
+      if (release) await new Promise((r) => { const go = release; release = null; go(r); });
+      if (fail) return { ok: false, status: 503, json: async () => ({ ok: false, error: { message: "offline" } }) };
+      return { ok: true, status: 200, json: async () => ({ result: { templates: [{ id: "opencode", name: "OpenCode", protocol: "acp", command: "opencode" }], customProviders: [] } }) };
+    } } };
+    Object.assign(studioState.extensionTemplatesLoad, { loaded: false, failed: false, pending: null });
+    const lists = () => rpcCalls.filter((m) => m === "listExtensionProviders").length;
+
+    // 1. 并发首载共用同一在途 Promise，只发 1 次 RPC
+    let gate;
+    release = (r) => { gate = r; };
+    const a = ensureExtensionProvidersLoaded();
+    const b = ensureExtensionProvidersLoaded({ auto: true });
+    assert.equal(a, b, "在途复用同一 Promise");
+    await new Promise((r) => setTimeout(r, 0));
+    gate();
+    assert.deepEqual(await Promise.all([a, b]), [true, true]);
+    assert.equal(lists(), 1);
+    assert.equal(studioState.extensionTemplatesLoad.loaded, true);
+    assert.equal(studioState.extensionTemplatesLoad.pending, null);
+    // 2. 已加载：切入扩展子页 / 渲染 / 向导入口不再重复拉取；手动刷新强制重拉
+    studioState.activeView = "global";
+    setSettingsPane("extensions");
+    renderGlobalSettingsView();
+    assert.equal(await ensureExtensionProvidersLoaded(), true);
+    assert.equal(lists(), 1);
+    assert.equal(await refreshExtensionProviders(false), true);
+    assert.equal(lists(), 2, "↻ 手动刷新始终强制拉取");
+
+    // 3. 未加载时首次切到扩展子页自动静默加载 1 次
+    Object.assign(studioState.extensionTemplatesLoad, { loaded: false, failed: false, pending: null });
+    setSettingsPane("general");
+    assert.equal(lists(), 2, "非扩展子页不拉取");
+    setSettingsPane("extensions");
+    renderGlobalSettingsView();
+    await studioState.extensionTemplatesLoad.pending;
+    assert.equal(lists(), 3, "切入扩展子页与随后渲染合并为 1 次");
+
+    // 4. 失败：渲染触发（auto）不自动重试防请求风暴；用户再次进入子页 / 打开向导时重试
+    Object.assign(studioState.extensionTemplatesLoad, { loaded: false, failed: false, pending: null });
+    fail = true;
+    assert.equal(await ensureExtensionProvidersLoaded({ auto: true }), false);
+    assert.equal(studioState.extensionTemplatesLoad.failed, true);
+    assert.equal(await ensureExtensionProvidersLoaded({ auto: true }), false);
+    renderGlobalSettingsView();
+    assert.equal(lists(), 4, "失败后渲染不重复请求");
+    fail = false;
+    assert.equal(await ensureExtensionProvidersLoaded(), true);
+    assert.equal(lists(), 5);
+    assert.deepEqual([studioState.extensionTemplatesLoad.loaded, studioState.extensionTemplatesLoad.failed], [true, false]);
+    assert.ok(studioState.extensionTemplates.some((t) => t.id === "opencode"));
+  } finally {
+    globalThis.document = prev.document;
+    globalThis.window = prev.window;
+    globalThis.requestAnimationFrame = prev.raf;
+    globalThis.sessionStorage = prev.session;
+    Object.assign(studioState, { extensionTemplates: prev.templates, customProviders: prev.custom, activeView: prev.view, settingsPane: prev.pane, settingsScope: prev.scope, settingsScopePanes: prev.panes });
+    Object.assign(studioState.extensionTemplatesLoad, prev.load);
+  }
+});

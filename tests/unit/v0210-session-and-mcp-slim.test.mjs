@@ -7,7 +7,7 @@ import { createOrchestrator } from "../../core/orchestrator.mjs";
 import { createDispatchModule, clipFinalReport } from "../../core/orchestrator/dispatch.mjs";
 import { openOrchestratorDb } from "../../core/db.mjs";
 import { swarmMemberName } from "../../core/catalog.mjs";
-import { MCP_TOOLS, slimMcpPayload, threadReadArgs, formatToolSuccess } from "../../sidecars/studio/mcp-entry.mjs";
+import { MCP_TOOLS, handleMcpJsonRpcMessage, slimMcpPayload, threadReadArgs, formatToolSuccess } from "../../sidecars/studio/mcp-entry.mjs";
 import { offlineCatalog, project } from "../helpers/fixtures.mjs";
 import { runsRoot, withProjectSandbox } from "../helpers/sandbox.mjs";
 
@@ -281,7 +281,7 @@ test("v0.2.10 原生派遣：规划不进公共 brief、subagent 免 Swarm 口�
   assert.equal(subClaim("unrelated"), null);
 }));
 
-test("v0.2.10 MCP Schema 去重纠偏与出口瘦身", () => {
+test("v0.2.10 MCP Schema 去重纠偏与出口瘦身", async () => {
   const tool = name => MCP_TOOLS.find(t => t.name === name);
   const delegate = tool("delegate_task").inputSchema.properties;
   assert.ok(fs.readFileSync(new URL("../../rules/AGENTS.md", import.meta.url)).length <= 3200);
@@ -315,6 +315,22 @@ test("v0.2.10 MCP Schema 去重纠偏与出口瘦身", () => {
   const hotTools = ["delegate_task", "delegate_parallel_batch", "review_code"];
   const schemaBytes = hotTools.reduce((sum, name) => sum + bytes(JSON.stringify(tool(name))), 0);
   assert.ok(schemaBytes <= 10500, `MCP tools use ${schemaBytes} B (limit 10500 B)`);
+  // v0.3.8 C03：17 工具静态脱脂总预算，工具名与顺序锁定；描述仅在 delegate_task 规范处保留一份
+  const totalBytes = bytes(JSON.stringify(MCP_TOOLS));
+  assert.ok(totalBytes <= 16500, `MCP_TOOLS use ${totalBytes} B (limit 16500 B)`);
+  assert.deepEqual(MCP_TOOLS.map(t => t.name), ["spec_curation", "orchestrator_capabilities", "delegate_task", "delegate_parallel_batch", "task_status", "task_cancel",
+    "thread_launch", "thread_list", "thread_read", "thread_send", "thread_queue", "thread_configure", "review_code", "worktree_diff", "worktree_integrate", "studio_status", "manage_providers"]);
+  assert.ok(MCP_TOOLS.every(t => typeof t.description === "string" && t.description && t.inputSchema?.type === "object"));
+  assert.equal(tool("spec_curation").inputSchema.additionalProperties, false);
+  for (const name of ["thread_send", "review_code", "thread_launch"]) {
+    assert.deepEqual(Object.keys(tool(name).inputSchema.properties.planPath), ["type"], `${name} 复用字段不重复描述`);
+  }
+  assert.deepEqual(Object.keys(batch.includeReport).sort(), ["default", "type"]);
+  assert.deepEqual(tool("worktree_integrate").inputSchema.properties.strategy.enum, ["apply_unstaged", "squash_merge", "merge_noff", "cherry_pick", "cleanup_only"]);
+  assert.deepEqual(tool("thread_queue").inputSchema.properties.action.enum, ["list", "read", "enqueue", "edit", "cancel", "reorder", "promote_to_steer", "clear"]);
+  const init = await handleMcpJsonRpcMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }, "0.0.0");
+  assert.deepEqual(init.result.capabilities.tools, { listChanged: false });
+  assert.equal((await handleMcpJsonRpcMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" })).result.tools, MCP_TOOLS);
   for (const intent of [delegate.executionIntent, tool("thread_send").inputSchema.properties.executionIntent]) {
     assert.equal(intent.description, "relay 模式下本轮执行意图：省略时默认可写 write，仅显式传 read 才启用只读约束。");
   }

@@ -1,5 +1,6 @@
 import { closeSync, constants, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import * as fsp from "node:fs/promises";
+import { createHash } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import { assertReadOnlySupport } from "../catalog.mjs";
@@ -469,78 +470,133 @@ function readHeadTextSync(filePath, maxBytes = 24576) {
   }
 }
 
-const SUBAGENT_SCAN_CHUNK_BYTES = 64 * 1024;
+const SUBAGENT_SCAN_CHUNK_BYTES = 256 * 1024;
+const INVOKE_SUBAGENT_ASCII = Buffer.from("invoke_subagent");
+const subagentScanBuffer = Buffer.allocUnsafe(SUBAGENT_SCAN_CHUNK_BYTES);
 
-const SUBAGENT_SCAN_HEAD_BYTES = 4 * 1024 * 1024;
-const SUBAGENT_SCAN_TAIL_BYTES = 2 * 1024 * 1024;
+function inspectSubagentLine(line, pendingCalls, outputs) {
+  if (!line) return;
+  if (!pendingCalls.length && !line.includes("invoke_subagent")) return;
+  if (!line.trim()) return;
+  let step;
+  try {
+    step = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (!step || typeof step !== "object") return;
+  if (step.type === "PLANNER_RESPONSE") {
+    const calls = Array.isArray(step.tool_calls) ? step.tool_calls.map(call => String(call?.name || "")) : [];
+    pendingCalls.length = 0;
+    if (calls.includes("invoke_subagent")) pendingCalls.push(...calls);
+    return;
+  }
+  if (step.type === "USER_INPUT") {
+    pendingCalls.length = 0;
+    return;
+  }
+  if (step.type === "GENERIC" && pendingCalls.length) {
+    const toolName = pendingCalls.shift();
+    if (toolName === "invoke_subagent" && typeof step.content === "string" && step.content) {
+      outputs.push(step.content.toLowerCase());
+    }
+    if (!pendingCalls.includes("invoke_subagent")) pendingCalls.length = 0;
+  }
+}
 
-function scanSubagentTranscript(item, needle) {
-  const ranges = [];
-  const truncated = item.size > SUBAGENT_SCAN_HEAD_BYTES + SUBAGENT_SCAN_TAIL_BYTES;
-  if (truncated) ranges.push([0, SUBAGENT_SCAN_HEAD_BYTES], [item.size - SUBAGENT_SCAN_TAIL_BYTES, item.size]);
-  else ranges.push([0, item.size]);
-  const overlap = Math.max(Buffer.byteLength(needle), "invoke_subagent".length) - 1;
+function scanSubagentTranscript(item) {
+  if (!item.isFile || item.size < 0) return { outputs: [], incomplete: true };
+  const cached = subagentEntryScanCache.get(item.trPath);
+  if (cached && cached.stamp === item.stamp) {
+    return cached;
+  }
+  if (item.size === 0) {
+    const empty = {
+      stamp: item.stamp,
+      size: 0,
+      scannedOffset: 0,
+      pendingCallsAtNewline: [],
+      outputsAtNewline: [],
+      outputs: [],
+      incomplete: false,
+    };
+    rememberTranscriptResult(subagentEntryScanCache, item.trPath, empty, 256);
+    return empty;
+  }
+
   const fd = openSync(item.trPath, NOFOLLOW_READ);
   try {
-    for (const [rangeStart, rangeEnd] of ranges) {
-      let pendingCalls = [];
-      const inspectLine = line => {
-        if (!line.trim()) return false;
-        const lower = line.toLowerCase();
-        const hasNeedle = lower.includes(needle);
-        const hasInvoke = lower.includes("invoke_subagent");
-        if (!hasNeedle && !hasInvoke) {
-          if (lower.includes('"user_input"') || lower.includes('"planner_response"')) pendingCalls = [];
-          else if (lower.includes('"generic"') && pendingCalls.length) pendingCalls.shift();
-          return false;
-        }
-        let step;
-        try {
-          step = JSON.parse(line);
-        } catch {
-          return false;
-        }
-        if (!step || typeof step !== "object") return false;
-        if (step.type === "PLANNER_RESPONSE") {
-          const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
-          pendingCalls = calls.map(call => String(call?.name || ""));
-          return false;
-        }
-        if (step.type === "USER_INPUT") {
-          pendingCalls = [];
-          return false;
-        }
-        if (step.type === "GENERIC" && pendingCalls.length) {
-          const toolName = pendingCalls.shift();
-          return toolName === "invoke_subagent" && typeof step.content === "string" && step.content.toLowerCase().includes(needle);
-        }
-        return false;
-      };
-
-      let nextOffset = rangeStart;
-      let carry = Buffer.alloc(0);
-      while (nextOffset < rangeEnd) {
-        const readStart = Math.max(rangeStart, nextOffset - overlap);
-        const readEnd = Math.min(rangeEnd, nextOffset + SUBAGENT_SCAN_CHUNK_BYTES);
-        const buffer = Buffer.allocUnsafe(readEnd - readStart);
-        const actual = readSync(fd, buffer, 0, buffer.length, readStart);
-        if (readStart + actual <= nextOffset) return { matched: false, truncated: true };
-        const fresh = buffer.subarray(nextOffset - readStart, actual);
-        nextOffset = readStart + actual;
-        const data = Buffer.concat([carry, fresh]);
-        const lastNewline = data.lastIndexOf(0x0a);
-        if (lastNewline < 0) {
-          carry = data;
-          continue;
-        }
-        carry = data.subarray(lastNewline + 1);
-        for (const line of data.subarray(0, lastNewline).toString("utf8").split(/\r?\n/)) {
-          if (inspectLine(line)) return { matched: true, truncated };
-        }
+    let prefixHash = createHash("sha256");
+    let canResume = false;
+    if (cached?.scannedOffset > 0 && item.size > cached.size) {
+      // A rewritten transcript can grow too. Only reuse parsed receipts for an identical prefix.
+      let pos = 0;
+      while (pos < cached.scannedOffset) {
+        const length = Math.min(subagentScanBuffer.length, cached.scannedOffset - pos);
+        const count = readSync(fd, subagentScanBuffer, 0, length, pos);
+        if (!count) return { outputs: [], incomplete: true };
+        prefixHash.update(subagentScanBuffer.subarray(0, count));
+        pos += count;
       }
-      if (carry.length && inspectLine(carry.toString("utf8"))) return { matched: true, truncated };
+      canResume = prefixHash.copy().digest("hex") === cached.prefixDigest;
+      if (!canResume) prefixHash = createHash("sha256");
     }
-    return { matched: false, truncated };
+
+    let offset = canResume ? cached.scannedOffset : 0;
+    const pendingCalls = canResume ? [...cached.pendingCallsAtNewline] : [];
+    const outputs = canResume ? [...cached.outputsAtNewline] : [];
+    let scannedOffset = offset;
+    let carryChunks = [];
+
+    const inspectSlice = slice => {
+      if (!pendingCalls.length && slice.indexOf(INVOKE_SUBAGENT_ASCII) === -1) return;
+      for (const line of slice.toString("utf8").split(/\r?\n/)) {
+        inspectSubagentLine(line, pendingCalls, outputs);
+      }
+    };
+
+    while (offset < item.size) {
+      const toRead = Math.min(SUBAGENT_SCAN_CHUNK_BYTES, item.size - offset);
+      const actual = readSync(fd, subagentScanBuffer, 0, toRead, offset);
+      if (actual <= 0) return { outputs: [], incomplete: true };
+      const fresh = subagentScanBuffer.subarray(0, actual);
+      offset += actual;
+      const lastNewline = fresh.lastIndexOf(0x0a);
+      if (lastNewline < 0) {
+        carryChunks.push(Buffer.from(fresh));
+        continue;
+      }
+      const headPart = fresh.subarray(0, lastNewline);
+      const slice = carryChunks.length ? Buffer.concat([...carryChunks, headPart]) : headPart;
+      inspectSlice(slice);
+      prefixHash.update(slice).update("\n");
+      const tailStart = lastNewline + 1;
+      scannedOffset = offset - (actual - tailStart);
+      carryChunks = tailStart < actual ? [Buffer.from(fresh.subarray(tailStart))] : [];
+    }
+
+    let finalOutputs = outputs;
+    if (carryChunks.length) {
+      const trailingCalls = [...pendingCalls];
+      finalOutputs = [...outputs];
+      const trailing = carryChunks.length === 1 ? carryChunks[0] : Buffer.concat(carryChunks);
+      if (trailingCalls.length || trailing.indexOf(INVOKE_SUBAGENT_ASCII) !== -1) {
+        inspectSubagentLine(trailing.toString("utf8"), trailingCalls, finalOutputs);
+      }
+    }
+
+    const entry = {
+      stamp: item.stamp,
+      size: item.size,
+      scannedOffset,
+      prefixDigest: prefixHash.digest("hex"),
+      pendingCallsAtNewline: pendingCalls,
+      outputsAtNewline: outputs,
+      outputs: finalOutputs,
+      incomplete: false,
+    };
+    rememberTranscriptResult(subagentEntryScanCache, item.trPath, entry, 256);
+    return entry;
   } finally {
     closeSync(fd);
   }
@@ -557,10 +613,11 @@ function isConversationInvokedAsSubagentSync(targetConvId, rootDir) {
         const trPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
         if (!existsSync(trPath)) return null;
         try {
-          const { mtimeMs, size } = statSync(trPath);
-          return { convId: ent.name, trPath, mtimeMs, size };
+          const st = statSync(trPath);
+          const stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+          return { convId: ent.name, trPath, stamp, mtimeMs: st.mtimeMs, size: st.size, isFile: st.isFile() };
         } catch {
-          return null;
+          return { convId: ent.name, trPath, mtimeMs: Number.MAX_SAFE_INTEGER, size: -1, isFile: false };
         }
       })
       .filter(Boolean)
@@ -569,21 +626,15 @@ function isConversationInvokedAsSubagentSync(targetConvId, rootDir) {
 
     let incomplete = false;
     for (const item of entries) {
-      const key = `${item.trPath}\0${needle}`;
-      const fingerprint = `${item.mtimeMs}:${item.size}`;
       try {
-        let entry = subagentEntryScanCache.get(key);
-        if (entry?.fingerprint !== fingerprint) {
-          entry = { fingerprint, ...scanSubagentTranscript(item, needle) };
-          rememberTranscriptResult(subagentEntryScanCache, key, entry, 2048);
-        }
-        if (entry.matched) return item.convId;
-        incomplete ||= entry.truncated;
+        const entry = scanSubagentTranscript(item);
+        if (entry.outputs.some(content => content.includes(needle))) return item.convId;
+        incomplete ||= entry.incomplete;
       } catch {
         incomplete = true;
       }
     }
-    return incomplete ? null : '';
+    return incomplete ? null : "";
   } catch {}
   return "";
 }

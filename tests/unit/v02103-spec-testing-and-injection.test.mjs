@@ -24,7 +24,6 @@ function writeSpec(root, kind, id, frontmatter, body) {
 
 test("v0.2.10.3 本仓 11 份 Spec 全员 <= 2 KiB、0 告警，随包规则与角色卡彻底去私化", () => {
   if (fs.existsSync(path.join(repoRoot, ".agent-tower", "spec"))) {
-    syncProjectSpecScaffold(repoRoot, JSON.parse(fs.readFileSync(path.join(repoRoot, "plugin.json"), "utf8")).version);
     const status = projectSpecStatus(repoRoot, { specLimits: { totalMaxKb: 24 } });
     assert.ok(status.specs.length >= 11, `expected >= 11 specs, got ${status.specs.length}`);
     assert.deepEqual(status.warnings, []);
@@ -40,11 +39,79 @@ test("v0.2.10.3 本仓 11 份 Spec 全员 <= 2 KiB、0 告警，随包规则与�
     const text = fs.readFileSync(path.join(repoRoot, rel), "utf8");
     assert.doesNotMatch(text, /test:fast|v011-studio-responsive-theme|预挂载/, `${rel} 仍残留本仓私有测试词`);
   }
-  assert.ok(fs.readFileSync(path.join(repoRoot, "rules/AGENTS.md")).length <= 3200);
+  assert.ok(fs.readFileSync(path.join(repoRoot, "rules/AGENTS.md")).length <= 1100);
   for (const prefix of Object.values(ROLE_SYSTEM_PREFIXES)) {
     assert.doesNotMatch(prefix, /test:fast|v011-studio-responsive-theme|预挂载/);
   }
 });
+
+test("外仓仅在自身有快测入口或治理目录时注入对应指引", () => withProjectSandbox("v02103-external", dir => {
+  const cwd = project(dir, "external");
+  const suite = path.join(cwd, "tests", "unit");
+  fs.mkdirSync(suite, { recursive: true });
+  fs.writeFileSync(path.join(suite, "router.test.mjs"), "");
+  const prompt = () => assembleSpecPrompt({
+    cwd, role: "executor", specEnabled: false, rawPrompt: "更新 router", dynamicPrompt: "任务",
+    selection: specSelection({ targetPaths: ["src/router.mjs"] }),
+  }).full.prompt;
+  assert.match(prompt(), /遵循目标仓库自有规则文件。/);
+  assert.doesNotMatch(prompt(), /关联快测|\.agent-tower\/(councils|plans|docs)/);
+
+  const runner = path.join(cwd, "scripts", "test.mjs");
+  fs.mkdirSync(runner, { recursive: true });
+  assert.doesNotMatch(prompt(), /关联快测/);
+  fs.rmdirSync(runner);
+  fs.writeFileSync(runner, "");
+  assert.match(prompt(), /关联快测：node scripts\/test\.mjs router/);
+
+  for (const stem of ["a-low", "b-low", "c-low", "z-priority"]) fs.writeFileSync(path.join(suite, `${stem}.test.mjs`), "");
+  writeSpec(cwd, "coding", "prio", 'required: true\nscopes: ["src/**"]\ntests: ["z-priority", "a-low", "b-low", "c-low"]', "红线");
+  const ordered = assembleSpecPrompt({
+    inventory: readProjectSpecs(cwd), cwd, role: "executor", specEnabled: true, rawPrompt: "更新 router", dynamicPrompt: "任务",
+    selection: specSelection({ targetPaths: ["src/router.mjs"] }),
+  }).full.prompt;
+  assert.match(ordered, /关联快测：node scripts\/test\.mjs router z-priority a-low$/m);
+
+  fs.symlinkSync(path.dirname(runner), path.join(suite, "a-linked.test.mjs"), process.platform === "win32" ? "junction" : "dir");
+  assert.match(prompt(), /关联快测：node scripts\/test\.mjs router/);
+
+  const tower = path.join(cwd, ".agent-tower");
+  fs.mkdirSync(path.join(tower, "plans"), { recursive: true });
+  fs.writeFileSync(path.join(tower, "docs"), "");
+  assert.match(prompt(), /不得新建或修改 \.agent-tower\/plans\/\*\*/);
+  assert.doesNotMatch(prompt(), /\.agent-tower\/(councils|docs)/);
+}));
+
+test("隔离工作树只推荐当前检出可运行的快测", () => withProjectSandbox("v02103-checkout", dir => {
+  const main = project(dir, "main");
+  const checkout = path.join(dir, "checkout");
+  for (const root of [main, checkout]) fs.mkdirSync(path.join(root, "tests", "unit"), { recursive: true });
+  fs.mkdirSync(path.join(main, "scripts"));
+  fs.writeFileSync(path.join(main, "scripts", "test.mjs"), "");
+  fs.writeFileSync(path.join(main, "tests", "unit", "original.test.mjs"), "");
+  fs.writeFileSync(path.join(checkout, "tests", "unit", "local.test.mjs"), "");
+  const prompt = () => assembleSpecPrompt({
+    cwd: checkout, repoRoot: main, role: "review", specEnabled: false, rawPrompt: "核对变更", dynamicPrompt: "任务",
+    selection: { targetPaths: ["src/original.mjs", "src/local.mjs"] },
+  }).full.prompt;
+  assert.doesNotMatch(prompt(), /关联快测/);
+  fs.mkdirSync(path.join(checkout, "scripts"));
+  fs.writeFileSync(path.join(checkout, "scripts", "test.mjs"), "");
+  assert.match(prompt(), /关联快测：node scripts\/test\.mjs local$/m);
+}));
+
+test("规范脚手架在沙箱仓同步 00-plugin 角色镜像", () => withProjectSandbox("v02103-mirror", dir => {
+  const cwd = project(dir, "mirror");
+  const version = JSON.parse(fs.readFileSync(path.join(repoRoot, "plugin.json"), "utf8")).version;
+  writeSpec(cwd, "business", "rule", "title: 示例规范", "规范正文");
+  syncProjectSpecScaffold(cwd, version);
+  const status = projectSpecStatus(cwd, { version, includeBody: true });
+  assert.ok(status.pluginSpecs.length > 0);
+  for (const card of status.pluginSpecs) {
+    assert.equal(card.materialized, true, card.key);
+    assert.match(fs.readFileSync(path.join(cwd, card.relPath), "utf8"), /\[ROLE:/);
+  }
+}));
 
 test("v0.2.10.3 前端单文件收窄连坐（< 5 KiB）并通过 Frontmatter tests 自动注入关联守护快测", (t) => {
   if (!fs.existsSync(path.join(repoRoot, ".agent-tower", "spec"))) return t.skip("公开净室导出树不含本仓内部 .agent-tower/spec");
