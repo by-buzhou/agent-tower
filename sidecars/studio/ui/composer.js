@@ -5,7 +5,7 @@
 import { deriveInteractionMode, normalizePermissionForProvider } from './permissions.js';
 import { escapeHtml, formatCompactNumber, formatExactNumber } from './format.js';
 import { setText } from './dom-guards.js';
-import { MEMBER_GROUPS, ORCHESTRATION_MODE_META, STATUS_LABELS, activeGroupMembers, applyThreadToComposerConfig, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, getEffectiveConversationId, getEffectiveCwd, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isModeStageEnabled, isPassthroughUi, isProjectEnabled, isStatusActive, modeRosterSummary, normalizeModeId, normalizeProjectConfig, normalizeStatus, orchestrationModeMeta, recomputeScopedStats, shouldShowPassthroughGuide, state } from './state.js';
+import { MEMBER_GROUPS, ORCHESTRATION_MODE_META, STATUS_LABELS, activeGroupMembers, applyThreadToComposerConfig, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, getEffectiveConversationId, getEffectiveCwd, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isModeStageEnabled, isNonDispatchMode, isPassthroughUi, isProjectEnabled, isStatusActive, modeRosterSummary, normalizeModeId, normalizeProjectConfig, normalizeStatus, orchestrationModeMeta, recomputeScopedStats, shouldShowPassthroughGuide, state } from './state.js';
 import { scheduleRender } from './render.js';
 import { describeRpcError, isEmbeddedHost, relayHostActions, requiresHostDispatch, rpcCall, showToast } from './net.js';
 import { normalizeQueueItem, normalizeThread, normalizeTurnItem, presetDispatchRoute, shortMemberName, threadCancelCapability } from './normalize.js';
@@ -46,7 +46,8 @@ export async function handleSetOrchestrationMode(nextMode, { cancelRunning = fal
   const prevPolicy = { ...state.conversationPolicy };
   const epoch = state.conversationEpoch;
   const workspace = getEffectiveCwd() || currentProjectWorkspace() || '';
-  const shouldEnableProject = typeof projectEnabled === 'boolean' ? projectEnabled : (!isProjectEnabled() && Boolean(workspace) ? true : undefined);
+  // 会话级原生透传只改当前对话模式：未接管项目点「原生透传」不触发接管，已接管项目也绝不顺带传 projectEnabled
+  const shouldEnableProject = typeof projectEnabled === 'boolean' ? projectEnabled : (!isProjectEnabled() && mode !== 'passthrough' && Boolean(workspace) ? true : undefined);
   const meta = orchestrationModeMeta(mode);
   state.modeSwitching = mode;
   scheduleRender();
@@ -86,9 +87,11 @@ export async function handleSetOrchestrationMode(nextMode, { cancelRunning = fal
     if (res?.activeMode && typeof res.activeMode === 'object') applyActiveModePayload(res.activeMode);
     if (cancelRunning && res?.cancelledCount) {
       await refreshThreadsList();
-      showToast(`⏸ 已切为直出模式并中断 ${res.cancelledCount} 项在途子任务`, 'success');
+      showToast(`${mode === 'passthrough' ? '🍃 已切为原生透传模式' : '⏸ 已切为直出模式'}并中断 ${res.cancelledCount} 项在途子任务`, 'success');
     } else if (shouldEnableProject === true) {
       showToast(`已开启本项目接管并切为「${meta.name}」`, 'success');
+    } else if (mode === 'passthrough') {
+      showToast('🍃 已切为原生透传模式：当前对话零注入，宿主内置子 Agent 全部放行', 'success');
     } else if (mode === 'direct') {
       showToast('⏸ 已切为直出模式：主会话独立作答，子 Agent 派发已关闭、待出队队列已冻结', 'success');
     } else {
@@ -166,7 +169,7 @@ export async function handleSetProjectEnabled(enabled, { cancelRunning = false }
 /** 兼容旧布尔开关入口（配置页 switch / 停发条）：开启恢复上次的非直出模式，关闭即切为 direct。 */
 export async function handleToggleConversationDispatch(nextEnabled, { cancelRunning = false } = {}) {
   const resumeMode = normalizeModeId(state.lastNonDirectMode, 'relay');
-  return handleSetOrchestrationMode(nextEnabled ? (resumeMode === 'direct' ? 'relay' : resumeMode) : 'direct', { cancelRunning });
+  return handleSetOrchestrationMode(nextEnabled ? (isNonDispatchMode(resumeMode) ? 'relay' : resumeMode) : 'direct', { cancelRunning });
 }
 
 export async function handleChangeDefaultOrchestrationMode(nextMode) {
@@ -185,14 +188,14 @@ export async function handleChangeDefaultOrchestrationMode(nextMode) {
     });
     const saved = typeof res?.defaultOrchestrationMode === 'string' && res.defaultOrchestrationMode ? normalizeModeId(res.defaultOrchestrationMode) : mode;
     state.defaultOrchestrationMode = saved;
-    state.defaultDispatchEnabled = saved !== 'direct';
+    state.defaultDispatchEnabled = !isNonDispatchMode(saved);
     state.conversationPolicy.defaultOrchestrationMode = saved;
-    state.conversationPolicy.defaultDispatchEnabled = saved !== 'direct';
+    state.conversationPolicy.defaultDispatchEnabled = !isNonDispatchMode(saved);
     if (convId !== getEffectiveConversationId()) return;
     if (res?.conversationPolicy) applyConversationPolicyPayload(res.conversationPolicy);
     else if (state.conversationPolicy.source === 'default') {
       state.conversationPolicy.orchestrationMode = saved;
-      state.conversationPolicy.dispatchEnabled = saved !== 'direct';
+      state.conversationPolicy.dispatchEnabled = isProjectEnabled() && !isNonDispatchMode(saved);
     }
     if (statusEl) statusEl.textContent = '已保存 ✓';
     showToast(`新开对话默认模式设为「${orchestrationModeMeta(saved).option}」`, 'success');
@@ -618,12 +621,12 @@ export function renderHeaderAndTitleBar() {
     dispToggleBtn.setAttribute('aria-label', '当前项目处于纯原生透传模式，点击开启接管或切换模式');
   } else if (dispToggleBtn && dispToggleIco && dispToggleTxt) {
     dispToggleBtn.removeAttribute('aria-disabled');
-    // 胶囊：「⚡ 直出▾ / 简单▾ / 复杂▾」，窄栏宽度 ≤ 96px；宽屏（≥ 1024px）改显完整名「简单模式▾ / 复杂自定义▾」；dispatch-on/off 兼容旧选择器
+    // 胶囊：「🍃 原生▾ / ⚡ 直出▾ / 简单▾ / 复杂▾」，窄栏宽度 ≤ 96px；宽屏（≥ 1024px）改显完整名「原生透传▾ / 简单模式▾ / 复杂自定义▾」；dispatch-on/off 兼容旧选择器
     const cls = `hdr-chip-btn mode-pill ${modeMeta.cls}${state.modeSwitching ? ' is-switching' : ''}`;
     if (dispToggleBtn.className !== cls) dispToggleBtn.className = cls;
     dispToggleBtn.dataset.mode = mode;
     dispToggleBtn.setAttribute('aria-expanded', String(state.modePopoverOpen));
-    setText('conv-dispatch-icon', '⚡');
+    setText('conv-dispatch-icon', modeMeta.icon || '⚡');
     setText('conv-dispatch-text', `${modeMeta.short}▾`);
     // 宽屏完整模式名经 CSS ::after { content: attr(data-long-label) } 呈现（不增加文本节点，textContent 契约不变）
     const longLabel = `${modeMeta.id === 'direct' ? modeMeta.short : modeMeta.name}▾`;
@@ -669,7 +672,7 @@ export function renderHeaderAndTitleBar() {
  * 只写 class / aria-disabled / title，不改按钮文案；点击后由 modals.js 给出友好提示（不静默失败）。
  */
 export function stageGateMessage(group, mode = currentOrchestrationMode()) {
-  if (mode === 'direct') return '';
+  if (isNonDispatchMode(mode)) return '';
   const label = group === 'advisor' ? '军师会诊' : '独立终审';
   if (mode === 'relay') return `简单模式不含${label}：主会话确认意图后由已勾选执行官改码并合并汇报；如需${label}请切换到「复杂自定义」模式`;
   if (!isModeStageEnabled('complex', group)) return `当前复杂模式已关闭${group === 'advisor' ? '军师' : '审核'}阶段，可在配置页开启`;
@@ -721,28 +724,23 @@ export function renderModePopover() {
     return;
   }
   const projEnabled = isProjectEnabled();
-  const hasWorkspace = Boolean(getEffectiveCwd() || currentProjectWorkspace());
   const mode = currentOrchestrationMode();
   const options = [...ORCHESTRATION_MODE_META];
   if (!options.some((m) => m.id === mode)) options.push(orchestrationModeMeta(mode));
   const defaultMeta = orchestrationModeMeta(state.defaultOrchestrationMode);
-  const passthroughTop = !projEnabled
-    ? `<div class="mode-pop-row is-selected" role="none"><button type="button" role="menuitemradio" aria-checked="true" class="mode-pop-item mode-passthrough is-selected" data-project-passthrough="keep" tabindex="-1"><span class="mode-pop-radio" aria-hidden="true"></span><span class="mode-pop-main"><span class="mode-pop-name">纯原生透传（本项目未接管）</span><span class="mode-pop-desc">零注入 · 放行宿主原生子 Agent</span></span></button></div><div class="mode-pop-sep" role="separator"></div>`
-    : '';
-  const disableProjectBtn = projEnabled && hasWorkspace
-    ? `<div class="mode-pop-sep" role="separator"></div><button type="button" role="menuitem" class="mode-pop-foot" data-project-passthrough="disable" tabindex="-1">🍃 停用本项目接管（恢复纯原生透传）</button>`
-    : '';
-  pop.innerHTML = `${passthroughTop}${options.map((m) => {
-    const on = projEnabled && m.id === mode;
+  // 会话级四档单选：未接管项目以「原生透传」为选中态；停用项目接管仅在项目配置页提供（防顶栏误关全项目）
+  pop.innerHTML = `${options.map((m) => {
+    const on = !projEnabled ? m.id === 'passthrough' : m.id === mode;
+    const desc = !projEnabled && m.id === 'passthrough' ? '本项目未接管 · 零注入 · 放行宿主原生子 Agent' : m.desc;
     const summary = modeRosterSummary(m.id);
     const item = `<button type="button" role="menuitemradio" aria-checked="${on}" class="mode-pop-item ${escapeHtml(m.cls.split(' ')[0])}${on ? ' is-selected' : ''}" data-mode-option="${escapeHtml(m.id)}" tabindex="-1">
         <span class="mode-pop-radio" aria-hidden="true"></span>
-        <span class="mode-pop-main"><span class="mode-pop-name">${escapeHtml(m.name)}</span><span class="mode-pop-desc">${escapeHtml(m.desc)}</span>${summary ? `<span class="mode-pop-roster" data-mode-roster="${escapeHtml(m.id)}">${escapeHtml(summary)}</span>` : ''}</span>
+        <span class="mode-pop-main"><span class="mode-pop-name">${escapeHtml(m.name)}</span><span class="mode-pop-desc">${escapeHtml(desc)}</span>${summary ? `<span class="mode-pop-roster" data-mode-roster="${escapeHtml(m.id)}">${escapeHtml(summary)}</span>` : ''}</span>
       </button>`;
-    // 非直出模式附「配置阵容 →」快捷入口（独立 menuitem，不嵌套在单选项按钮内）
-    const roster = m.id === 'direct' ? '' : `<button type="button" role="menuitem" class="mode-pop-roster-link" data-mode-goto-roster="${escapeHtml(m.id)}" tabindex="-1" aria-label="${escapeHtml(`配置${m.name}阵容`)}">配置阵容 →</button>`;
+    // 派发模式（简单 / 复杂）附「配置阵容 →」快捷入口（独立 menuitem，不嵌套在单选项按钮内）
+    const roster = isNonDispatchMode(m.id) ? '' : `<button type="button" role="menuitem" class="mode-pop-roster-link" data-mode-goto-roster="${escapeHtml(m.id)}" tabindex="-1" aria-label="${escapeHtml(`配置${m.name}阵容`)}">配置阵容 →</button>`;
     return `<div class="mode-pop-row${on ? ' is-selected' : ''}" role="none">${item}${roster}</div>`;
-  }).join('')}${disableProjectBtn}<div class="mode-pop-sep" role="separator"></div><button type="button" role="menuitem" class="mode-pop-foot" data-mode-goto-config tabindex="-1">⚙ 新对话默认：${escapeHtml(defaultMeta.short)}（去配置）</button>`;
+  }).join('')}<div class="mode-pop-sep" role="separator"></div><button type="button" role="menuitem" class="mode-pop-foot" data-mode-goto-config tabindex="-1">⚙ 新对话默认：${escapeHtml(defaultMeta.short)}（去配置）</button>`;
   pop.hidden = false;
   positionModePopover();
 }
@@ -851,7 +849,8 @@ export function renderDispatchPausedStrip() {
     `;
     return;
   }
-  strip.classList.remove('is-passthrough');
+  const convPassthrough = currentOrchestrationMode() === 'passthrough';
+  strip.classList.toggle('is-passthrough', convPassthrough);
   if (isConversationDispatchEnabled()) {
     strip.hidden = true;
     strip.innerHTML = '';
@@ -862,14 +861,14 @@ export function renderDispatchPausedStrip() {
   const queuedCount = Number(state.conversationPolicy.queuedCount || 0);
   const pending = runningCount + queuedCount;
   strip.hidden = false;
-  // 新对话默认即 direct：无在途 / 排队时为中性静音提示，有冻结任务时才升级为琥珀色告警
+  // 新对话默认即 direct：无在途 / 排队时为中性静音提示，有冻结任务时才升级为琥珀色告警；会话级原生透传沿用同一结构（绿叶提示 + 冻结/在途副标题）
   strip.classList.toggle('is-frozen', pending > 0);
   const detail = pending > 0
     ? `<div class="dispatch-paused-sub">待出队队列已冻结（${queuedCount} 项）${runningCount > 0 ? ` · 在途 ${runningCount} 项将自然收尾` : ''}</div>`
     : '';
   strip.innerHTML = `
       <div class="dispatch-paused-msg">
-        <strong>当前对话处于 ⚡ 直出模式（子 Agent 派发已关闭）</strong>
+        <strong>${convPassthrough ? '当前对话处于 🍃 原生透传模式（零注入，宿主内置子 Agent 全部原样可用）' : '当前对话处于 ⚡ 直出模式（子 Agent 派发已关闭）'}</strong>
         ${detail}
       </div>
       <div class="dispatch-paused-actions">

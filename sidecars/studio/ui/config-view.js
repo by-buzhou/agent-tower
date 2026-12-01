@@ -1360,8 +1360,9 @@ function renderCachePane() {
   const modeMeta = orchestrationModeMeta(currentOrchestrationMode());
   const convBadge = document.getElementById('settings-conv-dispatch-badge');
   if (convBadge) {
-    convBadge.className = !projEnabled ? 'health-mini-badge' : dispEnabled ? 'health-mini-badge ok' : 'health-mini-badge warn';
-    setText('settings-conv-dispatch-badge', !projEnabled ? '原生透传 · 未接管' : dispEnabled ? `${modeMeta.name} · 已开启` : '直出 · 已关闭');
+    const convPassthrough = projEnabled && modeMeta.id === 'passthrough';
+    convBadge.className = !projEnabled || convPassthrough ? 'health-mini-badge' : dispEnabled ? 'health-mini-badge ok' : 'health-mini-badge warn';
+    setText('settings-conv-dispatch-badge', !projEnabled ? '原生透传 · 未接管' : convPassthrough ? '原生透传 · 零注入' : dispEnabled ? `${modeMeta.name} · 已开启` : '直出 · 已关闭');
   }
   setText(
     'settings-conv-dispatch-desc',

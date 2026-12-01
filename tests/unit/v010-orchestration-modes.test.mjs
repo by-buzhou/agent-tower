@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
-import { buildModePlaybook } from "../../core/catalog.mjs";
+import { ORCHESTRATION_MODES, buildModePlaybook, dispatchEnabledForMode } from "../../core/catalog.mjs";
+import { openOrchestratorDb } from "../../core/db.mjs";
 import { createOrchestrator } from "../../core/orchestrator.mjs";
 import { createDispatchModule } from "../../core/orchestrator/dispatch.mjs";
 import { ROLE_SYSTEM_PREFIXES } from "../../core/spec-context.mjs";
@@ -52,6 +54,14 @@ test("direct 是新会话默认总闸，显式点名也零副作用，并返回 
     assert.equal(untouched.code, "project_disabled");
     assert.equal(untouched.sideEffects, false);
     assert.equal(untouched.activeMode.orchestrationMode, "direct");
+    const calls = [];
+    engineFixture(o, calls);
+    await o.saveSettings({ defaultOrchestrationMode: "complex" });
+    const disabled = await o.delegateTask({ _agentTowerSurface: "mcp", conversationId: "mcp-default", cwd,
+      presetKey: "executor_codex", task: "project takeover is off", mode: "wait" });
+    assert.equal(disabled.code, "project_disabled");
+    assert.equal(calls.length, 0);
+    await o.saveSettings({ defaultOrchestrationMode: "direct" });
 
     await o.saveSettings({ scope: "project", workspace: cwd, projectEnabled: true });
     const result = await o.delegateTask({ conversationId: "direct-conversation", cwd, presetKey: "executor_codex", task: "must be blocked" });
@@ -60,6 +70,101 @@ test("direct 是新会话默认总闸，显式点名也零副作用，并返回 
     assert.equal(result.activeMode.orchestrationMode, "direct");
     assert.equal(o.db.listThreads().filter(thread => thread.meta?.rootConversationId === "direct-conversation").length, 0);
     assert.equal(o.getConversationPolicy({ conversationId: "direct-conversation", workspace: cwd }).dispatchEnabled, false);
+  } finally {
+    await o.shutdown();
+  }
+}));
+
+test("四档策略重开 SQLite 后保持双列一致，兼容旧派发开关并拒绝冲突", () => withProjectSandbox("v010-four-modes", async dir => {
+  assert.deepEqual(ORCHESTRATION_MODES, ["passthrough", "direct", "relay", "complex"]);
+  assert.deepEqual(ORCHESTRATION_MODES.map(dispatchEnabledForMode), [false, false, true, true]);
+  const file = path.join(dir, "policies.sqlite");
+  let db = openOrchestratorDb(file);
+  try {
+    for (const mode of ORCHESTRATION_MODES) {
+      db.setConversationPolicyRecord({ conversationId: mode, orchestrationMode: mode, dispatchEnabled: dispatchEnabledForMode(mode) });
+    }
+  } finally {
+    db.close();
+  }
+  db = openOrchestratorDb(file);
+  try {
+    for (const mode of ORCHESTRATION_MODES) {
+      const row = db.getConversationPolicyRecord(mode);
+      assert.deepEqual([row.orchestrationMode, row.dispatchEnabled, row.policyRevision], [mode, dispatchEnabledForMode(mode), 1]);
+    }
+    assert.throws(() => db.setConversationPolicyRecord({ conversationId: "passthrough", orchestrationMode: "passthrough", dispatchEnabled: true }),
+      { code: "ORCHESTRATION_POLICY_CONFLICT" });
+    assert.equal(db.getConversationPolicyRecord("passthrough").policyRevision, 1);
+    assert.equal(db.setConversationPolicyRecord({ conversationId: "passthrough", dispatchEnabled: true }).orchestrationMode, "relay");
+    assert.equal(db.setConversationPolicyRecord({ conversationId: "complex", dispatchEnabled: true }).orchestrationMode, "complex");
+    assert.equal(db.setConversationPolicyRecord({ conversationId: "complex", dispatchEnabled: false }).orchestrationMode, "direct");
+    db.setConversationPolicyRecord({ conversationId: "complex", orchestrationMode: "passthrough" });
+    db.close();
+    db = openOrchestratorDb(file);
+    assert.equal(db.setConversationPolicyRecord({ conversationId: "complex", dispatchEnabled: true }).orchestrationMode, "complex");
+  } finally {
+    db.close();
+  }
+
+  const cwd = project(dir, "repo");
+  const options = { dataDir: path.join(dir, "control"), defaultStudioRoot: cwd, catalogLoader: offlineCatalog };
+  const first = createOrchestrator(options);
+  try {
+    assert.equal(first.db.getSettings().defaultOrchestrationMode, "direct");
+    await first.setConversationPolicy({ defaultOrchestrationMode: "passthrough", defaultDispatchEnabled: false });
+  } finally {
+    await first.shutdown();
+  }
+  const o = createOrchestrator(options);
+  const args = { conversationId: "policy-rpc", workspace: cwd };
+  try {
+    const { settings } = await o.getBootstrap({ workspace: cwd });
+    assert.deepEqual([settings.defaultOrchestrationMode, settings.defaultDispatchEnabled], ["passthrough", false]);
+    await assert.rejects(o.setConversationPolicy({ ...args, orchestrationMode: "passthrough", dispatchEnabled: true }),
+      { code: "ORCHESTRATION_POLICY_CONFLICT" });
+    assert.equal(o.db.getConversationPolicyRecord(args.conversationId), null);
+    await o.setConversationPolicy({ ...args, orchestrationMode: "passthrough", projectEnabled: true });
+    await assert.rejects(o.setConversationPolicy({ ...args, orchestrationMode: "direct", expectedPolicyRevision: 0 }),
+      { code: "POLICY_REVISION_CONFLICT" });
+    assert.equal((await o.setConversationPolicy({ ...args, dispatchEnabled: true })).conversationPolicy.orchestrationMode, "relay");
+    await o.setConversationPolicy({ ...args, orchestrationMode: "complex" });
+    assert.equal((await o.setConversationPolicy({ ...args, dispatchEnabled: true })).conversationPolicy.orchestrationMode, "complex");
+    assert.equal((await o.setConversationPolicy({ ...args, dispatchEnabled: false })).conversationPolicy.orchestrationMode, "direct");
+    await o.setConversationPolicy({ ...args, orchestrationMode: "passthrough" });
+    assert.equal((await o.setConversationPolicy({ ...args, dispatchEnabled: true })).conversationPolicy.orchestrationMode, "complex");
+  } finally {
+    await o.shutdown();
+  }
+}));
+
+test("已投递的 direct、relay、complex 切回透传时仅撤销一次，确认前可重试", () => withProjectSandbox("v010-passthrough-revocation", async dir => {
+  const { o, cwd } = await open(dir, "repo", "direct");
+  try {
+    const spec = path.join(cwd, ".agent-tower", "spec", "01-business", "rule.md");
+    fs.mkdirSync(path.dirname(spec), { recursive: true });
+    fs.writeFileSync(spec, "---\nid: rule\n---\n规范正文");
+    for (const mode of ["direct", "relay", "complex"]) {
+      const params = { conversationId: `revoke-${mode}`, workspace: cwd };
+      await o.setConversationPolicy({ ...params, orchestrationMode: mode });
+      const sync = extra => o.getConversationPolicy({ ...params, syncHostPlaybook: true, ...extra });
+      const delayed = await sync({ initialNumSteps: 10, deferPlaybookCommit: true });
+      assert.match(delayed.playbookInject, /<agent_tower_project_context\b/);
+      const delivered = await sync({ initialNumSteps: 10, deferPlaybookCommit: true });
+      assert.equal((await sync({ confirmPlaybookToken: delivered.playbookCommitToken })).playbookCommitConfirmed, true);
+      await o.setConversationPolicy({ ...params, orchestrationMode: "passthrough" });
+      const pending = await sync({ initialNumSteps: 11, deferPlaybookCommit: true });
+      const retry = await sync({ initialNumSteps: 11, deferPlaybookCommit: true });
+      assert.equal(pending.playbookInject, buildModePlaybook({ orchestrationMode: "passthrough" }));
+      assert.equal(retry.playbookInject, pending.playbookInject);
+      assert.ok(retry.playbookCommitToken);
+      const confirmed = await sync({ confirmPlaybookToken: retry.playbookCommitToken });
+      assert.equal(confirmed.playbookCommitConfirmed, true);
+      assert.equal(confirmed.playbookInject, null);
+      await sync({ confirmPlaybookToken: delayed.playbookCommitToken });
+      assert.equal((await sync({ initialNumSteps: 12 })).playbookInject, null);
+      assert.equal((await sync({ initialNumSteps: 2 })).playbookInject, null);
+    }
   } finally {
     await o.shutdown();
   }

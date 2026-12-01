@@ -230,12 +230,13 @@ export function globalSettings(control, specifiedRoot, writeJson = atomicJson, i
   const read = (workspace) => {
     syncFromDisk();
     const activePresets = structuredClone(data.presets);
+    const defaultOrchestrationMode = normalizeOrchestrationMode(data.defaultOrchestrationMode, "direct", data.customPipelines);
     const settings = {
       defaultMode: "async", defaultIsolation: "shared", presetRevision: 0, customProviders: [], antigravityAcpMode: "off",
       ...structuredClone(data),
       ...(rosterMigrationPending ? { rosterMigrationPending: true } : {}),
-      defaultOrchestrationMode: normalizeOrchestrationMode(data.defaultOrchestrationMode, "direct", data.customPipelines),
-      defaultDispatchEnabled: dispatchEnabledForMode(data.defaultOrchestrationMode),
+      defaultOrchestrationMode,
+      defaultDispatchEnabled: dispatchEnabledForMode(defaultOrchestrationMode),
       deletedPresets: uniqueStrings(data.deletedPresets),
       memberPool: normalizeMemberPool(data.memberPool, activePresets),
       modeProfiles: normalizeModeProfiles(data.modeProfiles, activePresets, { memberPool: data.memberPool, relayTargetPresetKey: data.relayTargetPresetKey }),

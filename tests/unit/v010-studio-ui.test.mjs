@@ -110,14 +110,15 @@ test("v0.1.1 静态契约：顶栏胶囊原位保留旧 ID、浮层 menu、23 �
   }
 });
 
-test("v0.1.1 新对话默认 direct：三档模式元数据、旧模式无感归一与旧布尔策略兼容映射", () => {
+test("v0.3.8 新对话默认 direct：四档模式元数据、旧模式无感归一与旧布尔策略兼容映射", () => {
   assert.equal(state.defaultOrchestrationMode, "direct");
   assert.equal(state.defaultDispatchEnabled, false);
   assert.deepEqual([state.conversationPolicy.orchestrationMode, state.conversationPolicy.dispatchEnabled], ["direct", false]);
   assert.equal(S.currentOrchestrationMode(), "direct");
   assert.equal(stream.isConversationDispatchEnabled(), false);
   assert.equal(state.lastNonDirectMode, "relay", "非直出兜底默认 relay");
-  assert.deepEqual(S.ORCHESTRATION_MODE_META.map((m) => `${m.id}|⚡ ${m.short}▾|${m.name}|${m.option}|${m.desc}|${m.cls}`), [
+  assert.deepEqual(S.ORCHESTRATION_MODE_META.map((m) => `${m.id}|${m.icon} ${m.short}▾|${m.name}|${m.option}|${m.desc}|${m.cls}`), [
+    "passthrough|🍃 原生▾|原生透传|原生透传（零注入）|当前对话零注入 · 放行宿主全部原生子 Agent|mode-passthrough dispatch-off",
     "direct|⚡ 直出▾|直出模式|直出（默认关闭派发）|主会话独立直答 · 冻结并关闭子 Agent|mode-direct dispatch-off",
     "relay|⚡ 简单▾|简单模式|简单模式|确认意图 · 自选执行官单派/并派 · 主会话合并汇报|mode-relay dispatch-on",
     "complex|⚡ 复杂▾|复杂自定义|复杂自定义|军师/审核阶段可开关 · 三组角色自由勾选|mode-complex dispatch-on",
@@ -128,6 +129,9 @@ test("v0.1.1 新对话默认 direct：三档模式元数据、旧模式无感归
   assert.equal(S.normalizeModeId("bogus", "relay"), "relay");
   assert.equal(S.orchestrationModeMeta("custom:release_flow").id, "complex");
   assert.equal(S.orchestrationModeMeta("simple").short, "简单");
+  assert.equal(S.normalizeModeId("passthrough"), "passthrough");
+  assert.equal(S.orchestrationModeMeta("bogus").id, "direct", "未知模式元数据回退 direct（而非首项 passthrough）");
+  assert.deepEqual(["passthrough", "direct", "relay", "complex"].map(S.isNonDispatchMode), [true, true, false, false]);
 
   stream.applyConversationPolicyPayload({ rootConversationId: "conv-1", orchestrationMode: "simple", policyRevision: 3, source: "explicit" });
   assert.deepEqual([S.currentOrchestrationMode(), state.conversationPolicy.dispatchEnabled, state.lastNonDirectMode], ["relay", true, "relay"], "旧值 simple 无感归一为 relay");
@@ -138,13 +142,26 @@ test("v0.1.1 新对话默认 direct：三档模式元数据、旧模式无感归
   stream.applyConversationPolicyPayload({ dispatchEnabled: false });
   assert.deepEqual([S.currentOrchestrationMode(), stream.isConversationDispatchEnabled()], ["direct", false]);
   stream.applyConversationPolicyPayload({ dispatchEnabled: true });
-  assert.equal(S.currentOrchestrationMode(), "relay", "旧布尔从 direct 开启时映射为 relay");
+  assert.equal(S.currentOrchestrationMode(), "complex", "旧布尔从 direct 开启时恢复本对话上次的派发模式");
   stream.applyConversationPolicyPayload({ defaultOrchestrationMode: "complex", orchestrationMode: "direct" });
   assert.deepEqual([state.defaultOrchestrationMode, state.defaultDispatchEnabled, S.currentOrchestrationMode()], ["complex", true, "direct"]);
   stream.applyConversationPolicyPayload({ defaultDispatchEnabled: true, defaultOrchestrationMode: "" });
   assert.equal(state.defaultOrchestrationMode, "relay", "旧版仅有 defaultDispatchEnabled:true 映射为 relay");
   stream.applyConversationPolicyPayload({ defaultDispatchEnabled: false });
   assert.equal(state.defaultOrchestrationMode, "direct", "旧版仅有 defaultDispatchEnabled:false 映射为 direct");
+
+  // 会话级 passthrough：非派发、不覆盖 lastNonDirectMode、effectiveDispatchMode 仍按上次派发模式展示阵容
+  stream.applyConversationPolicyPayload({ orchestrationMode: "complex" });
+  stream.applyConversationPolicyPayload({ orchestrationMode: "passthrough", nativePassthrough: true });
+  assert.deepEqual([S.currentOrchestrationMode(), state.conversationPolicy.dispatchEnabled, state.lastNonDirectMode, S.effectiveDispatchMode()], ["passthrough", false, "complex", "complex"]);
+  assert.deepEqual([stream.isConversationDispatchEnabled(), S.isProjectEnabled(), S.isPassthroughUi(), S.shouldShowPassthroughGuide()], [false, true, true, false], "会话级透传收起发送栏但不展示未接管引导卡");
+  state.lastNonDirectMode = "passthrough";
+  assert.equal(S.effectiveDispatchMode(), "relay", "lastNonDirectMode 为非派发模式时兜底 relay");
+  stream.applyConversationPolicyPayload({ dispatchEnabled: true });
+  assert.equal(S.currentOrchestrationMode(), "relay", "旧布尔从 passthrough 开启时映射为 relay");
+  stream.applyConversationPolicyPayload({ defaultOrchestrationMode: "passthrough" });
+  assert.deepEqual([state.defaultOrchestrationMode, state.defaultDispatchEnabled, S.currentOrchestrationMode()], ["passthrough", false, "relay"], "新对话默认可设为 passthrough 且不影响当前对话");
+  stream.applyConversationPolicyPayload({ defaultOrchestrationMode: "direct", orchestrationMode: "direct" });
 });
 
 test("v0.1.1 模式切换：乐观更新 → setConversationPolicy；失败回滚并提示；新对话默认只发 defaultOrchestrationMode", async () => {
@@ -181,6 +198,26 @@ test("v0.1.1 模式切换：乐观更新 → setConversationPolicy；失败回�
   assert.equal(await composer.handleSetOrchestrationMode("simple"), true);
   assert.equal(rpcLog.at(-1).params.orchestrationMode, "relay", "旧模式 ID 发出前即归一");
 
+  // 切向会话级 passthrough：不携带 projectEnabled，提示零注入；中断在途保持 passthrough
+  rpcHandler = (method, params) => ({ result: { conversationPolicy: { orchestrationMode: params.orchestrationMode, nativePassthrough: params.orchestrationMode === "passthrough", policyRevision: 8 } } });
+  assert.equal(await composer.handleSetOrchestrationMode("passthrough"), true);
+  assert.equal(Object.hasOwn(rpcLog.at(-1).params, "projectEnabled"), false, "切 passthrough 绝不改动项目接管");
+  assert.deepEqual([S.currentOrchestrationMode(), S.isProjectEnabled(), stream.isConversationDispatchEnabled()], ["passthrough", true, false]);
+  assert.ok(toasts.at(-1).includes("已切为原生透传模式：当前对话零注入"));
+  assert.equal(composer.stageGateMessage("advisor"), "", "非派发模式不展示阶段置灰提示");
+  assert.equal(stream.ensureDispatchAllowedInteractive(), false);
+  assert.ok(toasts.at(-1).includes("🍃 原生透传模式（零注入）"));
+  rpcHandler = () => ({ result: { cancelledCount: 1, conversationPolicy: { orchestrationMode: "passthrough", policyRevision: 9 } } });
+  await composer.handleSetOrchestrationMode("passthrough", { cancelRunning: true });
+  assert.ok(toasts.at(-1).includes("已切为原生透传模式并中断 1 项在途子任务"));
+  assert.equal(S.currentOrchestrationMode(), "passthrough", "中断在途后保持 passthrough");
+  rpcHandler = (method, params) => ({ result: { conversationPolicy: { orchestrationMode: params.orchestrationMode, policyRevision: 10 } } });
+  await composer.handleToggleConversationDispatch(true);
+  assert.equal(rpcLog.filter((r) => r.method === "setConversationPolicy").at(-1).params.orchestrationMode, "relay", "从 passthrough 恢复派发兜底 relay");
+
+  rpcHandler = (method, params) => ({ result: { defaultOrchestrationMode: params.defaultOrchestrationMode, defaultDispatchEnabled: false } });
+  await composer.handleChangeDefaultOrchestrationMode("passthrough");
+  assert.deepEqual([rpcLog.at(-1).params.defaultOrchestrationMode, state.defaultOrchestrationMode, state.defaultDispatchEnabled], ["passthrough", "passthrough", false]);
   rpcHandler = (method, params) => ({ result: { defaultOrchestrationMode: params.defaultOrchestrationMode, defaultDispatchEnabled: true } });
   await composer.handleChangeDefaultOrchestrationMode("relay");
   assert.equal(rpcLog.at(-1).params.defaultOrchestrationMode, "relay");

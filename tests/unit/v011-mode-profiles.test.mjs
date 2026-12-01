@@ -43,8 +43,8 @@ async function openSandbox(dir, name, mode = "complex") {
   return { o, cwd };
 }
 
-test("v0.1.1 三档模式与 SQLite 存量名称无损迁移", () => withProjectSandbox("v011-mode-migration", dir => {
-  assert.deepEqual(ORCHESTRATION_MODES, ["direct", "relay", "complex"]);
+test("四档模式与 SQLite 存量名称无损迁移", () => withProjectSandbox("v011-mode-migration", dir => {
+  assert.deepEqual(ORCHESTRATION_MODES, ["passthrough", "direct", "relay", "complex"]);
   assert.equal(normalizeOrchestrationMode("simple"), "relay");
   assert.equal(normalizeOrchestrationMode("custom:review_first"), "complex");
   const legacySettings = globalSettings(path.join(dir, "settings-control"), project(dir, "settings-repo"), undefined, { defaultDispatchEnabled: true });

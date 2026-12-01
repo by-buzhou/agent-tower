@@ -1781,7 +1781,7 @@ function normalizeIsolation(isolation, fallback = "shared") {
   return v === "worktree" ? "worktree" : "shared";
 }
 
-export const ORCHESTRATION_MODES = Object.freeze(["direct", "relay", "complex"]);
+export const ORCHESTRATION_MODES = Object.freeze(["passthrough", "direct", "relay", "complex"]);
 export const DEFAULT_MEMBER_POOL = Object.freeze({
   advisor: Object.freeze({ strategy: "all_enabled", defaultPresetKey: null }),
   executor: Object.freeze({ strategy: "locked_default", defaultPresetKey: "executor_claude" }),
@@ -1820,7 +1820,7 @@ export function normalizeOrchestrationMode(raw, fallback = "direct", customPipel
   if (CUSTOM_PIPELINE_ID_RE.test(safeFallback.startsWith("custom:") ? safeFallback.slice("custom:".length) : "")) return "complex";
   return isValidOrchestrationMode(safeFallback, customPipelines) ? safeFallback : "direct";
 }
-export function dispatchEnabledForMode(mode) { return normalizeOrchestrationMode(mode) !== "direct"; }
+export function dispatchEnabledForMode(mode) { return !["direct", "passthrough"].includes(normalizeOrchestrationMode(mode)); }
 function presetGroup(value, fallback = "advisor") { return ["advisor", "executor", "reviewer", "curator"].includes(value) ? value : fallback; }
 
 export function curatorRestrictions(provider) {
@@ -2067,6 +2067,9 @@ export function buildModePlaybook({ orchestrationMode, presetRevision = 0, prese
   const mode = normalizeOrchestrationMode(orchestrationMode, "direct", customPipelines);
   const header = `<agent_tower_mode mode="${mode}" rev="${Number(presetRevision) || 0}">`;
   const end = "</agent_tower_mode>";
+  if (mode === "passthrough") return [header, "[🍃 原生透传模式（零注入）]",
+    "1. 当前对话已切回宿主原生透传：忽略前序 AgentTower 编排与项目上下文注入，请勿调用 agent-tower_orchestrator。",
+    "2. 宿主原生能力与内置子 Agent 全部原样可用。", end].join("\n");
   if (mode === "direct") return [header, "[⚡ 直出模式（派发总闸已关闭）]",
     "1. 请勿调用 delegate_task / delegate_parallel_batch / thread_launch / review_code 或宿主编程编排工具。内置 browser、research、image-generator、firestore-rules-author 可用。",
     "2. 即使用户在对话中点名某成员，须回复「当前处于直出模式已拦截派发，请在AgentTower顶栏切换模式」并独立完成。",

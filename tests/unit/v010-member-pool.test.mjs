@@ -29,7 +29,7 @@ test("v0.1.0 默认模式与旧布尔配置迁移", () => withProjectSandbox("v0
   assert.equal(legacy.read().defaultOrchestrationMode, "relay");
   assert.equal(legacy.read().defaultDispatchEnabled, true);
   assert.deepEqual(Object.keys(DEFAULT_MEMBER_POOL), ["advisor", "executor", "reviewer"]);
-  assert.deepEqual(ORCHESTRATION_MODES, ["direct", "relay", "complex"]);
+  assert.deepEqual(ORCHESTRATION_MODES, ["passthrough", "direct", "relay", "complex"]);
 }));
 
 test("成员键平权、显式重建、CAS 与原内置成员可删除", () => withProjectSandbox("v010-member-pool", dir => {

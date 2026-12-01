@@ -18,6 +18,7 @@ import {
 import {
   MODE_PLAYBOOK_REVISION,
   buildModePlaybook,
+  dispatchEnabledForMode,
   normalizeMemberPool,
   normalizeModeProfiles,
   normalizeOrchestrationMode,
@@ -371,7 +372,7 @@ export function createScopePolicyModule(ctx) {
       settings.defaultDispatchEnabled ? "relay" : "direct",
       settings.customPipelines,
     );
-    const defaultDispatchEnabled = defaultOrchestrationMode !== "direct";
+    const defaultDispatchEnabled = dispatchEnabledForMode(defaultOrchestrationMode);
     const record = rootConversationId ? ctx.db.getConversationPolicyRecord(rootConversationId) : null;
     const projectEnabled = projectTakeoverEnabled(settings, workspace);
     const useDispatchDefault = externalDispatch && defaultDispatchEnabled &&
@@ -384,8 +385,9 @@ export function createScopePolicyModule(ctx) {
     return {
       conversationId: rootConversationId, rootConversationId,
       orchestrationMode,
-      projectEnabled, nativePassthrough: !projectEnabled,
-      dispatchEnabled: (projectEnabled || useDispatchDefault) && (record?.dispatchEnabled ?? orchestrationMode !== "direct"),
+      lastDispatchMode: record?.lastDispatchMode ?? (dispatchEnabledForMode(orchestrationMode) ? orchestrationMode : "relay"),
+      projectEnabled, nativePassthrough: !projectEnabled || (rootConversationId !== null && orchestrationMode === "passthrough"),
+      dispatchEnabled: (projectEnabled || useDispatchDefault) && dispatchEnabledForMode(orchestrationMode) && record?.dispatchEnabled !== false,
       defaultOrchestrationMode,
       defaultDispatchEnabled,
       policyRevision: record?.policyRevision ?? 0,
@@ -396,7 +398,8 @@ export function createScopePolicyModule(ctx) {
 
   function dispatchBypass(params, targetThread) {
     const thread = targetThread || (params.threadId && ctx.db.getThread(params.threadId, { includeQueue: false }));
-    const manualCuration = thread?.role === "curator" &&
+    const fromMcp = params._agentTowerSurface === "mcp";
+    const manualCuration = !fromMcp && thread?.role === "curator" &&
       (params._manualCurationBypass === true || thread.meta?.triggerSource === "manual");
     const strict = { strictIncomplete: true };
     const root = policyRoot(params, strict);
@@ -412,24 +415,37 @@ export function createScopePolicyModule(ctx) {
         workspace: thread?.meta?.projectRoot || thread?.workspace || params.workspace,
         cwd: thread?.cwd || params.cwd,
       }, id);
-      const policy = readConversationPolicy(id, undefined, workspace, true);
+      const settings = ctx.db.getSettings(workspace);
+      const policy = readConversationPolicy(id, settings, workspace, !fromMcp);
+      const activeMode = () => getActiveModeSummary(id ?? "", { policy, settings });
       if (!policy.projectEnabled && !policy.dispatchEnabled) {
         return {
           ok: true, bypassed: true, code: "project_disabled", mode: "project_disabled",
           projectEnabled: false, nativePassthrough: true, dispatchEnabled: false, sideEffects: false,
           summary: "本项目未启用 AgentTower 接管。",
           instruction: "请直接在宿主会话中继续，使用宿主原生能力。",
-          activeMode: getActiveModeSummary({ conversationId: id, workspace }),
+          activeMode: activeMode(),
         };
       }
       if (!policy.dispatchEnabled && (!manualCuration || id === null)) {
+        if (policy.orchestrationMode === "passthrough") {
+          return {
+            ok: true, bypassed: true, code: "host_passthrough", mode: "passthrough",
+            orchestrationMode: "passthrough", projectEnabled: policy.projectEnabled, nativePassthrough: true,
+            dispatchEnabled: false, sideEffects: false,
+            conversationId: id, policyRevision: policy.policyRevision, status: "bypassed_by_policy",
+            summary: "当前对话处于 🍃 原生透传模式（零注入），已跳过 AgentTower 派单。",
+            instruction: "当前对话处于原生透传模式，请直接在宿主会话中使用原生能力（含原生子 Agent），勿调 agent-tower_orchestrator。",
+            activeMode: activeMode(),
+          };
+        }
         return {
           ok: true, bypassed: true, code: "host_direct_only", mode: "host_direct_only",
           orchestrationMode: "direct", dispatchEnabled: false, sideEffects: false,
           conversationId: id, policyRevision: policy.policyRevision, status: "bypassed_by_policy",
           summary: "当前对话已关闭AgentTower子 Agent 派发开关（主会话直出模式）。",
           instruction: "当前对话已关闭编程编排派发，请勿重试派单。宿主内置功能型子 Agent 仍可使用。",
-          activeMode: getActiveModeSummary({ conversationId: id, ...(workspace ? { workspace } : {}) }),
+          activeMode: activeMode(),
         };
       }
     }
@@ -487,7 +503,14 @@ export function createScopePolicyModule(ctx) {
     return counts;
   }
 
-  function commitPlaybookFingerprint(key, next) {
+  function commitPlaybookFingerprint(key, next, deliveredToken) {
+    // Once delivery is acknowledged, older replies for this caller cannot replace its fingerprint.
+    if (deliveredToken !== undefined) {
+      for (const [token, pending] of pendingPlaybookCommits) {
+        if (pending.key === key) pendingPlaybookCommits.delete(token);
+        if (token === deliveredToken) break;
+      }
+    }
     ctx.playbookFingerprints.delete(key);
     ctx.playbookFingerprints.set(key, next);
     while (ctx.playbookFingerprints.size > 256) ctx.playbookFingerprints.delete(ctx.playbookFingerprints.keys().next().value);
@@ -499,7 +522,7 @@ export function createScopePolicyModule(ctx) {
       return { ...base, playbookInject: null };
     }
     if (params.deferPlaybookCommit !== true) {
-      commitPlaybookFingerprint(key, next);
+      commitPlaybookFingerprint(key, next, null);
       return { ...base, playbookInject };
     }
     const playbookCommitToken = `pbt_${randomUUID()}`;
@@ -536,7 +559,8 @@ export function createScopePolicyModule(ctx) {
     if (!thread && !member && !ticket) return { ...base, playbookInject: null };
     const workspace = inspectHostProjectRoot(ticket?.cwd || ticket?.repoRoot).root || hostProjectRoot(root, params);
     if (!workspace) return { ...base, playbookInject: null };
-    if (!readConversationPolicy(root, undefined, resolveSyncWorkspace(workspace)).projectEnabled) {
+    const rootPolicy = readConversationPolicy(root, undefined, resolveSyncWorkspace(workspace));
+    if (!rootPolicy.projectEnabled || (rootPolicy.nativePassthrough && ticket?.role !== "curator")) {
       return { ...base, playbookInject: null };
     }
     const [gitTop, gitCommon] = (readOnlyGit(workspace, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]) || "")
@@ -598,13 +622,13 @@ export function createScopePolicyModule(ctx) {
     const workspace = normalizeProjectPath(resolveSyncWorkspace(candidate));
     const settings = ctx.db.getSettings(workspace);
     const policy = readConversationPolicy(root, settings, workspace);
-    const passthrough = syncHostPlaybook && !policy.projectEnabled;
-    const counts = passthrough ? { runningCount: 0, queuedCount: 0 } : conversationWorkCounts(root);
+    const projectDisabled = syncHostPlaybook && !policy.projectEnabled;
+    const counts = projectDisabled ? { runningCount: 0, queuedCount: 0 } : conversationWorkCounts(root);
     let activeMode;
     const readActiveMode = () => activeMode ??= getActiveModeSummary(root, { policy, settings, counts });
     const responseBase = () => ({ ...policy, ...counts, ...hostToolGate(root, params || {}, settings, policy, readActiveMode, workspace), activeMode: readActiveMode() });
     if (!syncHostPlaybook) return responseBase();
-    if (passthrough) {
+    if (projectDisabled) {
       recordActiveHost(root, params, workspace || null);
       if (root) ctx.playbookFingerprints.delete(root.toLowerCase());
       return { ...responseBase(), playbookInject: null };
@@ -614,8 +638,7 @@ export function createScopePolicyModule(ctx) {
       const pending = pendingPlaybookCommits.get(token);
       const confirmed = Boolean(pending && pending.expiresAt >= Date.now() && pending.root === root);
       if (confirmed) {
-        pendingPlaybookCommits.delete(token);
-        commitPlaybookFingerprint(pending.key, pending.next);
+        commitPlaybookFingerprint(pending.key, pending.next, token);
       }
       return { ...responseBase(), playbookInject: null, playbookCommitConfirmed: confirmed };
     }
@@ -630,13 +653,23 @@ export function createScopePolicyModule(ctx) {
       return childPlaybook();
     }
 
-    const specEnabled = Boolean(workspace && ctx.db.isProjectSpecEnabled(workspace));
     recordActiveHost(root, params, workspace || null);
     const key = root.toLowerCase();
     const previous = ctx.playbookFingerprints.get(key);
     const lastInitialNumSteps = typeof params.initialNumSteps === "number" ? params.initialNumSteps : previous?.lastInitialNumSteps;
-    const compacted = previous?.lastInitialNumSteps != null && lastInitialNumSteps < previous.lastInitialNumSteps;
     const { orchestrationMode } = policy;
+    if (orchestrationMode === "passthrough") {
+      const base = responseBase();
+      const needsRevocation = previous?.modeFingerprint && previous.hasInjected !== false &&
+        (!previous.modeFingerprint.startsWith("passthrough") || Boolean(previous.contextHash));
+      if (!needsRevocation) return { ...base, playbookInject: null };
+      return playbookResponse({ base, root, key, params,
+        next: { fingerprint: "passthrough:", modeFingerprint: "passthrough", contextHash: "", lastInitialNumSteps },
+        playbookInject: buildModePlaybook({ orchestrationMode }),
+      });
+    }
+    const specEnabled = Boolean(workspace && ctx.db.isProjectSpecEnabled(workspace));
+    const compacted = previous?.lastInitialNumSteps != null && lastInitialNumSteps < previous.lastInitialNumSteps;
     const direct = orchestrationMode === "direct";
     const docPaths = direct ? DIRECT_DOC_PATHS : orchestrationMode === "relay" ? RELAY_DOC_PATHS : COMPLEX_DOC_PATHS;
     const globalSettingsStamp = ctx.dataDir ? fileStamp(path.join(ctx.dataDir, "global-settings.json")) : null;
@@ -674,6 +707,7 @@ export function createScopePolicyModule(ctx) {
       modeFingerprint,
       contextHash,
       lastInitialNumSteps,
+      hasInjected: Boolean(needMode || needContext || previous?.hasInjected),
       fastSig,
       activeMode: structuredClone(readActiveMode()),
     };
@@ -730,7 +764,7 @@ export function createScopePolicyModule(ctx) {
     }
     return {
       orchestrationMode: policy.orchestrationMode,
-      dispatchEnabled: policy.orchestrationMode !== "direct" && policy.dispatchEnabled,
+      dispatchEnabled: policy.dispatchEnabled,
       policyRevision: policy.policyRevision,
       rosterRevision: settings.presetRevision || 0,
       queueFrozen: !policy.dispatchEnabled && counts.queuedCount > 0,
@@ -755,15 +789,18 @@ export function createScopePolicyModule(ctx) {
     const workspace = hasProjectChange || hasConversationChange ? await resolveConfigWorkspace(params) : "";
     if (hasProjectChange && !workspace) assertUsableRoot(undefined, "workspace");
     const disableProject = params.projectEnabled === false;
-    const changeProject = hasProjectChange || Boolean(explicitWorkspace && workspace);
     if (hasConversationChange && !disableProject && !root) throw new Error("需要提供 conversationId");
     const previous = readConversationPolicy(root, currentSettings, workspace || undefined);
     const requestedMode = params.orchestrationMode !== undefined
       ? normalizeOrchestrationMode(params.orchestrationMode, "direct", currentSettings.customPipelines)
       : typeof params.dispatchEnabled === "boolean"
-        ? (params.dispatchEnabled ? (previous.orchestrationMode === "direct" ? "relay" : previous.orchestrationMode) : "direct")
+        ? (params.dispatchEnabled ? previous.lastDispatchMode : "direct")
         : undefined;
-    const requestedDispatch = requestedMode !== undefined ? requestedMode !== "direct" : undefined;
+    const requestedDispatch = requestedMode !== undefined ? dispatchEnabledForMode(requestedMode) : undefined;
+    if (params.orchestrationMode !== undefined && typeof params.dispatchEnabled === "boolean" && requestedDispatch !== params.dispatchEnabled) {
+      throw Object.assign(new Error("编排模式与派发开关语义冲突"), { code: "ORCHESTRATION_POLICY_CONFLICT" });
+    }
+    const changeProject = hasProjectChange || Boolean(explicitWorkspace && workspace && requestedMode !== "passthrough");
     const previousDefaultMode = currentSettings.defaultOrchestrationMode;
     const previousDefaultDispatch = currentSettings.defaultDispatchEnabled;
     const hasDefaultChange = params.defaultOrchestrationMode !== undefined || typeof params.defaultDispatchEnabled === "boolean";
@@ -773,14 +810,16 @@ export function createScopePolicyModule(ctx) {
         : (params.defaultDispatchEnabled ? "relay" : "direct");
       ctx.db.saveSettings({
         ...(params.defaultOrchestrationMode !== undefined ? { defaultOrchestrationMode: nextDefaultMode } : {}),
-        ...(typeof params.defaultDispatchEnabled === "boolean" ? { defaultDispatchEnabled: nextDefaultMode !== "direct" } : {}),
+        ...(typeof params.defaultDispatchEnabled === "boolean" ? { defaultDispatchEnabled: params.defaultDispatchEnabled } : {}),
       });
     }
-    if (hasConversationChange && !disableProject) {
+    if (hasConversationChange && !disableProject &&
+        (requestedMode !== "passthrough" || previous.projectEnabled || params.projectEnabled === true)) {
       const thread = ctx.db.getConversationThread(root);
       ctx.db.setConversationPolicyRecord({
         conversationId: root,
         orchestrationMode: requestedMode,
+        lastDispatchMode: previous.lastDispatchMode,
         dispatchEnabled: requestedDispatch,
         expectedPolicyRevision: params.expectedPolicyRevision,
         source: "explicit",

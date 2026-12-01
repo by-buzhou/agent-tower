@@ -36,7 +36,7 @@ async function daemonPolicy(params) {
 }
 
 async function offlinePolicy(conversationId, workspaces, hostToolName, hostToolArgs) {
-  const [{ DatabaseSync }, { pathToFileURL }, { resolveConversationRoot }, { normalizeOrchestrationMode, nativeHostToolIdentity }, { projectPathKey }, { projectEnabled, resolveProjectRootSync }, { safeRoot, child }] = await Promise.all([
+  const [{ DatabaseSync }, { pathToFileURL }, { resolveConversationRoot }, { dispatchEnabledForMode, normalizeOrchestrationMode, nativeHostToolIdentity }, { projectPathKey }, { projectEnabled, resolveProjectRootSync }, { safeRoot, child }] = await Promise.all([
     import('node:sqlite'),
     import('node:url'),
     import('../engines/agy-native.mjs'),
@@ -49,12 +49,13 @@ async function offlinePolicy(conversationId, workspaces, hostToolName, hostToolA
   const workspace = workspaces.map(seed => safeRoot(seed, '', CONTROL_DIR)).find(Boolean) || '';
   const defaultMode = normalizeOrchestrationMode(settings.defaultOrchestrationMode,
     settings.defaultDispatchEnabled === true ? 'relay' : 'direct', settings.customPipelines);
-  const defaultDispatch = defaultMode !== 'direct';
+  const defaultDispatch = dispatchEnabledForMode(defaultMode);
   const withGate = (dispatchEnabled, mode, matchedRoot = '') => {
     const resolved = resolveProjectRootSync(matchedRoot || workspace, settings.projectProfiles);
     const profile = settings.projectProfiles?.[projectPathKey(resolved)];
     const enabled = projectEnabled(settings, resolved);
-    const result = { dispatchEnabled: enabled && dispatchEnabled, projectEnabled: enabled, nativePassthrough: !enabled };
+    const passthrough = !enabled || mode === 'passthrough';
+    const result = { dispatchEnabled: !passthrough && dispatchEnabled, projectEnabled: enabled, nativePassthrough: passthrough };
     const rejectCuration = { ...result, hostToolAllowed: false, curationTicketRequired: true, hostToolReason: 'Daemon 离线，无法核验规范维护票据。' };
     const roster = profile?.roster || settings;
     const presets = roster.presets || roster.rolePresets || {};
@@ -98,8 +99,9 @@ async function offlinePolicy(conversationId, workspaces, hostToolName, hostToolA
     let threadRoot = '';
     for (const { db, tables, root: storeRoot } of stores) {
       if (!tables.has('threads')) continue;
+      const hasRootColumn = db.prepare('PRAGMA table_info(threads)').all().some(column => column.name === 'root_conversation_id');
       const query = db.prepare(`SELECT id, parent_thread_id, host_conversation_id,
-        json_extract(meta_json, '$.rootConversationId') AS root
+        COALESCE(${hasRootColumn ? "NULLIF(root_conversation_id, ''), " : ''}json_extract(meta_json, '$.rootConversationId'), '') AS root
         FROM threads WHERE id=? OR host_conversation_id=? COLLATE NOCASE OR native_session_id=? COLLATE NOCASE
         ORDER BY (id=?) DESC, (substr(id, 1, 11)='thr_native_') DESC LIMIT 1`);
       const seen = new Set();
@@ -114,7 +116,7 @@ async function offlinePolicy(conversationId, workspaces, hostToolName, hostToolA
         if (row.root) break;
         id = row.parent_thread_id;
       }
-      if (mapped && mapped !== conversationId) { root = mapped; break; }
+      if (mapped && mapped.toLowerCase() !== conversationId.toLowerCase()) { root = mapped; break; }
     }
     if (root === conversationId) root = resolveConversationRoot(conversationId);
     if (root === null) return withGate(false, 'direct', threadRoot);

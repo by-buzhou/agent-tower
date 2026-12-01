@@ -3,7 +3,7 @@
  * 非重叠轮询 + SSE 断线重连；ingestStreamPayload / applySingleEvent 为实时事件唯一入口。
  */
 import { fileUriToPath, isWorktreeOrTempPath, normalizeProjectPath, projectPathKey } from './format.js';
-import { applySpecCurationPayload, currentOrchestrationMode, currentProjectConfig, currentProjectKey, emptySpecCuration, getEffectiveConversationId, getHostConversationId, getScopedThreads, isConversationCollaborationEmpty, isProjectEnabled, isStatusActive, isStatusPendingIntervention, normalizeModeId, normalizeProjectConfig, normalizeStatus, recomputeScopedStats, resetBoardWindowState, state, syncActiveTargetThread } from './state.js';
+import { applySpecCurationPayload, currentOrchestrationMode, currentProjectConfig, currentProjectKey, emptySpecCuration, getEffectiveConversationId, getHostConversationId, getScopedThreads, isConversationCollaborationEmpty, isNonDispatchMode, isProjectEnabled, isStatusActive, isStatusPendingIntervention, normalizeModeId, normalizeProjectConfig, normalizeStatus, recomputeScopedStats, resetBoardWindowState, state, syncActiveTargetThread } from './state.js';
 import { resetBoardFollow, scheduleRender } from './render.js';
 import { checkAssetUpdate, httpGetJson, isEmbeddedHost, rpcCall, showToast } from './net.js';
 import { WORK_ORDER_CONTINUE_INTENTS, applySessionAndUpdatePayload, normalizeBoardMessage, normalizeCollaborationEdge, normalizeExtensionList, normalizeProvidersCatalog, normalizeQueueItem, normalizeRuntimeRequest, normalizeThread, normalizeTurnItem, normalizeWorktree, upsertLocalThread } from './normalize.js';
@@ -174,7 +174,7 @@ function applyBootstrapSnapshot(data, { requestConvId = getEffectiveConversation
   mergeRemotePresets(data, { skipRoster: Boolean(foreignSnapshot) });
   if (bound && typeof data.projectConfig?.enabled === 'boolean' && typeof data.conversationPolicy?.projectEnabled !== 'boolean') {
     state.conversationPolicy.projectEnabled = data.projectConfig.enabled;
-    state.conversationPolicy.nativePassthrough = !data.projectConfig.enabled;
+    state.conversationPolicy.nativePassthrough = !data.projectConfig.enabled || state.conversationPolicy.orchestrationMode === 'passthrough';
   }
   applySessionAndUpdatePayload(foreignSnapshot ? { ...data, projectConfig: undefined } : data);
 
@@ -479,43 +479,46 @@ function applyDefaultModeSettings(src) {
   else if (typeof src.defaultDispatchEnabled === 'boolean') mode = src.defaultDispatchEnabled ? 'relay' : 'direct';
   if (!mode) return false;
   state.defaultOrchestrationMode = mode;
-  state.defaultDispatchEnabled = mode !== 'direct';
+  state.defaultDispatchEnabled = !isNonDispatchMode(mode);
   state.conversationPolicy.defaultOrchestrationMode = mode;
-  state.conversationPolicy.defaultDispatchEnabled = mode !== 'direct';
+  state.conversationPolicy.defaultDispatchEnabled = !isNonDispatchMode(mode);
   return true;
 }
 /** 当前对话尚未显式设置模式（source=default）时跟随全局默认。 */
 function followDefaultModeIfUnset() {
   if (state.conversationPolicy.source !== 'default') return;
   state.conversationPolicy.orchestrationMode = state.defaultOrchestrationMode;
-  state.conversationPolicy.dispatchEnabled = isProjectEnabled() && state.defaultOrchestrationMode !== 'direct';
+  state.conversationPolicy.dispatchEnabled = isProjectEnabled() && !isNonDispatchMode(state.defaultOrchestrationMode);
+  state.conversationPolicy.nativePassthrough = !isProjectEnabled() || state.defaultOrchestrationMode === 'passthrough';
+  if (!isNonDispatchMode(state.defaultOrchestrationMode)) state.lastNonDirectMode = state.defaultOrchestrationMode;
 }
 
 export function applyConversationPolicyPayload(rawPolicy) {
   if (!rawPolicy || typeof rawPolicy !== 'object') return;
   applyDefaultModeSettings(rawPolicy);
   const prev = state.conversationPolicy;
-  // orchestrationMode 为唯一事实源（旧值 simple / custom:* 无感归一）；仅收到旧版布尔开关时兼容映射（true 保持当前非直出模式，否则 relay）
+  const root = String(rawPolicy.rootConversationId || rawPolicy.conversationId || prev.rootConversationId || '');
+  const sameRoot = root.toLowerCase() === String(prev.rootConversationId || '').toLowerCase();
+  const lastMode = normalizeModeId(rawPolicy.lastDispatchMode ?? (sameRoot ? state.lastNonDirectMode : 'relay'), 'relay');
+  const resumeMode = isNonDispatchMode(lastMode) ? 'relay' : lastMode;
   let mode;
   if (typeof rawPolicy.orchestrationMode === 'string' && rawPolicy.orchestrationMode) mode = normalizeModeId(rawPolicy.orchestrationMode);
   else if (typeof rawPolicy.dispatchEnabled === 'boolean') {
-    const prevMode = normalizeModeId(prev.orchestrationMode);
-    mode = rawPolicy.dispatchEnabled ? (prevMode !== 'direct' ? prevMode : 'relay') : 'direct';
+    mode = rawPolicy.dispatchEnabled ? resumeMode : 'direct';
   } else mode = normalizeModeId(prev.orchestrationMode);
-  if (mode !== 'direct') state.lastNonDirectMode = mode;
+  state.lastNonDirectMode = isNonDispatchMode(mode) ? resumeMode : mode;
+  // 会话级 passthrough 下后端 nativePassthrough=true 但 projectEnabled 仍为 true：严禁由 nativePassthrough 反推项目未接管（防误关全项目串台）
   const nextProjectEnabled = typeof rawPolicy.projectEnabled === 'boolean'
     ? rawPolicy.projectEnabled
-    : typeof rawPolicy.nativePassthrough === 'boolean'
-      ? !rawPolicy.nativePassthrough
-      : prev.projectEnabled;
+    : currentProjectConfig()?.enabled ?? prev.projectEnabled;
   const nextNativePassthrough = typeof rawPolicy.nativePassthrough === 'boolean'
     ? rawPolicy.nativePassthrough
-    : nextProjectEnabled === false;
+    : nextProjectEnabled === false || mode === 'passthrough';
   state.conversationPolicy = {
     conversationId: String(rawPolicy.conversationId || rawPolicy.rootConversationId || prev.conversationId || ''),
     rootConversationId: String(rawPolicy.rootConversationId || rawPolicy.conversationId || prev.rootConversationId || ''),
     orchestrationMode: mode,
-    dispatchEnabled: nextProjectEnabled !== false && mode !== 'direct',
+    dispatchEnabled: nextProjectEnabled !== false && !isNonDispatchMode(mode),
     projectEnabled: nextProjectEnabled,
     nativePassthrough: nextNativePassthrough,
     defaultOrchestrationMode: state.defaultOrchestrationMode,
@@ -526,14 +529,14 @@ export function applyConversationPolicyPayload(rawPolicy) {
     queuedCount: Number(rawPolicy.queuedCount ?? prev.queuedCount ?? 0),
     updatedAt: rawPolicy.updatedAt ?? prev.updatedAt ?? null,
   };
-  if (typeof nextProjectEnabled === 'boolean') {
+  if (typeof rawPolicy.projectEnabled === 'boolean') {
     const curCfg = currentProjectConfig();
     if (curCfg) state.projectConfig = { ...curCfg, enabled: nextProjectEnabled };
   }
 }
 
 export function isConversationDispatchEnabled() {
-  return isProjectEnabled() && currentOrchestrationMode() !== 'direct';
+  return isProjectEnabled() && !isNonDispatchMode(currentOrchestrationMode());
 }
 
 export const UNBOUND_CONVERSATION_HINT = '请先在顶栏选择要查看的宿主对话（或从 IDE 插件侧栏复制链接）';
@@ -548,6 +551,10 @@ export function ensureDispatchAllowedInteractive() {
     return false;
   }
   if (isConversationDispatchEnabled()) return true;
+  if (currentOrchestrationMode() === 'passthrough') {
+    showToast('当前对话处于 🍃 原生透传模式（零注入），请先点击顶栏模式胶囊切换为「简单模式」或「复杂自定义」后再派单', 'error');
+    return false;
+  }
   showToast('当前对话处于 ⚡ 直出模式（子 Agent 派发已关闭），请先点击顶栏模式胶囊切换为「简单模式」或「复杂自定义」后再派单', 'error');
   return false;
 }
@@ -1381,9 +1388,9 @@ export async function resetForConversation(nextConvId) {
     conversationId: String(nextConvId || ''),
     rootConversationId: String(nextConvId || ''),
     orchestrationMode: state.defaultOrchestrationMode,
-    dispatchEnabled: state.defaultOrchestrationMode !== 'direct',
+    dispatchEnabled: !isNonDispatchMode(state.defaultOrchestrationMode),
     projectEnabled: undefined,
-    nativePassthrough: false,
+    nativePassthrough: state.defaultOrchestrationMode === 'passthrough',
     defaultOrchestrationMode: state.defaultOrchestrationMode,
     defaultDispatchEnabled: state.defaultDispatchEnabled,
     policyRevision: 0,
@@ -1392,6 +1399,7 @@ export async function resetForConversation(nextConvId) {
     queuedCount: 0,
     updatedAt: null,
   };
+  state.lastNonDirectMode = isNonDispatchMode(state.defaultOrchestrationMode) ? 'relay' : state.defaultOrchestrationMode;
   state.activeMode = null;
   state.modeSwitching = null;
   state.modePopoverOpen = false;

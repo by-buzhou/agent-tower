@@ -6,6 +6,7 @@ import {
   buildInitialRosterFromProbe,
   curatorRestrictions,
   detectExtensionBinary,
+  dispatchEnabledForMode,
   getCatalogConfigFingerprint,
   getExtensionCandidatePaths,
   assertPresetStrictFields,
@@ -30,10 +31,12 @@ import {
 
 export function createCatalogSettingsModule(ctx) {
   function toPublicSettings(rawSettings = {}) {
+    const defaultOrchestrationMode = normalizeOrchestrationMode(rawSettings.defaultOrchestrationMode,
+      rawSettings.defaultDispatchEnabled === true ? "relay" : "direct", rawSettings.customPipelines);
     const cloned = {
       ...rawSettings,
-      defaultOrchestrationMode: rawSettings.defaultOrchestrationMode || (rawSettings.defaultDispatchEnabled ? "relay" : "direct"),
-      defaultDispatchEnabled: rawSettings.defaultDispatchEnabled === true,
+      defaultOrchestrationMode,
+      defaultDispatchEnabled: dispatchEnabledForMode(defaultOrchestrationMode),
       defaultProjectEnabled: rawSettings.defaultProjectEnabled === true,
       defaultSpecEnabled: rawSettings.defaultSpecEnabled === true,
       defaultExternalSessionVisible: rawSettings.defaultExternalSessionVisible === true,

@@ -380,7 +380,7 @@ export function renderBoardSideRail(scopedThreads = getScopedThreads()) {
       <div class="rail-card-head"><span class="rail-title">当前模式</span><span class="rail-mode-badge ${escapeHtml(meta.cls.split(' ')[0])}">${escapeHtml(meta.name)}</span></div>
       <p class="rail-sub">${escapeHtml(meta.desc)}</p>
       ${roster ? `<p class="rail-roster">${escapeHtml(roster)}</p>` : ''}
-      ${mode === 'direct' ? '' : `<button type="button" class="ghost-xs-btn rail-link" data-rail-goto-roster="${escapeHtml(mode)}">配置阵容 →</button>`}
+      ${mode === 'direct' || mode === 'passthrough' ? '' : `<button type="button" class="ghost-xs-btn rail-link" data-rail-goto-roster="${escapeHtml(mode)}">配置阵容 →</button>`}
     </section>
     <section class="rail-card" data-rail="members">
       <div class="rail-card-head"><span class="rail-title">活跃 / 排队成员</span><span class="rail-count num">${active.length}</span></div>

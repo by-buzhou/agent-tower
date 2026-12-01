@@ -110,6 +110,16 @@ test("v0.3.3 双顶层配置视觉：双层标题组、主导航胶囊 Tab 固�
 });
 
 /* ---------- Node 驱动真实模块：三档归一 + modeProfiles 草稿 / 重基 ---------- */
+test("v0.3.8 新对话默认四档分段：宽容器 4 列、≤ 520px 容器 2 × 2 网格，HTML 与隐藏 select 首位为原生透传", () => {
+  const seg = html.match(/<div class="seg seg--modes" id="default-dispatch-seg"[\s\S]*?<\/div>/)?.[0] || "";
+  assert.deepEqual([...seg.matchAll(/data-default-mode="(\w+)"/g)].map((m) => m[1]), ["passthrough", "direct", "relay", "complex"]);
+  assert.match(seg, /aria-checked="true" data-default-mode="direct"/, "direct 仍为默认选中");
+  const sel = html.match(/<select id="sel-default-dispatch-mode"[\s\S]*?<\/select>/)?.[0] || "";
+  assert.deepEqual([...sel.matchAll(/<option value="(\w+)">/g)].map((m) => m[1]), ["passthrough", "direct", "relay", "complex"]);
+  assert.match(css, /\.seg\.seg--modes \{\s*grid-template-columns: minmax\(0, 1\.4fr\) minmax\(0, 1\.4fr\) minmax\(0, 1fr\) minmax\(0, 1fr\);/);
+  assert.match(css, /@container settings \(max-width: 520px\) \{\s*\.seg\.seg--modes \{\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
+});
+
 test("v0.1.1 三档归一与 modeProfiles 草稿 / 冲突重基（Node 驱动真实 ui 模块）", async () => {
   const store = new Map();
   const local = new Map();
@@ -141,9 +151,9 @@ test("v0.1.1 三档归一与 modeProfiles 草稿 / 冲突重基（Node 驱动真
   const theme = await mod("theme.js");
   const { state } = S;
 
-  assert.deepEqual(S.ORCHESTRATION_MODE_META.map((m) => m.id), ["direct", "relay", "complex"]);
-  assert.deepEqual(["simple", "custom:a1", "custom:release_flow", "direct", "relay", "complex", "custom:", "x"].map((m) => S.normalizeModeId(m)),
-    ["relay", "complex", "complex", "direct", "relay", "complex", "direct", "direct"]);
+  assert.deepEqual(S.ORCHESTRATION_MODE_META.map((m) => m.id), ["passthrough", "direct", "relay", "complex"]);
+  assert.deepEqual(["simple", "custom:a1", "custom:release_flow", "passthrough", "direct", "relay", "complex", "custom:", "x"].map((m) => S.normalizeModeId(m)),
+    ["relay", "complex", "complex", "passthrough", "direct", "relay", "complex", "direct", "direct"]);
   stream.applyConversationPolicyPayload({ rootConversationId: "conv-v011", orchestrationMode: "custom:release_flow", source: "explicit" });
   assert.deepEqual([S.currentOrchestrationMode(), state.lastNonDirectMode], ["complex", "complex"]);
 

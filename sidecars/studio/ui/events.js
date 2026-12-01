@@ -158,22 +158,18 @@ export function bindGlobalEvents() {
       setSettingsPane('roles');
       return;
     }
-    if (item.dataset.projectPassthrough) {
-      const act = item.dataset.projectPassthrough;
-      closeModePopover(true);
-      if (act === 'disable') void handleSetProjectEnabled(false);
-      else if (act === 'enable') void handleSetProjectEnabled(true);
-      return;
-    }
     const mode = item.dataset.modeOption;
-    const needsEnable = !isProjectEnabled();
+    const projEnabled = isProjectEnabled();
+    // 会话级四档单选：未接管项目点「原生透传」即保持现状（零 RPC、零建库）；已接管项目点「原生透传」只切当前对话模式，绝不关闭全项目接管
+    const needsEnable = !projEnabled && mode !== 'passthrough';
     closeModePopover(true);
+    if (!projEnabled && mode === 'passthrough') return;
     if (mode && (mode !== currentOrchestrationMode() || needsEnable)) {
       void handleSetOrchestrationMode(mode, needsEnable ? { projectEnabled: true } : undefined);
     }
   };
   modePop?.addEventListener('click', (e) => {
-    chooseModeItem(e.target.closest('[data-mode-option], [data-mode-goto-config], [data-mode-goto-roster], [data-project-passthrough]'));
+    chooseModeItem(e.target.closest('[data-mode-option], [data-mode-goto-config], [data-mode-goto-roster]'));
   });
   modePop?.addEventListener('keydown', (e) => {
     const items = [...modePop.querySelectorAll('[role^="menuitem"]')];
@@ -187,7 +183,7 @@ export function bindGlobalEvents() {
       items[e.key === 'Home' ? 0 : items.length - 1]?.focus({ preventScroll: true });
     } else if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      chooseModeItem(document.activeElement?.closest?.('[data-mode-option], [data-mode-goto-config], [data-mode-goto-roster], [data-project-passthrough]'));
+      chooseModeItem(document.activeElement?.closest?.('[data-mode-option], [data-mode-goto-config], [data-mode-goto-roster]'));
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -223,7 +219,8 @@ export function bindGlobalEvents() {
     if (act === 'switch_relay' || act === 'switch_simple' || act === 'resume') {
       void handleSetOrchestrationMode('relay');
     } else if (act === 'cancel_running') {
-      void handleSetOrchestrationMode('direct', { cancelRunning: true });
+      // 中断在途任务并保持当前非派发模式（会话级原生透传仍为 passthrough，其余落 direct）
+      void handleSetOrchestrationMode(currentOrchestrationMode() === 'passthrough' ? 'passthrough' : 'direct', { cancelRunning: true });
     }
   });
   document.getElementById('watchdog-incidents-banner')?.addEventListener('click', (e) => {

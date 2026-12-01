@@ -327,13 +327,18 @@ export const PRESET_EDIT_FIELDS = ['label', 'title', 'enabled', 'provider', 'mod
 export const PRESET_CREATE_FIELDS = ['key', 'label', 'title', 'group', 'role', 'enabled', 'builtin', 'provider', 'model', 'effort', 'permissionMode', 'interactionMode', 'isolation', 'description'];
 export const PRESET_ROUTE_FIELDS = ['provider', 'model', 'effort', 'permissionMode', 'interactionMode', 'isolation'];
 
-/* v0.1.1 三档内置编排模式（顶栏胶囊 + 单列浮层 + 配置页「新对话默认」共用同一份元数据） */
+/* v0.3.8 会话级四档编排模式（顶栏胶囊 + 单列浮层 + 配置页「新对话默认」共用同一份元数据；顺序固定） */
 export const ORCHESTRATION_MODE_META = [
-  { id: 'direct', short: '直出', name: '直出模式', option: '直出（默认关闭派发）', desc: '主会话独立直答 · 冻结并关闭子 Agent', cls: 'mode-direct dispatch-off' },
-  { id: 'relay', short: '简单', name: '简单模式', option: '简单模式', desc: '确认意图 · 自选执行官单派/并派 · 主会话合并汇报', cls: 'mode-relay dispatch-on' },
-  { id: 'complex', short: '复杂', name: '复杂自定义', option: '复杂自定义', desc: '军师/审核阶段可开关 · 三组角色自由勾选', cls: 'mode-complex dispatch-on' },
+  { id: 'passthrough', icon: '🍃', short: '原生', name: '原生透传', option: '原生透传（零注入）', desc: '当前对话零注入 · 放行宿主全部原生子 Agent', cls: 'mode-passthrough dispatch-off' },
+  { id: 'direct', icon: '⚡', short: '直出', name: '直出模式', option: '直出（默认关闭派发）', desc: '主会话独立直答 · 冻结并关闭子 Agent', cls: 'mode-direct dispatch-off' },
+  { id: 'relay', icon: '⚡', short: '简单', name: '简单模式', option: '简单模式', desc: '确认意图 · 自选执行官单派/并派 · 主会话合并汇报', cls: 'mode-relay dispatch-on' },
+  { id: 'complex', icon: '⚡', short: '复杂', name: '复杂自定义', option: '复杂自定义', desc: '军师/审核阶段可开关 · 三组角色自由勾选', cls: 'mode-complex dispatch-on' },
 ];
-/** 旧模式无感归一：simple → relay、custom:* → complex；三档原样返回，其余回退 fallback。 */
+/** 非派发模式（原生透传 / 直出）：关闭 AgentTower 子 Agent 派发。 */
+export function isNonDispatchMode(mode) {
+  return mode === 'direct' || mode === 'passthrough';
+}
+/** 旧模式无感归一：simple → relay、custom:* → complex；四档原样返回，其余回退 fallback。 */
 export function normalizeModeId(raw, fallback = 'direct') {
   const value = String(raw ?? '').trim();
   if (value === 'simple') return 'relay';
@@ -343,7 +348,7 @@ export function normalizeModeId(raw, fallback = 'direct') {
 }
 export function orchestrationModeMeta(mode) {
   const id = normalizeModeId(mode);
-  return ORCHESTRATION_MODE_META.find((m) => m.id === id) || ORCHESTRATION_MODE_META[0];
+  return ORCHESTRATION_MODE_META.find((m) => m.id === id) || ORCHESTRATION_MODE_META.find((m) => m.id === 'direct');
 }
 
 /* v0.1.1 分模式阵容 modeProfiles（与后端 settings.modeProfiles / activeMode.modeProfiles 字段一字不差） */
@@ -1092,11 +1097,11 @@ export function modeEnabledMembers(mode, group, scope = 'project') {
   return listPoolMembers(group, scope).filter((p) => keys.has(p.key));
 }
 
-/** 派发面板按哪套阵容筛选：非直出 = 当前模式；直出时（派发已关闭）沿用上次的非直出模式仅作展示。 */
+/** 派发面板按哪套阵容筛选：派发模式 = 当前模式；直出 / 原生透传（派发已关闭）沿用上次的派发模式仅作展示。 */
 export function effectiveDispatchMode(mode = currentOrchestrationMode()) {
-  if (mode !== 'direct') return mode;
+  if (!isNonDispatchMode(mode)) return mode;
   const last = normalizeModeId(state.lastNonDirectMode, 'relay');
-  return last === 'direct' ? 'relay' : last;
+  return isNonDispatchMode(last) ? 'relay' : last;
 }
 
 /** 当前对话模式下某组有效启用成员：阶段关闭（或简单模式无此阶段）时为空。 */
@@ -1435,9 +1440,9 @@ export function isProjectEnabled() {
   if (state.conversationPolicy?.projectEnabled === false) return false;
   return true;
 }
-/** 方案 A 透传 UI：未绑定对话或本项目未接管时收起底部发送栏（顶栏 5 个 Tab 照常保留）。 */
+/** 方案 A 透传 UI：未绑定对话、本项目未接管或当前对话处于会话级原生透传时收起底部发送栏（顶栏 5 个 Tab 照常保留）。 */
 export function isPassthroughUi() {
-  return state.conversationUnbound || !isProjectEnabled();
+  return state.conversationUnbound || !isProjectEnabled() || currentOrchestrationMode() === 'passthrough';
 }
 /** 已绑定对话、本项目未接管且看板为空：在 #board-empty-state 展示一键选模式启用接管引导卡。 */
 export function shouldShowPassthroughGuide() {

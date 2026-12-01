@@ -71,6 +71,12 @@ test("陌生空白项目与无目录闲聊 direct 轮询零注入零写盘，rel
     assert.equal(direct.orchestrationMode, "direct");
     assert.equal(direct.playbookInject, null);
 
+    const passive = await tower.setConversationPolicy({
+      conversationId: blankConversation, workspace: blankDir, orchestrationMode: "passthrough",
+    });
+    assert.equal(passive.conversationPolicy.projectEnabled, false);
+    assert.equal(tower.db.getConversationPolicyRecord(blankConversation), null);
+
     const blankBootstrap = await tower.getBootstrap({ conversationId: blankConversation, appDataDir, workspace: blankDir });
     assert.equal(blankBootstrap.threads.length, 0);
     assert.deepEqual(blankBootstrap.projectSpecs, []);
@@ -94,6 +100,27 @@ test("陌生空白项目与无目录闲聊 direct 轮询零注入零写盘，rel
     assert.equal(nativeThread.meta.projectRoot, blankDir.replace(/\\/g, "/"));
     assert.ok(relayBootstrap.threads.some(thread => thread.id === nativeThread.id));
     assert.equal(fs.existsSync(path.join(blankDir, ".agent-tower", "conversations", "tower.sqlite")), true);
+  } finally {
+    await tower.shutdown();
+  }
+}));
+
+test("已接管空白项目默认透传时，首次调用及压缩后保持零注入和零建库", () => withProjectSandbox("v028-passthrough-zero-touch", async dir => {
+  const cwd = project(dir, "repo");
+  const tower = createOrchestrator({ dataDir: path.join(dir, "control"), defaultStudioRoot: cwd, catalogLoader: offlineCatalog });
+  const args = { conversationId: "fresh-passthrough", workspace: cwd, syncHostPlaybook: true };
+  try {
+    tower.db.setProjectEnabled(cwd, true);
+    assert.equal((await tower.getConversationPolicy(args)).playbookInject, null);
+    await tower.setConversationPolicy({ defaultOrchestrationMode: "passthrough" });
+    for (const initialNumSteps of [10, 11, 2]) {
+      const policy = await tower.getConversationPolicy({ ...args, initialNumSteps });
+      assert.deepEqual([policy.orchestrationMode, policy.projectEnabled, policy.nativePassthrough, policy.playbookInject],
+        ["passthrough", true, true, null]);
+      assert.equal(policy.source, "default");
+    }
+    assert.equal(tower.db.getConversationPolicyRecord(args.conversationId), null);
+    assert.equal(fs.existsSync(path.join(cwd, ".agent-tower")), false);
   } finally {
     await tower.shutdown();
   }
@@ -183,7 +210,7 @@ test("会话推断只接受工具或 cwd 证据，最近活跃文件不再默认
   assert.equal(inferCallingHostConversation({ appDataDir: cwdHost, cwd }), cwdCaller);
 }));
 
-test("direct 急刹只取消当前根会话外部任务并保护宿主与下一轮", () => withProjectSandbox("v028-brake-scope", async dir => {
+test("切回透传冻结本会话队列，只取消本会话外部任务并保护宿主与下一轮", () => withProjectSandbox("v028-brake-scope", async dir => {
   const cwd = project(dir, "workspace");
   const otherProject = project(dir, "other");
   const rootA = "root-a";
@@ -218,10 +245,14 @@ test("direct 急刹只取消当前根会话外部任务并保护宿主与下一�
 
     const taskA = await tower.delegateTask({ conversationId: rootA, cwd, workspace: cwd, presetKey: "executor_codex", task: "会话 A" });
     const taskB = await tower.delegateTask({ conversationId: rootB, cwd, workspace: cwd, presetKey: "executor_codex", task: "会话 B" });
+    const queued = await tower.sendToThread({ threadId: taskA.threadId, message: "会话 A 排队", mode: "queue" });
     assert.equal(handles.length, 2);
 
-    const stopped = await tower.setConversationPolicy({ conversationId: rootA, dispatchEnabled: false, cancelRunning: true });
+    const stopped = await tower.setConversationPolicy({ conversationId: rootA, workspace: cwd, orchestrationMode: "passthrough", cancelRunning: true });
     assert.equal(stopped.cancelledCount, 1);
+    assert.equal(stopped.conversationPolicy.projectEnabled, true);
+    assert.equal(stopped.activeMode.queueFrozen, true);
+    assert.equal(tower.db.getRun(queued.queuedRunId).status, "queued");
     assert.equal(handles[0].cancels, 1);
     assert.equal(handles[1].cancels, 0);
     assert.equal(tower.db.getRun(taskB.runId).status, "running");

@@ -741,6 +741,33 @@ test("全局删除回执在同键重建之后抵达，仍保存新成员并保�
   assert.equal(state.globalPresets.executor_codex.label, "重建成员");
 });
 
+test("v0.3.8 同项目双会话：会话 A 切 passthrough 不串台会话 B，也不误关全项目接管", t => {
+  resetAll();
+  const binding = { rootConversationId: state.rootConversationId, activeConversationId: state.activeConversationId };
+  t.after(() => Object.assign(state, binding));
+  state.projectConfig = S.normalizeProjectConfig(cfgOf(A, { enabled: true, enabledCustomized: true }));
+  // 当前绑定会话 B（direct）
+  state.rootConversationId = "conv-b";
+  ST.applyConversationPolicyPayload({ conversationId: "conv-b", rootConversationId: "conv-b", orchestrationMode: "direct", projectEnabled: true, nativePassthrough: false, policyRevision: 1, source: "explicit" });
+  // 另一窗口的会话 A 切为 passthrough：事件按根会话隔离，B 的模式与项目接管均不受影响
+  ST.ingestStreamPayload({ type: "conversation_policy_updated", rootConversationId: "conv-a", conversationPolicy: { conversationId: "conv-a", rootConversationId: "conv-a", orchestrationMode: "passthrough", projectEnabled: true, nativePassthrough: true, dispatchEnabled: false, policyRevision: 4, source: "explicit" } });
+  assert.deepEqual([S.currentOrchestrationMode(), state.conversationPolicy.rootConversationId, state.conversationPolicy.policyRevision], ["direct", "conv-b", 1]);
+  assert.deepEqual([S.isProjectEnabled(), state.projectConfig.enabled, S.isPassthroughUi()], [true, true, false]);
+  // 切回会话 A：后端仅回 nativePassthrough=true（缺省 projectEnabled）也保持项目接管
+  state.rootConversationId = "conv-a";
+  ST.ingestStreamPayload({ type: "conversation_policy_updated", rootConversationId: "conv-a", conversationPolicy: { conversationId: "conv-a", rootConversationId: "conv-a", orchestrationMode: "passthrough", nativePassthrough: true, policyRevision: 5, source: "explicit" } });
+  assert.deepEqual([S.currentOrchestrationMode(), S.isProjectEnabled(), state.projectConfig.enabled, ST.isConversationDispatchEnabled(), S.isPassthroughUi(), S.shouldShowPassthroughGuide()], ["passthrough", true, true, false, true, false]);
+  ST.applyConversationPolicyPayload({ dispatchEnabled: false, nativePassthrough: true });
+  assert.equal(state.projectConfig.enabled, true, "缺少 projectEnabled 的策略不能覆盖项目接管");
+  ST.ingestStreamPayload({ snapshot: { rootConversationId: "conv-a", projectConfig: cfgOf(A, { enabled: true }),
+    conversationPolicy: { rootConversationId: "conv-a", orchestrationMode: "passthrough", nativePassthrough: true } } });
+  assert.equal(state.conversationPolicy.nativePassthrough, true, "项目快照需保留本会话的透传状态");
+  // 会话 C 处于 complex：项目仍接管、可派单
+  state.rootConversationId = "conv-c";
+  ST.applyConversationPolicyPayload({ conversationId: "conv-c", rootConversationId: "conv-c", orchestrationMode: "complex", projectEnabled: true, nativePassthrough: false, policyRevision: 2, source: "explicit" });
+  assert.deepEqual([S.currentOrchestrationMode(), ST.isConversationDispatchEnabled(), S.isPassthroughUi()], ["complex", true, false]);
+});
+
 test("顶栏左上角双层标题：主显项目名、次显真实会话标题，未绑定回退中性文案", () => {
   resetAll();
   ST.applyConversationPolicyPayload({ rootConversationId: "conv-v030", orchestrationMode: "relay", source: "explicit", policyRevision: 1 });
@@ -795,7 +822,11 @@ test("按项目接管开关、纯原生透传胶囊/浮层/横幅、事件同步
   assert.equal(pill.dataset.longLabel, "原生透传▾");
 
   const pop = els.get("conv-mode-popover");
-  assert.match(pop.innerHTML, /纯原生透传（本项目未接管）/);
+  assert.deepEqual([...pop.innerHTML.matchAll(/data-mode-option="(\w+)"/g)].map((m) => m[1]), ["passthrough", "direct", "relay", "complex"], "浮层直接渲染四档会话级单选");
+  assert.match(pop.innerHTML, /aria-checked="true" class="mode-pop-item mode-passthrough is-selected" data-mode-option="passthrough"/, "未接管项目以原生透传为选中态");
+  assert.match(pop.innerHTML, /本项目未接管 · 零注入 · 放行宿主原生子 Agent/);
+  assert.doesNotMatch(pop.innerHTML, /data-project-passthrough/, "浮层不再出现项目级透传 keep / disable 项");
+  assert.doesNotMatch(pop.innerHTML, /data-mode-goto-roster="(passthrough|direct)"/, "原生透传与直出不渲染配置阵容入口");
   assert.match(pop.innerHTML, /data-mode-option="direct"/);
   assert.match(pop.innerHTML, /data-mode-option="relay"/);
   assert.match(pop.innerHTML, /data-mode-option="complex"/);
@@ -842,12 +873,43 @@ test("按项目接管开关、纯原生透传胶囊/浮层/横幅、事件同步
   assert.equal(S.isProjectEnabled(), true);
   assert.equal(ST.isConversationDispatchEnabled(), true);
 
-  // 接管后浮层底部展示停用快捷项
+  // 接管后浮层仅有四档会话级单选（移除底部误关全项目的 disable 按钮）
   state.modePopoverOpen = true;
   COMP.renderModePopover();
-  assert.match(els.get("conv-mode-popover").innerHTML, /data-project-passthrough="disable"/);
+  const popHtml = els.get("conv-mode-popover").innerHTML;
+  assert.doesNotMatch(popHtml, /data-project-passthrough="disable"/);
+  assert.match(popHtml, /aria-checked="false" class="mode-pop-item mode-passthrough" data-mode-option="passthrough"/);
+  assert.match(popHtml, /<span class="mode-pop-desc">当前对话零注入 · 放行宿主全部原生子 Agent<\/span>/);
 
-  // 5. 快捷停用接管 -> 恢复纯原生透传
+  // 4b. 已接管项目点「原生透传」：仅切当前对话模式，不传 projectEnabled、不改 projectConfig.enabled
+  rpcLog.length = 0;
+  assert.equal(await COMP.handleSetOrchestrationMode("passthrough"), true);
+  assert.equal(rpcLog[0].params.orchestrationMode, "passthrough");
+  assert.equal(Object.hasOwn(rpcLog[0].params, "projectEnabled"), false);
+  assert.deepEqual([state.projectConfig.enabled, S.isProjectEnabled(), S.currentOrchestrationMode(), S.isPassthroughUi(), S.shouldShowPassthroughGuide()], [true, true, "passthrough", true, false]);
+  // 后端 nativePassthrough=true 但缺省 projectEnabled 时也绝不反推项目未接管
+  ST.applyConversationPolicyPayload({ orchestrationMode: "passthrough", nativePassthrough: true, policyRevision: 3 });
+  assert.deepEqual([state.projectConfig.enabled, state.conversationPolicy.projectEnabled, state.conversationPolicy.nativePassthrough, state.conversationPolicy.dispatchEnabled], [true, true, true, false]);
+  COMP.renderHeaderAndTitleBar();
+  assert.deepEqual([pill.dataset.mode, els.get("conv-dispatch-icon").textContent, els.get("conv-dispatch-text").textContent, pill.dataset.longLabel], ["passthrough", "🍃", "原生▾", "原生透传▾"]);
+  assert.match(pill.className, /mode-passthrough dispatch-off/);
+  state.conversationPolicy.runningCount = 1;
+  COMP.renderDispatchPausedStrip();
+  assert.equal(strip.hidden, false);
+  assert.deepEqual([strip.classList.contains("is-passthrough"), strip.classList.contains("is-frozen")], [true, true], "会话级透传条：有在途任务时升级冻结态");
+  assert.match(strip.innerHTML, /当前对话处于 🍃 原生透传模式（零注入，宿主内置子 Agent 全部原样可用）/);
+  assert.match(strip.innerHTML, /data-paused-action="cancel_running">■ 中断在途任务/);
+  assert.match(strip.innerHTML, /data-paused-action="switch_relay">⚡ 切为简单模式/);
+  assert.doesNotMatch(strip.innerHTML, /data-project-passthrough/);
+  state.conversationPolicy.runningCount = 0;
+  C.setSettingsPane("cache");
+  C.renderSettingsView();
+  assert.deepEqual([els.get("settings-conv-dispatch-badge").className, els.get("settings-conv-dispatch-badge").textContent], ["health-mini-badge", "原生透传 · 零注入"]);
+  rpcLog.length = 0;
+  assert.equal(await COMP.handleSetOrchestrationMode("relay"), true);
+  assert.equal(Object.hasOwn(rpcLog[0].params, "projectEnabled"), false, "已接管项目切回派发模式无需再传 projectEnabled");
+
+  // 5. 项目配置页显式停用接管 -> 恢复纯原生透传（handleSetProjectEnabled(false) 覆盖保留）
   rpcLog.length = 0;
   assert.equal(await COMP.handleSetProjectEnabled(false), true);
   assert.equal(rpcLog[0].method, "setConversationPolicy");

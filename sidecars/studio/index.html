@@ -447,11 +447,13 @@
                     <p class="set-row-desc"><span id="dispatch-default-hint">仅对之后新开的对话生效</span></p>
                   </div>
                   <div class="seg seg--modes" id="default-dispatch-seg" role="radiogroup" aria-labelledby="lbl-default-dispatch">
+                    <button type="button" class="seg-btn" role="radio" aria-checked="false" data-default-mode="passthrough" tabindex="-1">原生透传（零注入）</button>
                     <button type="button" class="seg-btn" role="radio" aria-checked="true" data-default-mode="direct">直出（默认关闭派发）</button>
                     <button type="button" class="seg-btn" role="radio" aria-checked="false" data-default-mode="relay" tabindex="-1">简单模式</button>
                     <button type="button" class="seg-btn" role="radio" aria-checked="false" data-default-mode="complex" tabindex="-1">复杂自定义</button>
                   </div>
                   <select id="sel-default-dispatch-mode" class="sr-only" tabindex="-1" aria-hidden="true">
+                    <option value="passthrough">原生透传（零注入）</option>
                     <option value="direct">直出（默认关闭派发）</option>
                     <option value="relay">简单模式</option>
                     <option value="complex">复杂自定义</option>

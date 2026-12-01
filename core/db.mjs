@@ -395,14 +395,14 @@ export function openOrchestratorDb(dbPath) {
   `);
 
   // Prepared statements for hot paths
-  const policyModes = new Set(["direct", "relay", "complex"]);
+  const policyModes = new Set(["passthrough", "direct", "relay", "complex"]);
+  const isNonDispatchMode = mode => mode === "direct" || mode === "passthrough";
   const normalizePolicyMode = value => {
     const raw = String(value || "");
     if (raw === "simple") return "relay";
     if (/^custom:[a-z0-9][a-z0-9_-]*$/.test(raw)) return "complex";
     return policyModes.has(raw) ? raw : "direct";
   };
-  const isPolicyMode = value => policyModes.has(String(value || ""));
   function migrateRootConversationColumns() {
     for (const table of ["threads", "runs", "events"]) {
       const columns = db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name);
@@ -494,15 +494,15 @@ export function openOrchestratorDb(dbPath) {
     } else {
       db.exec("UPDATE conversation_policies SET orchestration_mode = CASE WHEN dispatch_enabled = 0 THEN 'direct' ELSE 'relay' END WHERE orchestration_mode IS NULL OR orchestration_mode = ''");
     }
-    // Migrate legacy names before validating the allowed three-mode enum.
+    // Migrate legacy names before repairing inconsistent mode and dispatch flags.
     db.exec("UPDATE conversation_policies SET orchestration_mode = 'relay' WHERE orchestration_mode = 'simple'");
     db.exec("UPDATE conversation_policies SET orchestration_mode = 'complex' WHERE orchestration_mode LIKE 'custom:%'");
     const policyRows = db.prepare("SELECT conversation_id, orchestration_mode, dispatch_enabled FROM conversation_policies").all();
     const repair = db.prepare("UPDATE conversation_policies SET orchestration_mode=?, dispatch_enabled=? WHERE conversation_id=?");
     for (const row of policyRows) {
       const mode = normalizePolicyMode(row.orchestration_mode);
-      if (!isPolicyMode(mode) || (mode === "direct" && Number(row.dispatch_enabled) !== 0)) repair.run("direct", 0, row.conversation_id);
-      else repair.run(mode, mode === "direct" ? 0 : 1, row.conversation_id);
+      const enabled = isNonDispatchMode(mode) ? 0 : 1;
+      if (row.orchestration_mode !== mode || Number(row.dispatch_enabled) !== enabled) repair.run(mode, enabled, row.conversation_id);
     }
     db.exec("COMMIT");
   } catch (error) {
@@ -1772,10 +1772,14 @@ export function openOrchestratorDb(dbPath) {
     };
   }
 
+  const selectPolicies = `SELECT p.*, s.value_json AS last_dispatch_json FROM conversation_policies p
+    LEFT JOIN settings s ON s.key = 'last_dispatch_mode:' || LOWER(p.conversation_id)`;
   function conversationPolicyRecord(row) {
+    const mode = normalizePolicyMode(row.orchestration_mode || (row.dispatch_enabled ? "relay" : "direct"));
     return {
       conversationId: row.conversation_id,
-      orchestrationMode: normalizePolicyMode(row.orchestration_mode || (row.dispatch_enabled ? "relay" : "direct")),
+      orchestrationMode: mode,
+      lastDispatchMode: isNonDispatchMode(mode) ? safeJsonParse(row.last_dispatch_json, "relay") : mode,
       dispatchEnabled: Boolean(row.dispatch_enabled),
       policyRevision: Number(row.policy_revision ?? 0),
       source: row.source,
@@ -1784,16 +1788,16 @@ export function openOrchestratorDb(dbPath) {
   }
 
   function getConversationPolicyRecord(conversationId) {
-    const row = db.prepare(`SELECT * FROM conversation_policies WHERE LOWER(conversation_id)=LOWER(?)
+    const row = db.prepare(`${selectPolicies} WHERE LOWER(conversation_id)=LOWER(?)
         ORDER BY policy_revision DESC, conversation_id LIMIT 1`).get(conversationId);
     return row ? conversationPolicyRecord(row) : null;
   }
 
   function listConversationPolicyRecords() {
-    return db.prepare("SELECT * FROM conversation_policies").all().map(conversationPolicyRecord);
+    return db.prepare(selectPolicies).all().map(conversationPolicyRecord);
   }
 
-  function setConversationPolicyRecord({ conversationId, orchestrationMode, dispatchEnabled, expectedPolicyRevision, source = "explicit" }, previousProjectPolicy = null) {
+  function setConversationPolicyRecord({ conversationId, orchestrationMode, dispatchEnabled, expectedPolicyRevision, lastDispatchMode, source = "explicit" }, previousProjectPolicy = null) {
     db.exec("BEGIN IMMEDIATE");
     try {
       const local = getConversationPolicyRecord(conversationId);
@@ -1806,18 +1810,22 @@ export function openOrchestratorDb(dbPath) {
       }
       const hasMode = orchestrationMode !== undefined && orchestrationMode !== null;
       const hasDispatch = dispatchEnabled !== undefined && dispatchEnabled !== null;
+      const resumeMode = (current?.lastDispatchMode ?? lastDispatchMode) === "complex" ? "complex" : "relay";
       let mode;
       if (hasMode) mode = normalizePolicyMode(orchestrationMode);
       if (hasDispatch && typeof dispatchEnabled !== "boolean") throw Object.assign(new Error("dispatchEnabled 必须是布尔值"), { code: "ORCHESTRATION_POLICY_CONFLICT" });
-      if (hasMode && hasDispatch && (mode === "direct") !== !dispatchEnabled) throw Object.assign(new Error("编排模式与派发开关语义冲突"), { code: "ORCHESTRATION_POLICY_CONFLICT" });
+      if (hasMode && hasDispatch && isNonDispatchMode(mode) !== !dispatchEnabled) throw Object.assign(new Error("编排模式与派发开关语义冲突"), { code: "ORCHESTRATION_POLICY_CONFLICT" });
       if (!hasMode) {
-        if (hasDispatch) mode = dispatchEnabled ? (current?.orchestrationMode && current.orchestrationMode !== "direct" ? normalizePolicyMode(current.orchestrationMode) : "relay") : "direct";
+        if (hasDispatch) mode = dispatchEnabled ? resumeMode : "direct";
         else mode = current?.orchestrationMode || "direct";
       }
-      const enabled = mode === "direct" ? 0 : 1;
+      const enabled = isNonDispatchMode(mode) ? 0 : 1;
       const now = Date.now();
       if (local) db.prepare("UPDATE conversation_policies SET orchestration_mode=?, dispatch_enabled=?, source=?, updated_at=?, policy_revision=? WHERE conversation_id=?").run(mode, enabled, source, now, currentRevision + 1, local.conversationId);
       else db.prepare("INSERT INTO conversation_policies(conversation_id, orchestration_mode, dispatch_enabled, policy_revision, source, updated_at) VALUES(?,?,?,?,?,?)").run(current?.conversationId || conversationId, mode, enabled, currentRevision + 1, source, now);
+      // Keep the six-column policy schema consumed by older clients.
+      if (!enabled) db.prepare("INSERT OR REPLACE INTO settings(key, value_json, updated_at) VALUES ('last_dispatch_mode:' || LOWER(?), ?, ?)")
+        .run(conversationId, JSON.stringify(resumeMode), now);
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }
     return getConversationPolicyRecord(conversationId);

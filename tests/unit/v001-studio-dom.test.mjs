@@ -138,10 +138,10 @@ test("双顶层配置页、5 主导航 Tab、子页面卡片切换器、角色�
   assert.doesNotMatch(html, /<label[^>]*for="sel-default-dispatch-mode"/);
   const beforeSelect = viewGlobal.slice(0, viewGlobal.indexOf('id="sel-default-dispatch-mode"'));
   assert.ok(beforeSelect.lastIndexOf("<label") <= beforeSelect.lastIndexOf("</label>"), "#sel-default-dispatch-mode 不得位于 <label> 内");
-  // v0.1.1：「新对话默认」收敛为三档编排模式（隐藏 select 与可见分段一一对应；simple / custom:* 已归一为 relay / complex）
-  assert.deepEqual([...viewGlobal.matchAll(/data-default-mode="(\w+)"/g)].map((m) => m[1]), ["direct", "relay", "complex"]);
+  // 隐藏 select 与可见分段按相同顺序暴露四档会话模式。
+  assert.deepEqual([...viewGlobal.matchAll(/data-default-mode="(\w+)"/g)].map((m) => m[1]), ["passthrough", "direct", "relay", "complex"]);
   const defaultSelect = viewGlobal.slice(viewGlobal.indexOf('id="sel-default-dispatch-mode"'), viewGlobal.indexOf("</select>", viewGlobal.indexOf('id="sel-default-dispatch-mode"')));
-  assert.deepEqual([...defaultSelect.matchAll(/<option value="(\w+)"/g)].map((m) => m[1]), ["direct", "relay", "complex"]);
+  assert.deepEqual([...defaultSelect.matchAll(/<option value="(\w+)"/g)].map((m) => m[1]), ["passthrough", "direct", "relay", "complex"]);
   assert.doesNotMatch(viewGlobal, /data-default-dispatch=/, "旧版布尔「默认开启 / 默认关闭」分段已废弃");
 
   // 配置页与扩展弹窗去 Emoji，仅保留功能符号
