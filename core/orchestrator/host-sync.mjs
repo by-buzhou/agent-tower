@@ -221,6 +221,8 @@ export function createHostSyncModule(ctx) {
         isSwarmMember: Boolean(isSwarmMember || existing?.meta?.isSwarmMember),
         ...(swarmState ? { swarmState } : {}),
         ...(claimed ? { handoffId: claimed.handoffId, nativeKind: claimed.nativeKind,
+          ...(claimed.nativeKind === "swarm" ? { nativeDispatch: { boardHead: claimed.boardHead,
+            createdAt: claimed.createdAt, viaBoard: claimed.hostAction.tool === "post_message" } } : {}),
           planPath: claimed.planPath, specIds: claimed.specIds, targetPaths: claimed.targetPaths } : {}),
         ...(normWs ? { projectRoot: normWs } : {}),
       },

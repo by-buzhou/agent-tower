@@ -192,7 +192,7 @@ function resetFixture() {
   state.expandedPrompts.clear();
   state.detailDrawerThreadId = "";
   state.drawerLastThreadId = "";
-  state.worktrees = [];
+  stream.resetWorktreeClientState();
   state.boardMessages = [];
   state.boardSig = "";
   state.connMode = "poll";
@@ -202,9 +202,6 @@ function resetFixture() {
   state.membersStatusFilter = "all";
   state.membersInactiveLimit = 15;
   state.currentWorktreeDiff = null;
-  state.selectedWorktreeId = "";
-  state.diffMode = "working_tree";
-  state.loadingDiff = false;
   state.renderScheduled = false;
   Object.assign(state.composer, {
     presetKey: "", provider: "codex", model: "gpt-6.2-sol", effort: "high",
@@ -431,34 +428,149 @@ test("成员流式预览更新保持行、Steer 与停止按钮 DOM 引用严格
   assert.equal(actions.querySelector("[data-quick-stop]"), stop);
 });
 
-test("Worktree Diff 模式下拉同步，工作树文件统计回填并渲染真实增删行数", async () => {
-  resetFixture();
-  seedThread();
-  const wt = N.normalizeWorktree({
-    id: "wt1", threadId: "t1", rootConversationId: ROOT, path: "F:/repo/.agent-tower/worktrees/wt1",
-    projectRoot: "F:/repo", branch: "tower/t1", additions: 0, deletions: 0,
-  });
-  state.worktrees = [wt];
-  state.selectedWorktreeId = wt.id;
-  state.diffMode = "branch_range";
-  worktrees.renderDiffView();
-  assert.equal(byId("wt-diff-mode-select").value, "branch_range");
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+const WT1 = "F:/repo/.agent-tower/worktrees/wt1";
+function worktreeListFixture() {
+  return {
+    worktrees: [
+      { id: "wt1", threadId: "t1", rootConversationId: ROOT, worktreePath: WT1, repoRoot: "F:/repo", branch: "tower/t1", liveStep: "$ npm test",
+        files: [{ path: "a.mjs", status: "modified", additions: 3, deletions: 1 }], filesCount: 31, dirty: true },
+      { id: "wt2", threadId: "t2", rootConversationId: ROOT, worktreePath: "F:/repo/.agent-tower/worktrees/wt2", repoRoot: "F:/repo", branch: "tower/t2",
+        integratedAt: 123, files: [{ path: "b.mjs", status: "added", additions: 2, deletions: 0 }], dirty: false },
+    ],
+    history: [
+      { id: "wt-h", threadId: "t-arch", runId: "r-h", rootConversationId: ROOT, title: "已归档分身的活", memberLabel: "旧分身", threadArchived: true,
+        branch: "tower/h", repoRoot: "F:/repo", outcome: "integrated", files: [{ path: "c.mjs", status: "modified", additions: 1, deletions: 1 }],
+        filesCount: 1, durationMs: 5000, completedAt: 200, summary: "完成登录页修复" },
+      { id: "wt-x", threadId: "x", rootConversationId: "other-root", outcome: "cleaned" },
+    ],
+  };
+}
 
-  state.diffMode = "working_tree";
-  rpcHandler = () => ({ result: { files: [
-    { path: "a.mjs", status: "M", additions: 3, deletions: 1 },
-    { path: "b.mjs", status: "M", additions: "2", deletions: 4 },
-  ], diff: "" } });
-  await worktrees.loadSelectedWorktreeDiff();
-  assert.equal(rpcLog.find((r) => r.method === "getWorktreeDiff").params.mode, "working_tree");
-  assert.deepEqual([wt.additions, wt.deletions, wt.filesCount], [5, 5, 2]);
+test("工区卡片流：活体 / 履历分仓、进页零补丁、仅停笔残留可丢弃、履历文件回退主仓、跨页定位", async () => {
+  resetFixture();
+  seedThread({ worktreePath: WT1, branch: "tower/t1", isolation: "worktree" });
+  seedThread({ id: "t2", title: "收尾乙", memberName: "收尾乙", status: "completed", activeRunId: "", queue: [] });
+  rpcHandler = (method) => (method === "listWorktrees" ? { result: worktreeListFixture() } : { result: {} });
+  await worktrees.refreshWorktreesList();
+  const listParams = rpcLog.find((r) => r.method === "listWorktrees").params;
+  assert.deepEqual([listParams.conversationId, listParams.includeHistory, listParams.includeFiles], [ROOT, true, true]);
+  assert.equal(rpcLog.some((r) => r.method === "getWorktreeDiff"), false, "进页与刷新绝不自动拉取补丁");
+  assert.deepEqual(state.worktrees.map((w) => w.id), ["wt1", "wt2"], "活体仓不混入履历");
+  assert.deepEqual(S.getScopedWorktreeHistory().map((h) => h.id), ["wt-h"], "履历按根会话隔离");
+  composer.renderMainViewTabs();
+  assert.equal(byId("tab-badge-diff").textContent, "2", "顶栏角标只计活体");
+  board.renderBoardSideRail();
+  assert.deepEqual([...byId("board-side-rail").innerHTML.matchAll(/data-rail-worktree="([^"]+)"/g)].map(m => m[1]), ["wt1", "wt2"]);
+  const clone = { id: "t-arch", presetKey: "one-slot", status: "completed", worktreePath: "F:/gone", isolation: "worktree" };
+  assert.deepEqual(members.listArchivableIdleClones([clone, { ...clone, id: "new", worktreePath: "", isolation: "shared" }]), [clone]);
+
   worktrees.renderDiffView();
-  assert.equal(byId("wt-diff-mode-select").value, "working_tree");
-  assert.match(byId("wt-select-dropdown").innerHTML, /\(\+5\/-5\)/);
-  assert.match(byId("wt-diff-viewer").innerHTML, /a\.mjs \(\+3 \/ -1\)/);
-  assert.match(byId("wt-diff-viewer").innerHTML, /b\.mjs \(\+2 \/ -4\)/);
+  const html = byId("wt-diff-viewer").innerHTML;
+  assert.match(html, /正在干 \/ 待收尾 <span class="num">\(2\)<\/span>/);
+  assert.match(html, /本对话做过的活 <span class="num">\(1\)<\/span>/);
+  assert.deepEqual([...html.matchAll(/data-wt-cleanup="([^"]+)"/g)].map((m) => m[1]), ["wt2"], "运行中分支不给丢弃按钮");
+  assert.match(html, /施工中/);
+  assert.match(html, /已合入 · 待清理/);
+  assert.match(html, /实时进展：\$ npm test/);
+  assert.match(html, /另 30 个文件/);
+  assert.match(html, /data-open-file="a\.mjs" data-base-dir="F:\/repo\/\.agent-tower\/worktrees\/wt1"/, "活体文件按工区目录打开");
+  assert.match(html, /data-open-file="c\.mjs" data-base-dir="F:\/repo"/, "履历文件回退主仓打开");
+  assert.match(html, /✓ 已合入并清理/);
+  assert.match(html, /完成登录页修复/);
+  assert.doesNotMatch(html, /diff-table|data-open-member="t-arch"/, "未展开不渲染补丁；已归档分身不给详情入口");
+  assert.equal(html.match(/data-wt-diff-toggle=/g).length, 2, "仅活体文件胶囊可展开 Diff");
+
+  // 丢弃清理二次确认：首击只武装，再击才调用 cleanupWorktree
+  await worktrees.handleCleanupWorktree("wt2");
+  assert.equal(rpcLog.some((r) => r.method === "cleanupWorktree"), false);
+  worktrees.renderDiffView();
+  assert.match(byId("wt-diff-viewer").innerHTML, /确认丢弃\?/);
+  await worktrees.handleCleanupWorktree("wt2");
+  assert.deepEqual(rpcLog.find((r) => r.method === "cleanupWorktree").params.worktreeId, "wt2");
+
+  // 看板右栏 / 成员页分支标签跳转：活体优先，其次履历
+  assert.deepEqual([worktrees.worktreeCardIdForThread("t1"), worktrees.worktreeCardIdForThread("t-arch"), worktrees.worktreeCardIdForThread("nobody")], ["wt1", "wt-h", ""]);
+  worktrees.focusWorktreeCard("wt-h");
+  worktrees.renderDiffView();
+  assert.match(byId("wt-diff-viewer").innerHTML, /wt-card--history is-focused" data-wt-card="wt-h"/);
+  state.activeView = "members";
+  members.renderMembersView();
+  const metaLines = byId("members-roster-list").children.map((row) => row.querySelector(".member-meta-line")?.innerHTML || "").join("");
+  assert.match(metaLines, /<button type="button" class="branch-tag member-branch-tag" data-goto-worktree="t1"/, "成员页分支标签可跳转工区");
 });
 
+test("工区单文件补丁按需加载且防乱序；切换会话丢弃迟到列表与补丁；批量清理事件逐条移除并刷新", async () => {
+  resetFixture();
+  seedThread();
+  state.worktrees = worktreeListFixture().worktrees.map((w, i) => N.normalizeWorktree(w, i));
+  const pending = [];
+  rpcHandler = (method, params) => (method === "getWorktreeDiff" || method === "listWorktrees"
+    ? new Promise((resolve) => pending.push({ method, params, resolve })) : { result: {} });
+  const patch = (text) => ({ result: { files: [{ path: "a.mjs", status: "modified", additions: 1, deletions: 1, diff: `@@ -1 +1 @@\n-old\n+${text}\n` }] } });
+
+  const stale = worktrees.toggleWorktreeFileDiff("wt1", "a.mjs");
+  await flush();
+  assert.deepEqual(pending[0].params.filePath, "a.mjs");
+  assert.deepEqual([pending[0].params.includePatch, pending[0].params.worktreePath], [true, WT1]);
+  await worktrees.toggleWorktreeFileDiff("wt1", "a.mjs"); // 收起即作废在途请求
+  const fresh = worktrees.toggleWorktreeFileDiff("wt1", "a.mjs");
+  await flush();
+  pending[1].resolve(patch("fresh-line"));
+  await fresh;
+  pending[0].resolve(patch("stale-line"));
+  await stale;
+  worktrees.renderDiffView();
+  assert.match(byId("wt-diff-viewer").innerHTML, /fresh-line/);
+  assert.doesNotMatch(byId("wt-diff-viewer").innerHTML, /stale-line/, "迟到的旧补丁不得覆盖");
+
+  // 同会话清理后的新列表先返回，迟到旧列表不能复活已清理卡片、角标或补丁。
+  pending.length = 0;
+  const oldList = worktrees.refreshWorktreesList();
+  const cleanList = worktrees.refreshWorktreesList();
+  await flush();
+  pending[1].resolve({ result: { worktrees: [], history: worktreeListFixture().history } });
+  await cleanList;
+  pending[0].resolve({ result: worktreeListFixture() });
+  await oldList;
+  assert.deepEqual([S.getScopedWorktrees(), state.worktreeFileDiffs.size], [[], 0]);
+  assert.equal(S.getScopedWorktreeHistory().length, 1);
+
+  // 切换会话：在途列表与补丁的迟到响应一律丢弃，活体与履历清空
+  pending.length = 0;
+  state.worktrees = worktreeListFixture().worktrees.map((w, i) => N.normalizeWorktree(w, i));
+  const list = worktrees.refreshWorktreesList();
+  const other = worktrees.toggleWorktreeFileDiff("wt2", "b.mjs");
+  await flush();
+  state.conversationEpoch++;
+  stream.resetWorktreeClientState();
+  for (const p of pending) p.resolve(p.method === "listWorktrees" ? { result: worktreeListFixture() } : patch("late"));
+  await Promise.all([list, other]);
+  assert.deepEqual([state.worktrees, state.worktreeHistory, state.worktreeFileDiffs.size], [[], [], 0]);
+
+  // 运行缓存批量清理：worktreePaths 逐条移除并刷新列表
+  state.worktrees = worktreeListFixture().worktrees.map((w, i) => N.normalizeWorktree(w, i));
+  rpcLog.length = 0;
+  rpcHandler = () => ({ result: { worktrees: [], history: [] } });
+  state.archivedThreadIds.add("t1");
+  stream.ingestStreamPayload({ type: "worktree_updated", cleaned: true, runtimeCache: true, rootConversationId: ROOT, threadId: "t1",
+    worktreePaths: [WT1, "F:/repo/.agent-tower/worktrees/wt2"] });
+  assert.deepEqual(state.worktrees, []);
+  assert.ok(rpcLog.some((r) => r.method === "listWorktrees"), "清理后刷新，卡片转入履历区");
+});
+
+test("工区页收到切会话后的瘦 Bootstrap 时补拉履历，首次从成员页跳转能定位清理后的卡片", async () => {
+  resetFixture();
+  state.activeView = "diff";
+  worktrees.focusWorktreeCard("", "t-arch");
+  rpcHandler = () => ({ result: worktreeListFixture() });
+  stream.ingestStreamPayload({ snapshot: { rootConversationId: ROOT, worktrees: [] } });
+  await flush();
+  worktrees.renderDiffView();
+  assert.match(byId("wt-diff-viewer").innerHTML, /wt-card--history is-focused" data-wt-card="wt-h"/);
+  assert.equal(rpcLog.filter(r => r.method === "listWorktrees").length, 1);
+  assert.ok(!rpcLog.some(r => r.method === "getWorktreeDiff"));
+});
 
 test("语义工单：多单复用、Steer 归并、queued 排除、无 runId 增量与原生共享 run 切单", () => {
   resetFixture();

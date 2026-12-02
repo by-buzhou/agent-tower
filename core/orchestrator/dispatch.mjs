@@ -1,6 +1,7 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { readPlanDocument, specSelection } from "../spec-context.mjs";
 import { buildAgyPinnedModelId, isInheritedModel, splitAgyModelVariant, swarmMemberName } from "../catalog.mjs";
-import { readNativeSwarmSnapshot, resolveDefaultAppDataDir } from "../engines/agy-native.mjs";
+import { readNativeSwarmSnapshot, readNativeTranscriptPulse, resolveDefaultAppDataDir } from "../engines/agy-native.mjs";
 import { nativePath } from "../storage-paths.mjs";
 import { cleanupWorktree, createIsolatedWorktree, getRepoRoot } from "../worktree.mjs";
 import {
@@ -57,6 +58,14 @@ export function createDispatchModule(ctx) {
   function lastAssistantItem(threadId, runId) {
     if (!threadId) return null;
     return ctx.db.listTurnItems({ threadId, ...(runId ? { runId } : {}), view: "last_assistant", limit: 1, tail: true })[0] || null;
+  }
+
+  /** A finished run's card summary prefers its last non-empty message segment over the full concatenation. */
+  function runSummary(threadId, run) {
+    const finished = ["completed", "failed", "interrupted"].includes(run?.status);
+    if (finished && typeof run.meta?.summary === "string") return run.meta.summary;
+    const segment = finished ? String(lastAssistantItem(threadId, run.id)?.text || "").trim() : "";
+    return summarizeOutput(segment || run?.assistantText);
   }
 
   /** Full final answer for a finished turn: external runs keep assistantText, native child sessions only have items. */
@@ -137,7 +146,7 @@ export function createDispatchModule(ctx) {
     } else {
       const cachedSnapshot = ctx.latestSwarmSnapshots.get(rootConversationId) ||
         ctx.latestSwarmSnapshots.get(String(rootConversationId).toLowerCase());
-      const liveSnapshot = (!cachedSnapshot || curator) && rootConversationId ? readNativeSwarmSnapshot({
+      const liveSnapshot = rootConversationId ? readNativeSwarmSnapshot({
         conversationId: rootConversationId,
         appDataDir: resolveDefaultAppDataDir(params.appDataDir || ctx.hostContext.appDataDir, ctx.hostSync.buildHostEnvForDriver()),
       }) : null;
@@ -151,6 +160,13 @@ export function createDispatchModule(ctx) {
         tool = "post_message";
         args = { text: `@${swarmName} ${nativeBrief}` };
         residentConversationId = liveMember?.conversation_id || params.conversationId || undefined;
+        const previous = residentConversationId && findNativeHandoff({ rootConversationId,
+          conversationId: residentConversationId, nativeKind, includeClaimed: true });
+        const thread = previous && ctx.hostSync.findThreadByHostConversationId(residentConversationId);
+        if (thread && !previous.finishedStatus) {
+          const prior = nativeTaskStatus({ ticket: previous, thread }, {});
+          if (prior.workState === "result_available") previous.finishedStatus = prior;
+        }
       } else {
         tool = "swarm";
         args = { action: "add", name: swarmName, model: buildAgyPinnedModelId(requestedModel, resolved.effort),
@@ -163,7 +179,9 @@ export function createDispatchModule(ctx) {
       label, role: normalizedRole, nativeKind, swarmName, requestedModel, cwd: cwd || "", repoRoot: repoRoot || "",
       ...specSelection(params), ...readPathsSelection(params),
       temporaryOverride: Boolean(resolved.routing?.temporaryOverride),
-      planPath: plan?.relPath || "", rawTask, brief: nativeBrief, hostAction, sequence: ++handoffSequence, createdAt: Date.now() };
+      planPath: plan?.relPath || "", rawTask, brief: nativeBrief, hostAction, sequence: ++handoffSequence, createdAt: Date.now(),
+      // Board cursor at dispatch time: only posts after it belong to this round (resident members are re-dispatched).
+      ...(nativeKind === "swarm" ? { boardHead, residentConversationId } : {}) };
     if (curator) ctx.specs.issueNativeCuration(ticket, { ...curation, residentConversationId, boardHead });
     nativeHandoffs.set(handoffId, ticket);
     if (curator && ticket.rootConversationId && ctx.hostSync.nativeTranscriptAvailable(ticket.rootConversationId)) {
@@ -269,7 +287,7 @@ export function createDispatchModule(ctx) {
       effort: run?.effort || base.effort, isolation: base.isolation || latest?.isolation,
       status: isBlocked(latest) ? latest.status : run?.status || base.status,
       workState,
-      waitTimedOut: timedOut, summary: runId ? summarizeOutput(run?.assistantText) : latest?.summary || "",
+      waitTimedOut: timedOut, summary: runId ? runSummary(threadId, run) : latest?.summary || "",
       error: (runId ? run?.error : latest?.lastError) || null, usage: (runId ? run?.usage : latest?.usage) || {},
       pendingRequests: ctx.db.listPendingRequests({ threadId }).filter(r => !runId || r.runId === runId),
       ...report,
@@ -344,6 +362,12 @@ export function createDispatchModule(ctx) {
   function dispatchCurator(params, source, beforeStart) {
     return ctx.updates.runWrite("dispatchCurator", params,
       () => delegateTaskCore({ ...params, role: "curator", _skipInferConversation: true }, undefined, { source, beforeStart }));
+  }
+
+  // v0.3.10: lightweight snapshot kept on the run so the Studio "工区" history survives worktree removal.
+  function worktreeRunMeta(info, repoRoot) {
+    if (!info?.worktreePath) return {};
+    return { worktree: { id: info.worktreeId || info.id || "", branch: info.branch || "", worktreePath: info.worktreePath, repoRoot: info.repoRoot || repoRoot || "" } };
   }
 
   async function createRequiredWorktree(options, rootConversationId) {
@@ -591,7 +615,7 @@ export function createDispatchModule(ctx) {
       interactionMode: resolved.interactionMode,
       prompt: rawTask,
       inputIntent: "delegate",
-      meta: { taskId, title, ...resolved.routing, ...(params.inheritHostMcp === true ? { inheritHostMcp: true } : {}), ...(worktreeMs !== null ? { worktreeMs } : {}), ...selection, ...readPathsSelection(params), orchestrationMode, ...(orchestrationMode === "relay" ? { executionIntent } : {}) },
+      meta: { taskId, title, ...resolved.routing, ...(params.inheritHostMcp === true ? { inheritHostMcp: true } : {}), ...(worktreeMs !== null ? { worktreeMs } : {}), ...worktreeRunMeta(worktreeInfo, repoRoot), ...selection, ...readPathsSelection(params), orchestrationMode, ...(orchestrationMode === "relay" ? { executionIntent } : {}) },
       cwd: execCwd,
     });
 
@@ -754,6 +778,172 @@ export function createDispatchModule(ctx) {
     return completed.filter(hasReport).at(-1) || completed.at(-1) || runs.at(-1);
   }
 
+  // ---- Native (Antigravity host) handoff pulse: task_status for hnd_… / thr_native_… / host conversation ids ----
+  const NATIVE_WAIT_POLL_MS = 1000;
+  const HOST_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  const NATIVE_TOOL_ITEMS = new Set(["tool_call", "dynamic_tool", "command_execution", "file_change"]);
+  const lower = value => String(value || "").toLowerCase();
+  const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const isNativeChild = thread => Boolean(thread && (thread.isNativeHost || thread.meta?.isNativeHost) && thread.role !== "commander");
+
+  /** `{ ticket, thread }` for a native key, or null when the key is not a native handoff / native child thread. */
+  function resolveNativeTarget(key) {
+    const ticket = nativeHandoffs.get(key) || null;
+    let thread = null;
+    if (ticket) {
+      const conv = ticket.conversationId || ticket.residentConversationId;
+      thread = conv ? ctx.hostSync.findThreadByHostConversationId(conv) : null;
+    } else if (/^hnd_/i.test(key)) {
+      // After a daemon restart the in-memory ticket is gone; the claimed thread still records meta.handoffId.
+      [thread] = ctx.db.listThreads({ handoffId: key, includeSubagents: true, includeArchived: true, includeQueue: false, limit: 1 });
+    } else {
+      thread = ctx.db.getThread(key, { includeQueue: false }) ||
+        (HOST_UUID.test(key) ? ctx.db.getConversationThread(key) : null);
+      if (!isNativeChild(thread)) return null;
+    }
+    if (thread && !isNativeChild(thread)) thread = null;
+    if (!ticket && !thread) return null;
+    return { ticket: ticket || (thread?.meta?.handoffId && nativeHandoffs.get(thread.meta.handoffId)) || null, thread };
+  }
+
+  async function refreshNativeRoot(root, workspace) {
+    if (!root || !ctx.hostSync.nativeTranscriptAvailable(root)) return;
+    try { await ctx.hostSync.syncNativeHostConversation(root, { workspace }); } catch (error) { ctx.log?.(error.message); }
+  }
+
+  /** Board-aware work state + compact vital signs of one native child; never blocks. */
+  function nativeTaskStatus({ ticket, thread }, params) {
+    const activeMode = ctx.scopePolicy.getActiveModeSummary(thread ? { threadId: thread.id }
+      : { conversationId: ticket.rootConversationId, workspace: ticket.repoRoot });
+    const base = { ok: true, taskId: ticket?.handoffId || thread.meta?.handoffId || thread.taskId || thread.id,
+      ...(ticket?.handoffId || thread?.meta?.handoffId ? { handoffId: ticket?.handoffId || thread.meta.handoffId } : {}),
+      presetKey: ticket?.presetKey || thread?.presetKey || "", role: ticket?.role || thread?.role || "",
+      provider: "antigravity", model: thread?.model || ticket?.requestedModel || "",
+      nativeKind: ticket?.nativeKind || thread?.meta?.nativeKind || (thread?.meta?.isSwarmMember ? "swarm" : "subagent") };
+    if (!thread) {
+      return { ...base, status: "waiting_host_dispatch", workState: "waiting_host_dispatch",
+        summary: `待宿主执行原生派遣票据 #${ticket.handoffId}（${ticket.hostAction.tool} -> ${ticket.presetKey || ticket.swarmName}）`,
+        hostAction: ticket.hostAction, activeMode };
+    }
+
+    const root = ticket?.rootConversationId || thread.rootConversationId || thread.meta?.rootConversationId || "";
+    const snapshot = root ? ctx.latestSwarmSnapshots.get(root) || ctx.latestSwarmSnapshots.get(lower(root)) : null;
+    const convId = lower(thread.hostConversationId || thread.nativeSessionId);
+    const memberName = lower(ticket?.swarmName || thread.meta?.memberName);
+    const members = snapshot?.members || [];
+    const member = members.find(m => convId && lower(m.conversation_id) === convId) ||
+      (memberName ? members.find(m => lower(m.name) === memberName) : null);
+    const isSwarm = base.nativeKind === "swarm";
+    const swarmState = lower(member?.state || thread.meta?.swarmState);
+
+    const tail = ctx.db.listTurnItems({ threadId: thread.id, view: "activity", limit: 5, tail: true });
+    const lastItem = tail.at(-1);
+    const lastToolItem = tail.findLast(item => NATIVE_TOOL_ITEMS.has(item.type)) ||
+      ctx.db.listTurnItems({ threadId: thread.id, view: "worktree_step", limit: 1, tail: true })[0];
+    // Transcript-derived times only: updatedAt is the DB write time and moves on every re-sync.
+    const itemAt = item => Math.max(Number(item?.createdAt) || 0, Number(item?.completedAt) || 0);
+    const transcript = member || (convId && readNativeTranscriptPulse(convId, ctx.hostContext.appDataDir));
+    const lastStepAt = Math.max(Number(transcript?.lastStepAt) || 0, ...tail.map(itemAt), 0);
+    const lastActivityAt = lastStepAt || Math.round(member?.transcriptMtime || 0);
+
+    // Only board posts after this ticket's cursor belong to the current round.
+    const name = lower(member?.name) || memberName;
+    const round = ticket || thread.meta?.nativeDispatch;
+    const fresh = isSwarm ? (snapshot?.messages || []).filter(m => m.seq > (round?.boardHead || 0)) : [];
+    const boardDispatch = ticket ? ticket.hostAction.tool === "post_message" : round?.viaBoard;
+    const mentionsMember = m => (m.mentions || []).some(n => lower(n) === name) ||
+      new RegExp(`@${escapeRegExp(name)}(?![\\w-])`, "i").test(m.text || "");
+    const coordinator = members.find(m => lower(m.conversation_id) === lower(root) || m.role === "coordinator");
+    const hostDispatch = m => lower(m.agent) === lower(coordinator?.name || "coordinator") && mentionsMember(m);
+    const dispatchPost = name && (boardDispatch ? fresh.find(hostDispatch) : !round && fresh.findLast(hostDispatch));
+    const reply = name && (!boardDispatch || dispatchPost) && fresh.findLast(m => lower(m.agent) === name && m.seq > (dispatchPost?.seq || 0));
+    const dispatchedAt = Math.max(Number(round?.createdAt) || 0, Number(dispatchPost?.ts) || 0);
+    const steppedSinceDispatch = lastStepAt > dispatchedAt;
+
+    let workState;
+    let settledWithoutBoardPost = false;
+    if (thread.archived || member?.killed || swarmState === "killed") workState = "result_available";
+    else if (!isSwarm) workState = ctx.queries.computeWorkState(thread);
+    else if (swarmState === "working") workState = "working";
+    else if (boardDispatch && !dispatchPost) workState = "waiting_host_dispatch";
+    else if (!round) workState = swarmState === "waiting" ? "result_available" : ctx.queries.computeWorkState(thread);
+    else if (swarmState === "waiting" && reply) workState = "result_available";
+    else if (swarmState === "waiting" && steppedSinceDispatch) {
+      // Back to waiting after working on this round but no board post: settle instead of waiting forever.
+      settledWithoutBoardPost = true;
+      workState = "result_available";
+    } else workState = "working";
+
+    const nativePulse = {
+      stepCount: transcript?.steps ?? (Number(lastItem?.ordinal) || 0),
+      lastActivityAt: lastActivityAt || null,
+      idleSeconds: lastActivityAt ? Math.max(0, Math.round((Date.now() - lastActivityAt) / 1000)) : null,
+      lastStepType: lastItem?.type || "",
+      lastTool: lastToolItem ? String(lastToolItem.title || lastToolItem.command || lastToolItem.filePath || "") : "",
+      swarmState: swarmState || "",
+      boardReplied: Boolean(reply),
+      settledWithoutBoardPost,
+    };
+
+    let report = {};
+    let summary = isSwarm && round ? "" : thread.summary || "";
+    const limit = reportLimit(base.role);
+    if (reply) {
+      summary = summarizeOutput(reply.text);
+      if (params.includeReport !== false && workState === "result_available") {
+        report = clipFinalReport({ finalReport: reply.text, itemId: `board:${reply.seq}` }, limit);
+      }
+    } else if (workState === "result_available") {
+      const item = lastAssistantItem(thread.id);
+      // A resident member's previous-round answer is not this round's report.
+      const current = item && (!isSwarm || !round || itemAt(item) >= dispatchedAt);
+      if (current) summary = summarizeOutput(item.text);
+      if (current && params.includeReport !== false) report = clipFinalReport({ finalReport: item.text, itemId: item.id }, limit);
+    }
+    return {
+      ...base, childThreadId: thread.id, threadId: thread.id, title: thread.title,
+      status: workState === "waiting_host_dispatch" ? "waiting_host_dispatch" : thread.status,
+      workState, summary, error: thread.lastError || null, usage: thread.usage || {},
+      effort: thread.effort, isolation: thread.isolation, queueCount: thread.queueCount || 0,
+      pendingRequests: [], updatedAt: thread.updatedAt, nativePulse, activeMode, ...report,
+    };
+  }
+
+  async function getNativeTaskStatus(key, params) {
+    let target = resolveNativeTarget(key);
+    let root = target?.ticket?.rootConversationId || target?.thread?.rootConversationId;
+    let workspace = target?.ticket?.repoRoot || target?.thread?.meta?.projectRoot || target?.thread?.workspace;
+    if (!target) {
+      const conversationId = key.replace(/^thr_native_/, "");
+      if (!HOST_UUID.test(conversationId)) return null;
+      root = ctx.scopePolicy.policyRoot({ conversationId });
+      if (!root || lower(root) === lower(conversationId)) return null;
+      workspace = ctx.db.getConversationPolicyRecord(root)?.workspace;
+    }
+    const timeoutMs = Math.max(0, Number(params.timeoutMs ?? 120000) || 0);
+    const deadline = Date.now() + timeoutMs;
+    let timer;
+    const timeout = params.wait && new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); });
+    try {
+      for (;;) {
+        if (!target?.ticket?.finishedStatus && (!params.wait || Date.now() < deadline)) {
+          const sync = refreshNativeRoot(root, workspace);
+          if (timeout) await Promise.race([sync, timeout]);
+          else await sync;
+        }
+        target = resolveNativeTarget(key) || target;
+        if (!target) return null;
+        const finished = target.ticket?.finishedStatus;
+        const status = finished ? (params.includeReport === false ? withoutReport(finished) : finished) : nativeTaskStatus(target, params);
+        if (!params.wait) return status;
+        if (status.workState === "result_available") return { ...status, waitTimedOut: false };
+        const left = deadline - Date.now();
+        if (left <= 0) return { ...status, waitTimedOut: true };
+        await delay(Math.min(NATIVE_WAIT_POLL_MS, left));
+      }
+    } finally { clearTimeout(timer); }
+  }
+
   async function getTaskStatus(params = {}) {
     const key = params.taskId || params.threadId || params.id;
     if (!key) throw new Error("getTaskStatus 需要提供 taskId 或 threadId");
@@ -770,6 +960,8 @@ export function createDispatchModule(ctx) {
         updatedAt: ctx.db.getRun(taskRun.id).updatedAt,
         activeMode: ctx.scopePolicy.getActiveModeSummary({ threadId: thread.id }) };
     }
+    const native = await getNativeTaskStatus(String(key), params);
+    if (native) return native;
     let thread = ctx.db.getThread(key);
     if (!thread) {
       throw new Error(`未找到任务或会话: ${key}`);
@@ -1034,7 +1226,7 @@ export function createDispatchModule(ctx) {
         interactionMode: resolved.interactionMode,
         prompt: initialMessage,
         inputIntent: "initial",
-        meta: { ...resolved.routing, ...(params.inheritHostMcp === true ? { inheritHostMcp: true } : {}), ...(worktreeMs !== null ? { worktreeMs } : {}), ...specSelection(params), ...readPathsSelection(params), orchestrationMode, ...(orchestrationMode === "relay" ? { executionIntent } : {}) },
+        meta: { ...resolved.routing, ...(params.inheritHostMcp === true ? { inheritHostMcp: true } : {}), ...(worktreeMs !== null ? { worktreeMs } : {}), ...worktreeRunMeta(worktreeInfo, repoRoot), ...specSelection(params), ...readPathsSelection(params), orchestrationMode, ...(orchestrationMode === "relay" ? { executionIntent } : {}) },
         cwd: execCwd,
       });
 

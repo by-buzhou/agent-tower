@@ -650,7 +650,8 @@ export const state = {
   boardMessages: [],
   collaborationEdges: [],
   boardSig: '', // 最近一次 api/events / Bootstrap 下发的看板签名；轮询回传，未变时后端省略看板大数组
-  worktrees: [],
+  worktrees: [], // 仅磁盘上尚未清理的活体工区分支（角标 / 看板右栏 / 闲置分身保护均只认它）
+  worktreeHistory: [], // v0.3.10「本对话做过的活」：已合入 / 已清理离开磁盘的工区快照，与活体严格分仓
   pendingRequests: new Map(),
   stats: {
     running: 0,
@@ -698,12 +699,16 @@ export const state = {
   membersInactiveLimit: 15, // 非活跃成员默认只渲染最近 15 位，其余折叠
   graphHideIdle: false,
 
-  // Worktree & Diff 状态
-  selectedWorktreeId: '',
-  selectedDiffFile: '',
-  diffMode: 'working_tree',
-  currentWorktreeDiff: null,
-  loadingDiff: false,
+  // 工区（Worktree）状态：单文件补丁按需展开（key = 工区 id + 换行 + 文件路径），跨页跳转定位卡片
+  worktreeFileDiffs: new Map(),
+  worktreeListSeq: 0,
+  worktreeFocusId: '',
+  worktreeFocusThreadId: '',
+  worktreeFocusPending: false,
+  worktreeFocusReady: false, // 跳转后的列表刷新已落地：仍未命中目标卡片即放弃定位
+  worktreeViewHtml: '', // 上次渲染的卡片流 HTML：内容未变时保留原节点，防止重绘吞掉点击
+  selectedDiffFile: '', // nav.js 独立浏览器文件定位沿用
+  currentWorktreeDiff: null, // nav.js 独立浏览器文件定位沿用（工区卡片流不再整体拉取补丁，恒为空）
 
   // Composer 状态
   composerPopoverOpen: false,
@@ -906,12 +911,20 @@ export function getScopedWorktrees() {
   const activeRoot = state.rootConversationId || state.activeConversationId || getHostConversationId();
   const scopedIds = new Set(getScopedThreads().map((t) => t.id));
   return state.worktrees.filter((w) => {
-    if (activeRoot && w.rootConversationId && w.rootConversationId.toLowerCase() !== activeRoot.toLowerCase()) return false;
+    if (activeRoot && w.rootConversationId) return w.rootConversationId.toLowerCase() === activeRoot.toLowerCase();
     if (w.threadId) {
       return scopedIds.has(w.threadId);
     }
     return !activeRoot || Boolean(w.rootConversationId && w.rootConversationId.toLowerCase() === activeRoot.toLowerCase());
   });
+}
+
+/** 「本对话做过的活」：与活体同一套根会话隔离（线程已归档时仍按根会话保留）。 */
+export function getScopedWorktreeHistory() {
+  const activeRoot = state.rootConversationId || state.activeConversationId || getHostConversationId();
+  if (!activeRoot) return [];
+  const key = activeRoot.toLowerCase();
+  return state.worktreeHistory.filter((h) => String(h.rootConversationId || '').toLowerCase() === key);
 }
 
 export function getScopedRequests() {

@@ -1234,5 +1234,59 @@ export function normalizeWorktree(raw, idx = 0) {
     deletions: Number(raw.deletions ?? 0),
     filesCount: Number(raw.filesCount ?? raw.changedFilesCount ?? (Array.isArray(raw.files) ? raw.files.length : 0)),
     updatedAt: Number(raw.updatedAt || Date.now()),
+    memberLabel: String(raw.memberLabel || ''),
+    liveStep: String(raw.liveStep || ''),
+    threadStatus: String(raw.threadStatus || ''),
+    threadCreatedAt: Number(raw.threadCreatedAt || 0),
+    threadUpdatedAt: Number(raw.threadUpdatedAt || 0),
+    integratedAt: Number(raw.integratedAt || 0),
+    // 事件增量合并时缺省不覆盖已拉到的文件列表
+    ...(Array.isArray(raw.files) ? { files: normalizeWorktreeFiles(raw.files) } : {}),
+  };
+}
+
+const WORKTREE_FILE_STATUS = { added: 'A', deleted: 'D', renamed: 'R', modified: 'M', copied: 'C' };
+
+/** 无补丁轻量文件统计：{ path, status(单字母), additions, deletions }。 */
+export function normalizeWorktreeFiles(list) {
+  return (Array.isArray(list) ? list : [])
+    .map((f) => {
+      const filePath = String(f?.path || f?.filePath || f?.file || '');
+      const raw = String(f?.status || 'modified').toLowerCase();
+      return {
+        path: filePath,
+        status: WORKTREE_FILE_STATUS[raw] || raw.slice(0, 1).toUpperCase() || 'M',
+        additions: Number(f?.additions) || 0,
+        deletions: Number(f?.deletions) || 0,
+      };
+    })
+    .filter((f) => f.path);
+}
+
+/** 「本对话做过的活」履历条目（后端 run.meta.worktree 冻结快照）。 */
+export function normalizeWorktreeHistory(raw, idx = 0) {
+  if (!raw || typeof raw !== 'object') return null;
+  const files = normalizeWorktreeFiles(raw.files);
+  return {
+    id: String(raw.id || raw.runId || `wt_hist_${idx}`),
+    threadId: String(raw.threadId || ''),
+    runId: String(raw.runId || ''),
+    rootConversationId: String(raw.rootConversationId || ''),
+    title: String(raw.title || raw.branch || ''),
+    memberLabel: String(raw.memberLabel || ''),
+    provider: String(raw.provider || ''),
+    model: String(raw.model || ''),
+    branch: String(raw.branch || ''),
+    repoRoot: normalizeProjectPath(raw.repoRoot || ''),
+    threadArchived: Boolean(raw.threadArchived),
+    outcome: String(raw.outcome || 'removed'),
+    strategy: String(raw.strategy || ''),
+    files,
+    additions: Number(raw.additions) || 0,
+    deletions: Number(raw.deletions) || 0,
+    filesCount: Number(raw.filesCount ?? files.length) || 0,
+    durationMs: Number(raw.durationMs) || 0,
+    completedAt: Number(raw.completedAt) || 0,
+    summary: String(raw.summary || ''),
   };
 }

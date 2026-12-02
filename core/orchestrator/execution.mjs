@@ -817,10 +817,11 @@ export function createExecutionModule(ctx) {
     // Ensure final assistant text is captured if driver returned non-streamed text
     const attemptKey = state?.transientRetryCount ? runId + '_retry_' + state.transientRetryCount : runId;
     const messageId = 'item_msg_' + attemptKey;
-    const hasAssistantItem = runItems.some(it => it.type === 'assistant_message' && it.text &&
-      (it.id === messageId || it.id.startsWith(messageId + '_') &&
-        (state?.transientRetryCount || !it.id.startsWith(messageId + '_retry_'))));
-    if (!hasAssistantItem && result.assistantText) {
+    const inAttempt = it => it.id === messageId || it.id.startsWith(messageId + '_') &&
+      (state?.transientRetryCount || !it.id.startsWith(messageId + '_retry_'));
+    const [lastMessage] = ctx.db.listTurnItems({ threadId, runId, view: "last_assistant", limit: 1, tail: true });
+    const lastSegment = lastMessage && inAttempt(lastMessage) ? lastMessage.text : "";
+    if (!lastSegment && result.assistantText) {
       ctx.db.upsertTurnItem({
         id: messageId,
         threadId,
@@ -834,7 +835,10 @@ export function createExecutionModule(ctx) {
 
     const completedAt = Date.now();
     const durationMs = Math.max(0, completedAt - startedAt);
-    const summary = summarizeOutput(result.assistantText || result.reviewText || "");
+    // Card summary prefers this attempt's last non-empty message segment (the final report), not an opening
+    // "waiting for…" transition; result.assistantText keeps the full concatenation.
+    const summary = summarizeOutput((result.reviewText && !result.assistantText ? result.reviewText : lastSegment) ||
+      result.assistantText || result.reviewText);
 
     const usagePatch = result.usage
       ? {
@@ -888,6 +892,7 @@ export function createExecutionModule(ctx) {
       error: result.error || null,
       meta: {
         ...latestMeta,
+        summary,
         ...(result.code ? { errorCode: result.code } : {}),
         ...(result.effectiveModel ? { effectiveModel: result.effectiveModel } : {}),
         timings: { ...(latestMeta.timings || {}), ...timings },

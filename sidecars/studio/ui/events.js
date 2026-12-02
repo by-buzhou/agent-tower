@@ -3,7 +3,7 @@
  * 保持原 bindGlobalEvents 的注册顺序不变（同一元素同类事件的监听先后即行为契约）。
  */
 import { deriveInteractionMode, normalizePermissionForProvider } from './permissions.js';
-import { BOARD_PAGE_SIZES, EMPTY_MEMBER_FALLBACK, applyThreadToComposerConfig, boardLimitFor, currentOrchestrationMode, getEffectiveConversationId, getEffectiveCwd, getScopedWorktrees, fallbackGroupPreset, isProjectEnabled, isStatusActive, preferredGroupPreset, state, storeBoardPageSize } from './state.js';
+import { BOARD_PAGE_SIZES, EMPTY_MEMBER_FALLBACK, applyThreadToComposerConfig, boardLimitFor, currentOrchestrationMode, getEffectiveConversationId, getEffectiveCwd, fallbackGroupPreset, isProjectEnabled, isStatusActive, preferredGroupPreset, state, storeBoardPageSize } from './state.js';
 import { resetBoardFollow, scheduleRender, scrollMainToBottom, updateJumpLatestButtonVisibility } from './render.js';
 import { copyPlainText, isEmbeddedHost, rpcCall, showToast } from './net.js';
 import { normalizeProvidersCatalog, normalizeThread, presetDispatchRoute, shortMemberName } from './normalize.js';
@@ -12,7 +12,7 @@ import { isComposerNativeHostTarget, populateLinkedSelectTrio, reconcileModelSel
 import { cancelCustomModelModal, confirmCustomModelModal, handleModelSelectChange } from './custom-model.js';
 import { UNBOUND_CONVERSATION_HINT, closeMemberDrawer, hydrateOrderRunItems, isConversationDispatchEnabled, loadBootstrap, resetForConversation } from './stream.js';
 import { applySystemUpdate, cancelSystemUpdate, checkSystemUpdates, dismissSystemUpdate, handleTwoStageCancel, respondToRequest, rollbackSystemUpdate, setProjectExternalSessionMode, toggleAutoCheckUpdates, toggleDefaultExternalSessionVisible } from './actions.js';
-import { handleCleanupWorktree, handleIntegrateWorktree, loadSelectedWorktreeDiff, refreshWorktreesList, selectWorktree } from './worktree-view.js';
+import { focusWorktreeCard, handleCleanupWorktree, refreshWorktreesList, toggleWorktreeFileDiff } from './worktree-view.js';
 import { applyCatalogFilter, applyExtLibState, cancelAddGlobalMember, cancelAddMember, cancelSpecCurationTicket, confirmAddGlobalMember, confirmAddMember, confirmSpecProposal, copyText, deleteCustomMember, deleteGlobalCustomMember, dismissSpecProposal, editGlobalRolePreset, ensureExtensionProvidersLoaded, editRolePreset, editingGlobalModeProfile, editingModeProfile, gotoProjectSpecsSection, gotoRolePreset, handleArchiveProjectSpecs, handleCleanRuntimeCache, handleInitProjectSpecs, handleResetRosterToGlobal, handleRestoreProjectSpecs, handleSyncPluginSpecTemplates, handleSyncRosterToGlobal, openProjectSpecInEditor, quickEnableTemplateProvider, refreshExtensionProviders, refreshRuntimeCacheStatus, reloadProjectSpecs, removeOrDisableExtension, revealSpecCurationPanel, saveSpecCurationLimits, setEditingModeProfile, setGlobalEditingModeProfile, setGlobalMemberDraftGroup, setGlobalMemberLabel, setGlobalModePreferred, setMemberDraftGroup, setMemberLabel, setModePreferred, setSettingsPane, setSpecCurationDetailOpen, startAddGlobalMember, startAddMember, submitSpecCurationTrigger, submitSpecProposalRevise, toggleCatalogProvider, toggleDefaultProjectEnabled, toggleDefaultSpecEnabled, toggleGlobalMemberDrawer, toggleGlobalModeMember, toggleGlobalModeStage, toggleGlobalPoolGroup, toggleMemberDrawer, toggleModeMember, toggleModeStage, togglePoolGroup, toggleProjectEnabled, toggleProjectSpec, toggleProjectSpecEnabled, toggleSpecCurationAuto, toggleSpecCurationTriggerBar, toggleSpecProposalRevise, updateGlobalMemberDraftField, updateMemberDraftField, updateSpecCurationDraft } from './config-view.js';
 import { openFileInHostOrInspector, setActiveView } from './nav.js';
 import { handleArchiveIdleMembers, handleDeleteThread, jumpToNativeHostConversation, openMemberDrawer } from './members-view.js';
@@ -454,14 +454,14 @@ export function bindGlobalEvents() {
     scheduleRender();
   });
 
-  // 看板宽屏右侧实时状态边栏：成员 / 审批复用 data-open-member；Worktree 快照直达变更视图；阵容直达配置页
+  // 看板宽屏右侧实时状态边栏：成员 / 审批复用 data-open-member；Worktree 快照直达工区页并定位卡片；阵容直达配置页
   document.getElementById('board-side-rail')?.addEventListener('click', (e) => {
     const member = e.target.closest('[data-open-member]');
     if (member) { openMemberDrawer(member.dataset.openMember); return; }
     const wt = e.target.closest('[data-rail-worktree]');
     if (wt) {
+      focusWorktreeCard(wt.dataset.railWorktree);
       setActiveView('diff');
-      void selectWorktree(wt.dataset.railWorktree);
       return;
     }
     const roster = e.target.closest('[data-rail-goto-roster]');
@@ -487,6 +487,13 @@ export function bindGlobalEvents() {
     if (delBtn) {
       e.stopPropagation();
       void handleDeleteThread(delBtn.dataset.delThread, `del:${delBtn.dataset.delThread}`);
+      return;
+    }
+    const branchTag = e.target.closest('[data-goto-worktree]');
+    if (branchTag) {
+      e.stopPropagation();
+      focusWorktreeCard('', branchTag.dataset.gotoWorktree);
+      setActiveView('diff');
       return;
     }
     const focusBtn = e.target.closest('[data-focus-composer]');
@@ -568,31 +575,17 @@ export function bindGlobalEvents() {
     }
   });
 
-  // 9. 变更 (Diff) 视图事件
-  document.getElementById('wt-select-dropdown')?.addEventListener('change', (e) => {
-    void selectWorktree(e.target.value);
-  });
+  // 9. 工区（Worktree）卡片流：单一委托处理打开文件 / 单文件补丁 / 丢弃清理 / 查看成员
   document.getElementById('btn-refresh-worktrees')?.addEventListener('click', () => void refreshWorktreesList());
-  document.getElementById('wt-diff-mode-select')?.addEventListener('change', (e) => {
-    state.diffMode = e.target.value;
-    void loadSelectedWorktreeDiff();
-  });
-  document.getElementById('btn-wt-apply')?.addEventListener('click', () => void handleIntegrateWorktree('apply_unstaged'));
-  document.getElementById('btn-wt-squash')?.addEventListener('click', () => void handleIntegrateWorktree('squash'));
-  document.getElementById('btn-wt-cleanup')?.addEventListener('click', () => void handleCleanupWorktree());
-  document.getElementById('btn-wt-review')?.addEventListener('click', () => {
-    const wt = getScopedWorktrees().find((w) => w.id === state.selectedWorktreeId);
-    if (wt) triggerAstraCodeReview(wt.path || wt.cwd, `Worktree ${wt.branch}`, wt.threadId || '');
-  });
-  document.getElementById('wt-changed-files')?.addEventListener('click', (e) => {
-    const pill = e.target.closest('[data-diff-file]');
-    if (!pill) return;
-    state.selectedDiffFile = pill.dataset.diffFile;
-    scheduleRender();
-  });
   document.getElementById('wt-diff-viewer')?.addEventListener('click', (e) => {
     const fileBtn = e.target.closest('[data-open-file]');
-    if (fileBtn) openFileInHostOrInspector(fileBtn.dataset.openFile, fileBtn.dataset.baseDir);
+    if (fileBtn) { openFileInHostOrInspector(fileBtn.dataset.openFile, fileBtn.dataset.baseDir); return; }
+    const diffBtn = e.target.closest('[data-wt-diff-toggle]');
+    if (diffBtn) { void toggleWorktreeFileDiff(diffBtn.dataset.wtDiffToggle, diffBtn.dataset.wtDiffFile); return; }
+    const cleanBtn = e.target.closest('[data-wt-cleanup]');
+    if (cleanBtn) { void handleCleanupWorktree(cleanBtn.dataset.wtCleanup); return; }
+    const member = e.target.closest('[data-open-member]');
+    if (member) openMemberDrawer(member.dataset.openMember);
   });
 
   // 10. 配置 (扩展中心 & 角色预设) 视图事件

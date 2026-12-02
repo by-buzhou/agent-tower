@@ -56,8 +56,10 @@ test("v0.1.1 宽屏双形态：@media 1024 / 1120 / 1280 布局规则齐备，�
   const w1024 = mediaBlock("(min-width: 1024px)");
   assert.match(w1024, /--col: min\(1180px, calc\(100vw - 48px\)\);/);
   assert.match(w1024, /\.hdr-chip-btn\.mode-pill::after \{\s*content: attr\(data-long-label\);/, "宽屏胶囊经 ::after 显示完整模式名（textContent 契约不变）");
-  assert.match(w1024, /\.diff-view-shell \{[^}]*grid-template-columns: 260px minmax\(0, 1fr\);/);
-  assert.match(w1024, /\.wt-changed-files \{[^}]*position: sticky;/);
+  // v0.3.10 工区卡片流宽窄同构单列：宽屏不再拆左侧文件树 + 右侧 Diff 双栏
+  assert.doesNotMatch(w1024, /\.diff-view-shell|\.wt-changed-files/);
+  assert.match(ruleBody(".wt-diff-viewer"), /display: flex;[^}]*flex-direction: column;[^}]*min-width: 0;/);
+  assert.match(ruleBody(".wt-file-pill"), /min-width: 0;[^}]*max-width: 100%;/);
   assert.match(w1024, /\.members-roster-list \{[^}]*grid-template-columns: repeat\(auto-fill, minmax\(320px, 1fr\)\);/);
   assert.match(w1024, /#settings-pane-general \{[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
   assert.match(w1024, /#settings-pane-general > \.plugin-spec-template-section,\s*#settings-pane-general > \.set-about \{\s*grid-column: 1 \/ -1;/);
@@ -221,6 +223,25 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
       reviewer: { stageEnabled: false, enabledKeys: ["reviewer"], preferredKey: "reviewer" },
     },
   };
+  // v0.3.10 工区卡片流：2 个活体（运行中 / 已停笔残留）+ 2 条履历（长路径、长结论），补丁仅按需单文件拉取
+  const longPath = `sidecars/studio/ui/${"deeply-nested-folder/".repeat(4)}worktree-view-with-a-very-long-name.js`;
+  const lightFiles = [{ path: longPath, status: "modified", additions: 12, deletions: 3 }, { path: "core/orchestrator/worktrees.mjs", status: "added", additions: 40, deletions: 0 }];
+  const worktreeFixture = {
+    worktrees: [
+      { id: "wt-run", worktreePath: "F:/repo/.agent-tower/worktrees/wt-run", repoRoot: "F:/repo", branch: `tower/${"long-branch-".repeat(6)}run`, threadId: "w1",
+        rootConversationId: "root", threadTitle: "布局验收" + "超长标题".repeat(12), memberLabel: "Claude 执行", liveStep: `$ node scripts/test.mjs ${"v011 ".repeat(14)}`, files: lightFiles, filesCount: 34, dirty: true },
+      { id: "wt-idle", worktreePath: "F:/repo/.agent-tower/worktrees/wt-idle", repoRoot: "F:/repo", branch: "tower/idle", threadId: "done-0",
+        rootConversationId: "root", threadTitle: "已停笔残留", files: lightFiles.slice(1), dirty: true },
+    ],
+    history: [
+      { id: "wt-h1", threadId: "done-1", runId: "r-h1", rootConversationId: "root", title: "已合入的活", memberLabel: "done-1", branch: "tower/h1", repoRoot: "F:/repo",
+        outcome: "integrated", strategy: "apply_unstaged", files: lightFiles, filesCount: 2, additions: 52, deletions: 3, durationMs: 95000, completedAt: now - 1000,
+        summary: "完成工区卡片流改造，" + "结论正文".repeat(60) },
+      { id: "wt-h2", threadId: "gone", runId: "r-h2", rootConversationId: "root", title: "丢弃的活", memberLabel: "已归档分身", branch: "tower/h2", repoRoot: "F:/repo",
+        threadArchived: true, outcome: "cleaned", files: [], durationMs: 1000, completedAt: now - 5000, summary: "" },
+    ],
+  };
+  let worktreeDiffCalls = 0;
   const server = http.createServer(async (req, res) => {
     const route = studioRequestPath(req.url);
     if (route === "/blank") { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end("<!doctype html><body style=\"margin:0\"></body>"); return; }
@@ -232,7 +253,17 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
         systemUpdate: { state: "downloading", installOrigin: "zip", autoUpdateSupported: true, cancellable: true,
           progress: { percent: 42, downloadedBytes: 4200, totalBytes: 10000 } },
         conversationPolicy: { rootConversationId: "root", orchestrationMode: "relay", source: "explicit", policyRevision: 1 } };
-      else for await (const chunk of req) void chunk;
+      else {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        const method = (() => { try { return JSON.parse(body).method; } catch { return ""; } })();
+        if (method === "listWorktrees") data = { ok: true, result: worktreeFixture };
+        else if (method === "getWorktreeDiff") {
+          worktreeDiffCalls++;
+          data = { ok: true, result: { files: [{ path: longPath, status: "modified", additions: 1, deletions: 1,
+            diff: `diff --git a/${longPath} b/${longPath}\n@@ -1 +1 @@\n-old\n+${"x".repeat(400)}\n` }] } };
+        }
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(data));
       return;
@@ -284,10 +315,32 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
         await clickWhen(id, "#btn-close-member-drawer");
       };
 
-      /* 380x820：紧凑单列，看板 / 配置（传话筒 + 复杂阵容）/ 全局与扩展 / 模式浮层 全部零横向溢出 */
+      // 工区页：进页只拉轻量列表不拉补丁；仅非运行态残留卡可丢弃；履历文件回退主仓打开；点 ▸Diff 才按需加载单文件补丁
+      const checkWorktrees = async id => {
+        const before = worktreeDiffCalls;
+        await clickWhen(id, "[role=tab][data-view=diff]");
+        await until(() => inFrame(id, "return d.querySelectorAll('#wt-diff-viewer [data-wt-card]').length === 4;"), `${id} 工区卡片流`);
+        const cards = await inFrame(id, `return { live: d.querySelectorAll('[data-wt-section=live] [data-wt-card]').length,
+          history: d.querySelectorAll('[data-wt-section=history] [data-wt-card]').length,
+          cleanup: [...d.querySelectorAll('[data-wt-cleanup]')].map((b) => b.dataset.wtCleanup), patches: d.querySelectorAll('.wt-diff-body').length,
+          columns: new Set([...d.querySelectorAll('[data-wt-card]')].map((c) => Math.round(c.getBoundingClientRect().left))).size,
+          badge: d.querySelector('#tab-badge-diff').textContent, tab: d.querySelector('[role=tab][data-view=diff] span').textContent,
+          historyBase: d.querySelector('[data-wt-section=history] [data-open-file]').dataset.baseDir };`);
+        assert.deepEqual(cards, { live: 2, history: 2, cleanup: ["wt-idle"], patches: 0, columns: 1, badge: "2", tab: "工区", historyBase: "F:/repo" }, `${id} 工区卡片流`);
+        assert.equal(worktreeDiffCalls, before, "进页不自动拉取补丁");
+        assert.deepEqual(await overflow(id), { doc: 0, main: 0, header: 0 }, `${id} 工区页横向溢出`);
+        await clickWhen(id, "[data-wt-diff-toggle]");
+        await until(() => inFrame(id, "return !!d.querySelector('.wt-diff-body .diff-table');"), `${id} 单文件补丁`);
+        assert.equal(worktreeDiffCalls, before + 1);
+        assert.deepEqual(await overflow(id), { doc: 0, main: 0, header: 0 }, `${id} 展开补丁后横向溢出`);
+        await clickWhen(id, "[role=tab][data-view=board]");
+      };
+
+      /* 380x820：紧凑单列，看板 / 工区 / 配置（传话筒 + 复杂阵容）/ 全局与扩展 / 模式浮层 全部零横向溢出 */
       await frame("narrow", 380, 820);
       await booted("narrow");
       await checkDrawer("narrow");
+      await checkWorktrees("narrow");
       const narrowSteps = [
         ["board", ""],
         ["roles-relay", "d.querySelector('[role=tab][data-view=settings]').click();"],
@@ -337,6 +390,7 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
       assert.ok(["w1", "w2", "host"].every((id) => wideBoard.members.includes(id)), "边栏列出活跃 / 排队成员并复用 data-open-member");
       assert.deepEqual(await overflow("wide"), { doc: 0, main: 0, header: 0 }, "1440px 看板横向溢出");
       await checkDrawer("wide");
+      await checkWorktrees("wide");
       await clickWhen("wide", "[role=tab][data-view=global]");
       await clickWhen("wide", "[data-settings-pane=general]");
       await checkProgress("wide");

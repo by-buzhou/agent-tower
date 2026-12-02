@@ -3,11 +3,11 @@ import { classifyEngineError } from './engines/proc-utils.mjs';
 const activity = new Set([
   'assistant_delta', 'message_delta', 'reasoning_delta', 'tool_call', 'tool_result',
   'command_output_delta', 'file_change', 'todo_list', 'session_bound', 'title_updated', 'usage_update', 'usage_updated', 'status_change',
-  'heartbeat',
+  'heartbeat', 'background_work',
 ]);
 // Substantive progress that clears a soft `suspected_stall` warning (automatic recovery loop).
 const recoveryEvents = new Set([
-  'reasoning_delta', 'message_delta', 'assistant_delta', 'tool_call', 'tool_result', 'heartbeat', 'usage_updated', 'usage_update',
+  'reasoning_delta', 'message_delta', 'assistant_delta', 'tool_call', 'tool_result', 'heartbeat', 'usage_updated', 'usage_update', 'background_work',
 ]);
 const toolStartStatuses = new Set(['in_progress', 'inprogress', 'running', 'pending', 'started']);
 const toolEndStatuses = new Set([
@@ -43,7 +43,8 @@ export function createWatchdog({
   }
 
   function limitsFor(state) {
-    if (state.inFlightTools.size) {
+    // Background sub-agents / a pending ScheduleWakeup are long-running work too, not model silence.
+    if (state.inFlightTools.size || state.backgroundWorkCount > 0 || state.waitingOnWakeup) {
       return { soft: Math.max(softStallMs, toolSoftStallMs), hard: Math.max(hardStallMs, toolHardStallMs), tools: true };
     }
     if (wideReasoningProviders.includes(state.provider)) {
@@ -75,7 +76,7 @@ export function createWatchdog({
     const state = {
       runId, threadId, provider: String(provider || ''), startedAt, lastEventAt: startedAt, phase: 'starting', managed,
       hasSideEffects: false, transientRetryCount, consecutiveFailureCount: 0,
-      lastFailureFingerprint: '', items: new Map(), inFlightTools: new Set(), warned: false, terminated: false,
+      lastFailureFingerprint: '', items: new Map(), inFlightTools: new Set(), backgroundWorkCount: 0, waitingOnWakeup: false, warned: false, terminated: false,
     };
     runs.set(runId, state);
     if (!timer) {
@@ -112,6 +113,10 @@ export function createWatchdog({
       if (state.phase === 'starting') state.phase = 'running';
     }
     trackInFlightTool(state, event);
+    if (event.type === 'background_work') {
+      state.backgroundWorkCount = Math.max(0, Number(event.activeCount) || 0);
+      state.waitingOnWakeup = event.waitingOnWakeup === true;
+    }
     if (state.warned && recoveryEvents.has(event.type)) {
       state.warned = false;
       try { onStallRecovered(state, { runId, threadId: state.threadId, eventType: event.type }); } catch {}
@@ -182,7 +187,7 @@ export function createWatchdog({
   const inspect = runId => {
     const state = runs.get(runId);
     return state && { warned: state.warned, terminated: state.terminated, phase: state.phase,
-      inFlightTools: [...state.inFlightTools], limits: limitsFor(state) };
+      inFlightTools: [...state.inFlightTools], backgroundWorkCount: state.backgroundWorkCount, limits: limitsFor(state) };
   };
 
   return { start, stop, phase, observe, retryDelay, inspect, close() {

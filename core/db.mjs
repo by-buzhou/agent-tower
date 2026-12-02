@@ -1028,7 +1028,10 @@ export function openOrchestratorDb(dbPath) {
     statuses,
     parentThreadId,
     rootConversationId,
+    handoffId,
     includeSubagents = true,
+    worktreeBindings = false,
+    boundPath,
     includeArchived = false,
     includeItems = false,
     includeQueue = true,
@@ -1040,6 +1043,16 @@ export function openOrchestratorDb(dbPath) {
 
     if (!includeArchived) {
       clauses.push(`archived_at IS NULL`);
+    }
+    if (handoffId) {
+      clauses.push("json_extract(meta_json, '$.handoffId') = ?");
+      params.push(String(handoffId));
+    }
+    if (worktreeBindings) clauses.push("(worktree_path <> '' OR worktree_id <> '')");
+    if (boundPath) {
+      const key = normalizeWorkspaceKey(boundPath);
+      clauses.push("(workspace_path_key(worktree_path) = ? OR instr(workspace_path_key(worktree_path), ?) = 1 OR workspace_path_key(cwd) = ? OR instr(workspace_path_key(cwd), ?) = 1)");
+      params.push(key, key + "/", key, key + "/");
     }
     if (rootConversationId) {
       clauses.push(`root_conversation_id = ? COLLATE NOCASE`);
@@ -1203,7 +1216,7 @@ export function openOrchestratorDb(dbPath) {
     return rowToRun(stmtGetRun.get(String(id)));
   }
 
-  function listRuns({ rootConversationId, threadId, statuses, taskId, limit = 200, tail = false } = {}) {
+  function listRuns({ rootConversationId, threadId, statuses, taskId, worktreeOnly = false, fromOrdinal, limit = 200, tail = false } = {}) {
     const clauses = [];
     const params = [];
     if (rootConversationId) {
@@ -1217,6 +1230,11 @@ export function openOrchestratorDb(dbPath) {
     if (taskId) {
       clauses.push("json_extract(meta_json, '$.taskId') = ?");
       params.push(String(taskId));
+    }
+    if (worktreeOnly) clauses.push("json_type(meta_json, '$.worktree') = 'object'");
+    if (fromOrdinal !== undefined) {
+      clauses.push("ordinal >= ?");
+      params.push(fromOrdinal);
     }
     if (Array.isArray(statuses) && statuses.length > 0) {
       clauses.push(`status IN (${statuses.map(() => `?`).join(", ")})`);
@@ -1511,7 +1529,8 @@ export function openOrchestratorDb(dbPath) {
       clauses.push(`ordinal > ?`);
       params.push(Number(afterOrdinal));
     }
-    if (view === "last_assistant") clauses.push("type = 'assistant_message' AND length(trim(text)) > 0");
+    if (view === "last_assistant") clauses.push("type = 'assistant_message' AND length(trim(text, char(9,10,11,12,13,32,160,12288))) > 0");
+    if (view === "worktree_step") clauses.push("type IN ('tool_call', 'dynamic_tool', 'command_execution', 'file_change') AND (title <> '' OR command <> '' OR file_path <> '')");
     if (view === "messages") {
       clauses.push(`type IN ('user_message', 'assistant_message', 'proposed_plan', 'error', 'subagent')`);
     }

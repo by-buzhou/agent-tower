@@ -206,7 +206,7 @@ test("告警忽略闭环：乐观隐藏 + 迟到快照过滤 + 徽标联动 + �
   assert.match(apply, /const isRunFinish = type === 'run_completed'/);
 });
 
-test("派发闸门直出回滚草稿、Worktree 合入二次确认与 Diff 防乱序", () => {
+test("派发闸门直出回滚草稿、工区丢弃清理二次确认与单文件 Diff 防乱序", () => {
   const composer = fnSource("handleComposerSubmit");
   assert.match(composer, /res\?\.bypassed\) \{\s*restoreDraft\(\);/);
   assert.match(composer, /sendRes\?\.bypassed\) \{\s*rollback\(\);\s*restoreDraft\(\);/);
@@ -214,12 +214,16 @@ test("派发闸门直出回滚草稿、Worktree 合入二次确认与 Diff 防�
   assert.equal((dispatch.match(/\?\.bypassed\) \{\s*showDispatchBypassedToast/g) || []).length, 3, "批量 / 顶层会话 / 子任务三条派发路径都需处理 bypassed");
   assert.match(fnSource("submitCouncilSummon"), /res\?\.bypassed/);
 
-  const integrate = fnSource("handleIntegrateWorktree");
-  assert.match(integrate, /if \(!armOrConfirm\(worktreeIntegrateConfirmKey\(wt, strategy\)/);
-  assert.match(integrate, /cleanupError/);
-  const diff = fnSource("loadSelectedWorktreeDiff");
+  // v0.3.10 工区真减法：页面不再提供合入按钮，仅非运行态残留分支可二次确认丢弃清理
+  const cleanup = fnSource("handleCleanupWorktree");
+  assert.match(cleanup, /if \(!armOrConfirm\(cleanupConfirmKey\(wt\)/);
+  assert.doesNotMatch(js, /function handleIntegrateWorktree\(/);
+  const diff = fnSource("toggleWorktreeFileDiff");
   assert.match(diff, /const seq = \+\+state\.worktreeDiffSeq/);
-  assert.match(diff, /if \(seq !== state\.worktreeDiffSeq/);
+  assert.match(diff, /state\.worktreeFileDiffs\.get\(key\)\?\.seq !== seq/);
+  assert.match(diff, /filePath,\s*includePatch: true/);
+  assert.doesNotMatch(fnSource("refreshWorktreesList"), /getWorktreeDiff/, "进页与刷新绝不自动拉取补丁正文");
   const apply = fnSource("applySingleEvent");
   assert.match(apply, /removeLocalWorktreeByPath\(cleanedPath\)/);
+  assert.match(apply, /data\.worktreePaths/, "运行缓存批量清理事件按 worktreePaths 逐条移除");
 });

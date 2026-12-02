@@ -10,6 +10,7 @@ import {
   getWorktreeDiff as gitGetWorktreeDiff,
   inspectWorktreeSafety,
   integrateWorktree as gitIntegrateWorktree,
+  lightDiffFiles,
   listWorktrees as gitListWorktrees,
   pruneStaleWorktrees,
   runGit,
@@ -18,9 +19,44 @@ import {
   normalizeProjectPath,
   projectPathKey,
   isTempTestPath,
+  isTestRunPath,
   deriveProjectName,
   isThreadBusyStatus,
+  deriveCleanMemberName,
 } from "./helpers.mjs";
+
+const HISTORY_LIMIT = 20;
+const SETTLED_OUTCOMES = new Set(["integrated", "no_changes"]);
+// Transitional openers ("我会先核对…", "Let me…") that precede the real conclusion in a final reply.
+const OPENER_RE = /^(?:我(?:会|将|先|来|需要|准备|这就)|先(?:核对|梳理|看|读|检查|只读)|只读梳理|让我|首先|好的|收到|明白|OK\b|I(?:'ll| will| am going)|Let me)/i;
+
+// Later snapshots win, except that a plain cleanup never erases an earlier integration result.
+function mergeWorktreeSnapshot(prev, patch = {}) {
+  const clean = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined && v !== null && v !== ""));
+  if (!prev) return clean;
+  const next = { ...prev, ...clean };
+  if (SETTLED_OUTCOMES.has(prev.outcome) && !SETTLED_OUTCOMES.has(clean.outcome)) {
+    next.outcome = prev.outcome;
+    if (prev.strategy) next.strategy = prev.strategy;
+    if (prev.integratedAt) next.integratedAt = prev.integratedAt;
+  }
+  return next;
+}
+
+/** Plain-text completion summary (<= max chars) that skips a leading "I'll first check..." style opener. */
+export function extractCompletionSummary(text, max = 200) {
+  const body = String(text || "").replace(/\r\n?/g, "\n").replace(/```[\s\S]*?(?:```|$)/g, "\n");
+  const paras = body.split(/\n\s*\n/).map(p => p.split("\n")
+    .map(line => line.replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/\*\*|__|~~|`/g, "").trim())
+    .filter(Boolean).join(" ").replace(/\s+/g, " ").trim()).filter(Boolean);
+  if (!paras.length) return "";
+  let pick = paras[0];
+  if (paras.length > 1 && OPENER_RE.test(paras[0])) {
+    pick = [...paras].reverse().find(p => !OPENER_RE.test(p) && p.length >= 6) || paras.at(-1);
+  }
+  return pick.length > max ? `${pick.slice(0, max - 1)}…` : pick;
+}
 
 export function createWorktreesModule(ctx) {
   async function resolveWorktreeTargetPath(params = {}) {
@@ -45,6 +81,98 @@ export function createWorktreesModule(ctx) {
     return ctx.scopePolicy.executionRoot(params);
   }
 
+  const memberLabelOf = t => String(t?.memberName || t?.meta?.memberName || t?.meta?.presetLabel || (t ? deriveCleanMemberName(t) : "") || "");
+  const snapshotKey = snap => String(snap?.id || "") || projectPathKey(snap?.worktreePath || "");
+
+  // Most recent non-chat tool / command / file step of a thread's in-flight run, for the "实时进展" line.
+  function liveStepOf(thread) {
+    const runId = ctx.activeRunByThread.get(thread.id) || thread.activeRunId;
+    if (!runId || !(ctx.activeRunByThread.has(thread.id) || isThreadBusyStatus(thread.status))) return "";
+    const [item] = ctx.db.listTurnItems({ threadId: thread.id, runId, view: "worktree_step", limit: 1, tail: true });
+    if (!item) return "";
+    const text = item.command ? `$ ${item.command}` : [item.title, item.filePath].filter(Boolean).join(" ");
+    const line = text.replace(/\s+/g, " ").trim();
+    return line.length > 80 ? `${line.slice(0, 79)}…` : line;
+  }
+
+  // Follow-up runs without a snapshot must not hide an earlier integration.
+  function threadWorktreeSnapshot(thread, pathKey) {
+    let snapshot = null;
+    const runs = ctx.db.listRuns({ threadId: thread.id, worktreeOnly: true, limit: -1 });
+    for (const run of runs) {
+      const snap = run.meta?.worktree;
+      if (snap && (projectPathKey(snap.worktreePath || "") === pathKey || (snap.id && snap.id === thread.worktreeId))) {
+        snapshot = mergeWorktreeSnapshot(snapshot, snap);
+      }
+    }
+    return snapshot;
+  }
+
+  async function lightWorktreeFiles(worktreePath) {
+    try {
+      const diff = await gitGetWorktreeDiff({ worktreePath, includePatch: false });
+      return { files: lightDiffFiles(diff.files), additions: diff.additions, deletions: diff.deletions, filesCount: diff.changedFilesCount };
+    } catch {
+      return { files: [] };
+    }
+  }
+
+  // "本对话做过的活": worktree snapshots of this conversation's threads (archived included) whose directory is gone.
+  function listWorktreeHistory(rootConvId, liveWorktrees, params, wsKey) {
+    const liveKeys = new Set(liveWorktrees.flatMap(w => [w.id, projectPathKey(w.worktreePath || w.path || "")]).filter(Boolean));
+    const byKey = new Map();
+    const groups = new Map();
+    for (const run of ctx.db.listRuns({ rootConversationId: rootConvId, worktreeOnly: true, limit: Number.MAX_SAFE_INTEGER })) {
+      const snap = run.meta?.worktree;
+      if (!snap?.worktreePath && !snap?.id) continue;
+      const key = snapshotKey(snap);
+      const groupKey = JSON.stringify([run.threadId, key]);
+      const group = groups.get(groupKey) || { key, snapshot: null, firstOrdinal: run.ordinal };
+      group.snapshot = mergeWorktreeSnapshot(group.snapshot, snap);
+      group.run = run;
+      groups.set(groupKey, group);
+    }
+    for (const { key, snapshot, run, firstOrdinal } of groups.values()) {
+      const pathKey = projectPathKey(snapshot.worktreePath || "");
+      if (liveKeys.has(key) || (pathKey && liveKeys.has(pathKey))) continue;
+      if (wsKey && wsKey !== projectPathKey(snapshot.repoRoot)) continue;
+      if (isTestRunPath(snapshot.repoRoot) || isTestRunPath(snapshot.worktreePath)) continue;
+      if (!params.includeTemp && (isTempTestPath(snapshot.repoRoot) || isTempTestPath(snapshot.worktreePath))) continue;
+      const thread = ctx.db.getThread(run.threadId, { includeQueue: false });
+      if (!thread || (thread.rootConversationId && thread.rootConversationId.toLowerCase() !== rootConvId.toLowerCase())) continue;
+      const span = run.ordinal === firstOrdinal ? [run] : ctx.db.listRuns({
+        threadId: run.threadId, rootConversationId: rootConvId, fromOrdinal: firstOrdinal, limit: run.ordinal - firstOrdinal + 1,
+      }).filter(r => r.ordinal <= run.ordinal);
+      const reply = [...span].reverse().find(r => String(r.assistantText || "").trim())?.assistantText || thread.summary || "";
+      const completedAt = Number(snapshot.cleanedAt || snapshot.integratedAt || run.completedAt || run.updatedAt || thread.updatedAt) || 0;
+      const entry = {
+        id: key,
+        threadId: thread.id,
+        runId: run.id,
+        rootConversationId: rootConvId,
+        title: thread.title || run.meta?.title || snapshot.branch || "",
+        memberLabel: memberLabelOf(thread),
+        provider: run.provider || thread.provider || "",
+        model: run.model || thread.model || "",
+        branch: snapshot.branch || "",
+        repoRoot: snapshot.repoRoot || thread.projectRoot || "",
+        threadArchived: Boolean(thread.archived),
+        outcome: snapshot.outcome || "removed",
+        strategy: snapshot.strategy || "",
+        files: Array.isArray(snapshot.files) ? snapshot.files : [],
+        additions: Number(snapshot.additions) || 0,
+        deletions: Number(snapshot.deletions) || 0,
+        filesCount: Number(snapshot.filesCount ?? snapshot.files?.length) || 0,
+        durationMs: span.reduce((sum, r) => sum + (Number(r.durationMs) || 0), 0),
+        completedAt,
+        summary: extractCompletionSummary(reply),
+      };
+      const prev = byKey.get(key);
+      if (!prev || prev.completedAt < entry.completedAt) byKey.set(key, entry);
+    }
+    return [...byKey.values()].sort((a, b) => b.completedAt - a.completedAt).slice(0, HISTORY_LIMIT);
+  }
+
   async function listWorktrees(params = {}) {
     ctx.scopePolicy.explicitExecutionRoot(params);
     const rawConvId = String(params.conversationId || "").trim();
@@ -55,11 +183,18 @@ export function createWorktreesModule(ctx) {
           allowInfer: false,
         })
       : "";
+    // A conversation that does not map to a root never falls back to scanning every repository.
+    if (rawConvId && !rootConvId) return { worktrees: [], history: [] };
 
     // Enrich worktrees with bound thread metadata & projectRoot if any
-    const rawThreads = ctx.db.listThreads({ includeSubagents: true, limit: 500 });
+    const rawThreads = ctx.db.listThreads({ rootConversationId: rootConvId, worktreeBindings: true, includeArchived: true, includeQueue: false, limit: 1000 });
     const enrichedThreads = await ctx.queries.enrichThreadsWithProjects(rawThreads, params.workspace || params.cwd || "");
     const scopedThreads = rootConvId ? ctx.queries.filterThreadsByConversation(enrichedThreads, rootConvId) : enrichedThreads;
+    const wsKey = params.workspace ? projectPathKey(await ctx.queries.resolveRepoRootCached(params.workspace)) : "";
+    const withHistory = worktrees => ({
+      worktrees,
+      history: rootConvId && params.includeHistory !== false ? listWorktreeHistory(rootConvId, worktrees, params, wsKey) : [],
+    });
 
     let rawList = [];
     if (rootConvId) {
@@ -76,7 +211,7 @@ export function createWorktreesModule(ctx) {
       if (params.workspace) addCandidateRoot(params.workspace);
       if (params.cwd) addCandidateRoot(params.cwd);
       if (repoRootsMap.size === 0) {
-        return { worktrees: [] };
+        return withHistory([]);
       }
 
       const seenWtKeys = new Set();
@@ -101,13 +236,13 @@ export function createWorktreesModule(ctx) {
       });
     }
 
-    const wsKey = params.workspace ? projectPathKey(await ctx.queries.resolveRepoRootCached(params.workspace)) : "";
     const scopedThreadIds = new Set(scopedThreads.map((t) => t.id));
     const scopedWorktreeIds = new Set(scopedThreads.map((t) => t.worktreeId).filter(Boolean));
     const scopedWorktreePaths = new Set(
       scopedThreads.map((t) => (t.worktreePath ? projectPathKey(t.worktreePath) : "")).filter(Boolean)
     );
 
+    const boundThreads = new Map();
     const worktrees = rawList
       .map((wt) => {
         const boundThread = scopedThreads.find(
@@ -115,12 +250,14 @@ export function createWorktreesModule(ctx) {
             t.worktreeId === wt.id ||
             (t.worktreePath && projectPathKey(t.worktreePath) === projectPathKey(wt.worktreePath))
         );
+        if (boundThread) boundThreads.set(wt.id, boundThread);
         const normRepoRoot = normalizeProjectPath(wt.repoRoot || boundThread?.projectRoot || "");
         return {
           ...wt,
           repoRoot: normRepoRoot || wt.repoRoot,
           projectRoot: boundThread?.projectRoot || normRepoRoot || "",
           projectName: boundThread?.projectName || deriveProjectName(normRepoRoot),
+          ...(rootConvId ? { rootConversationId: rootConvId } : {}),
           threadId: boundThread?.id || null,
           threadTitle: boundThread?.title || null,
           threadStatus: boundThread?.status || null,
@@ -129,6 +266,7 @@ export function createWorktreesModule(ctx) {
         };
       })
       .filter((wt) => {
+        if (isTestRunPath(wt.repoRoot) || isTestRunPath(wt.worktreePath)) return false;
         if (!params.includeTemp && (isTempTestPath(wt.repoRoot) || isTempTestPath(wt.worktreePath))) {
           return false;
         }
@@ -146,7 +284,23 @@ export function createWorktreesModule(ctx) {
         return true;
       });
 
-    return { worktrees };
+    await Promise.all(worktrees.map(async (wt) => {
+      const thread = boundThreads.get(wt.id);
+      if (thread) {
+        const snapshot = threadWorktreeSnapshot(thread, projectPathKey(wt.worktreePath || ""));
+        Object.assign(wt, {
+          memberLabel: memberLabelOf(thread),
+          liveStep: liveStepOf(thread),
+          threadCreatedAt: thread.createdAt || null,
+          threadUpdatedAt: thread.updatedAt || null,
+          ...(snapshot?.integratedAt && SETTLED_OUTCOMES.has(snapshot.outcome) ? { integratedAt: snapshot.integratedAt } : {}),
+        });
+      }
+      // Opt-in (Studio only) patch-free per-file statistics; MCP / bootstrap listings stay slim.
+      if (params.includeFiles === true) Object.assign(wt, await lightWorktreeFiles(wt.worktreePath));
+    }));
+
+    return withHistory(worktrees);
   }
 
   async function getWorktreeDiff(params = {}) {
@@ -195,7 +349,7 @@ export function createWorktreesModule(ctx) {
   function threadsOnWorktree(targetPath) {
     const contains = candidate => candidate && (projectPathKey(candidate) === projectPathKey(targetPath) ||
       inside(targetPath, canonicalFsPath(candidate)));
-    return ctx.db.listThreads({ includeSubagents: true, includeArchived: true, limit: 500 })
+    return ctx.db.listThreads({ boundPath: targetPath, includeSubagents: true, includeArchived: true, limit: 1000 })
       .filter(t => contains(t.worktreePath) || contains(t.cwd));
   }
 
@@ -258,6 +412,38 @@ export function createWorktreesModule(ctx) {
     return updatedIds;
   }
 
+  // Runs that will carry this worktree's frozen outcome: the latest run of every thread still bound to it.
+  function boundWorktreeRuns(targetPath) {
+    const key = projectPathKey(targetPath);
+    const out = [];
+    for (const thread of threadsOnWorktree(targetPath)) {
+      if (!thread.worktreePath || projectPathKey(thread.worktreePath) !== key) continue;
+      const [run] = ctx.db.listRuns({ threadId: thread.id, limit: 1, tail: true });
+      if (run) out.push({ thread, run, snapshot: threadWorktreeSnapshot(thread, key) });
+    }
+    return out;
+  }
+
+  function recordWorktreeOutcome({ thread, run, snapshot }, patch) {
+    const base = mergeWorktreeSnapshot({ id: thread.worktreeId || "", branch: thread.branch || "", worktreePath: thread.worktreePath,
+      repoRoot: thread.meta?.projectRoot || thread.workspace || "" }, snapshot || {});
+    try {
+      ctx.db.upsertRun({ id: run.id, threadId: run.threadId, meta: { worktree: mergeWorktreeSnapshot(base, patch) } });
+    } catch (err) {
+      return `写入工区履历失败（${run.id}）：${err.message}`;
+    }
+  }
+
+  // Cleanup without a prior integration freezes a patch-free file list first (the directory is about to vanish).
+  async function recordCleanupOutcome(bound, targetPath, outcome) {
+    const needsFiles = bound.some(b => !Array.isArray(b.snapshot?.files));
+    const files = needsFiles && targetPath ? await lightWorktreeFiles(targetPath) : { files: [] };
+    return extra => {
+      const patch = { ...extra, outcome, cleaned: true, cleanedAt: Date.now() };
+      return bound.map(b => recordWorktreeOutcome(b, Array.isArray(b.snapshot?.files) ? patch : { ...files, ...patch })).filter(Boolean).join("；");
+    };
+  }
+
   async function hasUnintegratedWorktree(threads, workspace) {
     for (const worktreePath of new Set(threads.map(thread => thread.worktreePath).filter(Boolean))) {
       if ([...ctx.worktreeOperations.keys()].some(root => projectPathKey(root) === projectPathKey(worktreePath))) return true;
@@ -299,6 +485,7 @@ export function createWorktreesModule(ctx) {
           throw Object.assign(new Error("工作树含项目规范改动，须经规范维护提案确认落盘"), { code: "SPEC_WRITE_FORBIDDEN_IN_WORKTREE" });
         }
       }
+      const bound = boundWorktreeRuns(targetPath);
       const res = await gitIntegrateWorktree({
         worktreePath: targetPath,
         workspace: params.workspace,
@@ -310,6 +497,14 @@ export function createWorktreesModule(ctx) {
         deleteBranch: Boolean(params.deleteBranch),
       });
 
+      const integratedAt = Date.now();
+      const historyError = bound.map(row => recordWorktreeOutcome(row, {
+        outcome: res.noChanges ? "no_changes" : "integrated", strategy: res.strategy, integratedAt,
+        cleaned: Boolean(res.cleanedUp), ...(res.cleanedUp ? { cleanedAt: integratedAt } : {}), repoRoot: res.repoRoot, branch: res.branch,
+        files: Array.isArray(res.files) ? res.files : [], additions: res.additions || 0, deletions: res.deletions || 0,
+        filesCount: res.filesCount ?? res.filesChanged ?? 0,
+      })).filter(Boolean).join("；");
+      if (historyError) res.historyError = historyError;
       const scopes = worktreeEventScopes(targetPath, params);
       const detachedThreadIds = res.cleanedUp ? detachCleanedWorktree(targetPath, res.repoRoot) : [];
 
@@ -340,6 +535,7 @@ export function createWorktreesModule(ctx) {
     }
     if (!targetPath) throw new Error("清理需要明确的独立工作树，不能使用 cwd 替代");
     return withWorktreeOperation(targetPath, "清理", async targetPath => {
+      const record = await recordCleanupOutcome(boundWorktreeRuns(targetPath), targetPath, "cleaned");
       const res = await gitCleanupWorktree({
         worktreePath: targetPath,
         workspace: params.workspace,
@@ -347,6 +543,8 @@ export function createWorktreesModule(ctx) {
         force: params.force === true,
         deleteBranch: Boolean(params.deleteBranch),
       });
+      const historyError = record({ repoRoot: res.repoRoot, branch: res.branch });
+      if (historyError) res.historyError = historyError;
 
       const scopes = worktreeEventScopes(targetPath, params);
       const detachedThreadIds = detachCleanedWorktree(targetPath, res.repoRoot);
@@ -673,13 +871,15 @@ export function createWorktreesModule(ctx) {
             skip(w, recheck.reasons.length ? recheck.reasons : [{ code: "unverified_git_state", label: "复检时工作树状态已变化" }]);
             return;
           }
-          if (!recheck.registered) {
+          const record = await recordCleanupOutcome(boundWorktreeRuns(real), recheck.registered ? real : "", "cache_cleaned");
+          let res = {};
+          if (recheck.registered) {
+            res = await gitCleanupWorktree({ worktreePath: real, repoRoot: projectRoot, force: false, deleteBranch: true });
+          } else {
             await fsp.rmdir(real); // empty shell only: rmdir refuses anything non-empty
-            removedWorktrees.push({ worktreeId: w.worktreeId, worktreePath: real, name: w.name, branch: "", bytes: w.bytes, branchDeleted: false });
-            return;
           }
-          // force: false lets Git refuse dirty trees and `branch -d` refuse unmerged branches as the final backstop.
-          const res = await gitCleanupWorktree({ worktreePath: real, repoRoot: projectRoot, force: false, deleteBranch: true });
+          const historyError = record({ repoRoot: res.repoRoot || projectRoot, branch: res.branch });
+          if (historyError) errors.push(historyError);
           const scopes = worktreeEventScopes(real);
           const detachedThreadIds = detachCleanedWorktree(real, res.repoRoot || projectRoot);
           for (const scope of scopes) {

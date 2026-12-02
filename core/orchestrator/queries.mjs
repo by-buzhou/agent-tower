@@ -651,6 +651,7 @@ export function createQueriesModule(ctx) {
     let worktrees = [];
     if (rootConvId && (visibleWorktreePaths.size || visibleWorktreeIds.size || threads.some((t) => t.isolation === "worktree"))) {
       const wtRes = await ctx.worktrees.listWorktrees({
+        includeHistory: false,
         conversationId: rootConvId,
         appDataDir: resolvedAppData || undefined,
         workspace: effectiveWorkspace || undefined,
@@ -800,7 +801,15 @@ export function createQueriesModule(ctx) {
     // Single item full-text / offset pagination (mirrors AgentTower `thread_read` `itemId` + `textOffset`)
     if (params.itemId) {
       // Primary-key lookup first: a long thread's final report sits far beyond any list window.
-      const direct = ctx.db.getTurnItem?.(params.itemId, thread.id);
+      let direct;
+      if (thread.meta?.isSwarmMember && /^board:\d+$/.test(params.itemId)) {
+        const root = thread.rootConversationId;
+        const swarm = ctx.latestSwarmSnapshots.get(root) || readNativeSwarmSnapshot({ conversationId: root,
+          appDataDir: resolveDefaultAppDataDir(ctx.hostContext.appDataDir, ctx.hostSync.buildHostEnvForDriver()) });
+        const post = swarm?.messages?.find(m => m.seq === Number(params.itemId.slice(6)) &&
+          m.conversationId.toLowerCase() === thread.hostConversationId.toLowerCase());
+        if (post) direct = { id: params.itemId, threadId: thread.id, type: "assistant_message", text: post.text, status: "completed" };
+      } else direct = ctx.db.getTurnItem?.(params.itemId, thread.id);
       const found = direct?.threadId === thread.id ? direct : ctx.db.listTurnItems({
         threadId: thread.id,
         view: "activity",

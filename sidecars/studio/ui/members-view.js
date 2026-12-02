@@ -424,7 +424,7 @@ export function renderMembersView() {
         </div>${memberElapsedSlotHtml(t)}`,
       metaHtml: `<span class="eng-tag ${engClass(t.provider)}">${escapeHtml(formatProviderBadge(t.provider))}</span>
         <span>${escapeHtml(modelLabel)} · ${escapeHtml(effortLabel)}</span>
-        ${showBranch ? `<span class="branch-tag member-branch-tag" title="${escapeHtml(t.branch)}">${escapeHtml(t.branch)}</span>` : ''}`,
+        ${showBranch ? `<button type="button" class="branch-tag member-branch-tag" data-goto-worktree="${escapeHtml(t.id)}" title="在工区页查看分支 ${escapeHtml(t.branch)}">${escapeHtml(t.branch)}</button>` : ''}`,
       previewHtml: escapeHtml(preview),
       actionsHtml: isRunning
         ? `<button type="button" class="ghost-xs-btn" data-focus-composer="${escapeHtml(t.id)}">⚡ Steer</button>

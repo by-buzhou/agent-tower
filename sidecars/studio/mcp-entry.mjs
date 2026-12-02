@@ -229,7 +229,7 @@ export const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'task_status',
-    description: '查子任务状态、workState、用量、挂起审批与总结。',
+    description: '查子任务或原生 handoffId 状态、nativePulse 脉搏、用量与总结。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -791,8 +791,8 @@ export async function executeMcpToolCall(toolName, rawArgs = {}) {
 
     case 'worktree_diff': {
       if (args.listOnly) {
-        const listRes = await daemonRpc('listWorktrees', args);
-        return formatMcpToolSuccess(listRes);
+        const listRes = await daemonRpc('listWorktrees', { ...args, includeHistory: false });
+        return formatMcpToolSuccess({ worktrees: listRes.worktrees });
       }
       const includePatch = args.includePatch === true || Boolean(args.filePath);
       const res = await daemonRpc('getWorktreeDiff', { ...args, includePatch });

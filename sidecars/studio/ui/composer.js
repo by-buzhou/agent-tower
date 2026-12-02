@@ -682,7 +682,7 @@ export function stageGateMessage(group, mode = currentOrchestrationMode()) {
 function renderStageGatedEntries(mode) {
   const gates = [
     ['advisor', ['btn-summon-council', 'btn-empty-council', 'btn-tpl-council']],
-    ['reviewer', ['btn-astra-review', 'btn-wt-review']],
+    ['reviewer', ['btn-astra-review']],
   ];
   for (const [group, ids] of gates) {
     const msg = stageGateMessage(group, mode);

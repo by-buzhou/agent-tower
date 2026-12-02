@@ -765,6 +765,16 @@ export async function getWorktreeDiff({
   };
 }
 
+/** Bounded per-file statistics (never patch text) suitable for persisting into run metadata. */
+export function lightDiffFiles(files, limit = 30) {
+  return (Array.isArray(files) ? files : []).slice(0, limit).map(file => ({
+    path: String(file?.path || ""),
+    status: String(file?.status || "modified"),
+    additions: Number(file?.additions) || 0,
+    deletions: Number(file?.deletions) || 0,
+  }));
+}
+
 async function ensureWorktreeChangesCommitted(worktreePath, commitMessage) {
   const st = await getRepoStatus(worktreePath);
   if (!st.dirty) return st.headSha;
@@ -926,7 +936,10 @@ export async function integrateWorktree({
       strategy: normStrategy,
       repoRoot: mainRoot,
       worktreePath: targetWt,
+      branch: diffInfo.branch,
       filesChanged: 0,
+      filesCount: 0,
+      files: [],
       additions: 0,
       deletions: 0,
       cleanedUp: Boolean(cleanupResult?.cleaned),
@@ -1043,6 +1056,8 @@ export async function integrateWorktree({
     worktreePath: targetWt,
     branch: diffInfo.branch,
     filesChanged: diffInfo.changedFilesCount,
+    filesCount: diffInfo.changedFilesCount,
+    files: lightDiffFiles(diffInfo.files),
     additions: diffInfo.additions,
     deletions: diffInfo.deletions,
     cleanedUp: Boolean(cleanupResult?.cleaned),

@@ -79,7 +79,7 @@
           <span id="tab-badge-members" class="sw-tab-count num" hidden>0</span>
         </button>
         <button type="button" role="tab" aria-selected="false" class="sw-tab" data-view="diff">
-          <span>变更</span>
+          <span>工区</span>
           <span id="tab-badge-diff" class="sw-tab-count num" hidden>0</span>
         </button>
         <button type="button" role="tab" aria-selected="false" class="sw-tab" data-view="settings">
@@ -217,30 +217,15 @@
         <div id="members-roster-list" class="members-roster-list" role="list"></div>
       </section>
 
-      <!-- Tab 3: 变更 -->
-      <section id="view-diff" class="sw-tab-body" role="tabpanel" hidden aria-label="Worktree 与代码变更">
+      <!-- Tab 3: 工区（独立 Worktree 动态与本对话履历，单列卡片流） -->
+      <section id="view-diff" class="sw-tab-body" role="tabpanel" hidden aria-label="工区动态">
         <div class="diff-view-shell">
           <div class="diff-wt-bar">
-            <div class="diff-wt-select-wrap">
-              <span class="wt-bar-lbl">隔离分支：</span>
-              <select id="wt-select-dropdown" class="compact-select" aria-label="选择当前对话的隔离 Worktree"></select>
-              <button type="button" id="btn-refresh-worktrees" class="ghost-xs-btn">↻ 刷新</button>
-            </div>
-            <div id="wt-action-bar" class="wt-action-bar" hidden>
-              <select id="wt-diff-mode-select" class="compact-select" title="Diff 对比范围">
-                <option value="working_tree">工作树未提交 + 分支改动</option>
-                <option value="branch_range">相对基点提交差异</option>
-              </select>
-              <button type="button" id="btn-wt-apply" class="hdr-primary-btn">应用补丁到主工作区</button>
-              <button type="button" id="btn-wt-squash" class="ghost-xs-btn">Squash 合并</button>
-              <button type="button" id="btn-wt-review" class="ghost-xs-btn">Astra 终审此分支</button>
-              <button type="button" id="btn-wt-cleanup" class="ghost-xs-btn danger-txt">安全清理 Worktree</button>
-            </div>
+            <span class="wt-bar-title">工区动态</span>
+            <button type="button" id="btn-refresh-worktrees" class="ghost-xs-btn">↻ 刷新</button>
           </div>
-          <div id="wt-meta-strip" class="wt-meta-strip" hidden></div>
-          <div id="wt-changed-files" class="wt-changed-files" hidden></div>
           <div id="wt-diff-viewer" class="wt-diff-viewer">
-            <div class="empty-stage-box">当前对话暂无隔离 Git Worktree 变更。派发任务选择「独立 Worktree」后可在此审查 Diff 并一键合并。</div>
+            <div class="empty-stage-box">这个对话还没有独立工区的活。派发任务选择「独立 Worktree」后，进展与结果会汇总在这里。</div>
           </div>
         </div>
       </section>

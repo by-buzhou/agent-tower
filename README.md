@@ -1,6 +1,6 @@
 <div align="center">
   <img src="assets/logo.svg" alt="AgentTower Logo" width="64" height="64" />
-  <h1>AgentTower v0.3.9</h1>
+  <h1>AgentTower v0.3.10</h1>
   <p><strong>专为 Antigravity 打造的多 Agent 协同编程面板</strong><br/>让 Gemini 4 坐镇主对话统筹全局，自由混编 Claude Code、Codex、Kimi Code 等主流编程 Agent 并行实战</p>
   <p>
     <a href="#快速安装">快速安装</a> ·
@@ -95,9 +95,9 @@ npm run setup
       <img src=".github/readme/02-members.png" alt="成员卡片总览" />
     </td>
     <td width="50%" valign="top">
-      <strong>隔离 Worktree 审阅与合并</strong><br/>
-      多路并发改码互不干扰，集中对比文件增删与语法高亮 Diff，确认后一键合入主工作区并回收分支。<br/><br/>
-      <img src=".github/readme/03-diff.png" alt="Worktree 代码变更审阅" />
+      <strong>隔离 Worktree 工区动态与履历</strong><br/>
+      多路并发改码互不干扰，自动合入清理后仍留存分支履历与改动文件清单，支持按需展开单文件 Diff。<br/><br/>
+      <img src=".github/readme/03-diff.png" alt="Worktree 工区动态与履历" />
     </td>
   </tr>
 </table>

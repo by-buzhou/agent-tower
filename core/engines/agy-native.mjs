@@ -111,6 +111,7 @@ function summarizeIdleTail(transcriptPath, size, maxBytes) {
   const results = [];
   let idle = lines.length ? false : null;
   let hasPlanner = false;
+  let steps = lines.length, lastStepAt = 0;
   for (let i = lines.length - 1; i >= 0; i--) {
     let step;
     try {
@@ -119,6 +120,14 @@ function summarizeIdleTail(transcriptPath, size, maxBytes) {
       break;
     }
     if (!step || typeof step !== 'object') break;
+    if (i === lines.length - 1) {
+      lastStepAt = Date.parse(step.created_at) || 0;
+      // The idle probe reads a bounded tail. Native step indices keep the pulse cumulative on long transcripts.
+      if (size > maxBytes && Number.isInteger(step.step_index)) {
+        const firstIndex = readHeadTextSync(transcriptPath, 2048).split("\n", 1)[0].match(/"step_index"\s*:\s*(\d+)/)?.[1];
+        steps = Math.max(steps, step.step_index - Number(firstIndex ?? 0) + 1);
+      }
+    }
     if (step.type === 'GENERIC') {
       results.push(step);
       continue;
@@ -134,7 +143,7 @@ function summarizeIdleTail(transcriptPath, size, maxBytes) {
     }
     break;
   }
-  return { idle, steps: lines.length, hasPlanner };
+  return { idle, steps, lastStepAt, hasPlanner };
 }
 
 function summarizeTranscriptIdleSync(transcriptPath) {
@@ -147,11 +156,15 @@ function summarizeTranscriptIdleSync(transcriptPath) {
     if (!summary.hasPlanner && st.size > 65536) {
       summary = summarizeIdleTail(transcriptPath, st.size, 262144);
     }
-    const result = { mtime: st.mtimeMs, idle: summary.idle, steps: summary.steps };
+    const result = { mtime: st.mtimeMs, idle: summary.idle, steps: summary.steps, lastStepAt: summary.lastStepAt };
     return rememberTranscriptResult(idleTranscriptCache, transcriptPath, { fingerprint, result });
   } catch {
     return null;
   }
+}
+
+export function readNativeTranscriptPulse(conversationId, appDataDir) {
+  return summarizeTranscriptIdleSync(resolveTranscriptPath(conversationId, appDataDir));
 }
 
 function swarmFileFingerprint(filePath) {
@@ -381,7 +394,7 @@ export function readNativeSwarmSnapshot({
     const m = roster.members[name];
     const memberConvId = String(m.conversation_id || "").trim();
     const trSummary = memberConvId
-      ? summarizeTranscriptIdleSync(resolveTranscriptPath(memberConvId, loc.appDataDir))
+      ? readNativeTranscriptPulse(memberConvId, loc.appDataDir)
       : null;
     const rawModel = String(m.applied_model || m.desired_model || m.model || "").trim();
     const role = String(m.role || "worker");
@@ -408,6 +421,7 @@ export function readNativeSwarmSnapshot({
       parentConversationId: isCoordinator ? null : loc.rootConversationId,
       rootConversationId: loc.rootConversationId,
       steps: trSummary?.steps || 0,
+      lastStepAt: trSummary?.lastStepAt || 0,
       transcriptMtime: trSummary?.mtime || 0,
       ...postStats,
     };

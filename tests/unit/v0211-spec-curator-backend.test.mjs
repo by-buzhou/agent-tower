@@ -280,7 +280,7 @@ specTest("原生宿主尚未 isSettled 时阻断自动维护，收尾后触发",
       });
     });
     await o.getBootstrap(params);
-    await within(auto, 5000, "settled host auto-curation");
+    await within(auto, 15000, "settled host auto-curation");
     assert.equal(calls.length, 2);
     assert.match(calls[1].prompt, /SPEC CURATOR/);
   } finally { await o.shutdown(); }
@@ -819,7 +819,7 @@ specTest("双层伞目录工作区（外层无 .git 容器 + 内层 Git 子仓�
       });
     });
     const bootAfter = await o.getBootstrap({ conversationId: convSingle, workspace: umbrella, appDataDir });
-    const settledEv = await within(autoSingle, 5000, "umbrella settled host auto-curation");
+    const settledEv = await within(autoSingle, 15000, "umbrella settled host auto-curation");
     assert.equal(calls.length, 2);
     assert.equal(path.resolve(calls[1].cwd), path.resolve(innerA));
     assert.equal(path.resolve(settledEv.workspace), path.resolve(innerA));

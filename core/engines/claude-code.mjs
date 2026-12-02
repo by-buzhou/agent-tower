@@ -8,6 +8,9 @@ import { binaryFingerprint, captureNoWindow, spawnNoWindow, buildCleanChildEnv, 
 const CLAUDE_CLI_MODES = new Set(["plan", "default", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
 const HEARTBEAT_INTERVAL_MS = 5000;
 const GRACEFUL_CANCEL_MS = 1500;
+// After a settled `result`, a CLI kept alive only by leftover timers is reaped after this grace period.
+const SETTLED_EXIT_GRACE_MS = 3000;
+const BACKGROUND_LAUNCH_TOOLS = new Set(["Agent", "Task"]);
 const ALLOW_DECISIONS = new Set(["approve_once", "approve", "allow", "allow_once", "accept", "approve_always", "allow_always"]);
 const strictMcpProbeCache = new Map();
 
@@ -110,8 +113,11 @@ export function runClaudeTurn(opts = {}) {
   };
 }
 
+const blockText = content => typeof content === "string" ? content
+  : Array.isArray(content) ? content.map(part => typeof part === "string" ? part : part?.text || "").join("\n") : "";
+
 function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId, ephemeral, prompt,
-  freshSessionPrompt, onEvent, onPermissionRequest, onQuestionRequest }, bin, mode, strictSupported) {
+  freshSessionPrompt, onEvent, onPermissionRequest, onQuestionRequest, settledExitGraceMs }, bin, mode, strictSupported) {
   const args = buildClaudeArgs({ prefixArgs: bin.prefixArgs, mode, model, effort, nativeSessionId, ephemeral });
   if (strictSupported && !args.includes("--strict-mcp-config")) args.push("--strict-mcp-config");
   const processGroup = process.platform !== "win32";
@@ -129,6 +135,17 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
   let cancelRequested = false, bound = false, exited = false, closed = false, stdinClosed = false, sessionId = nativeSessionId;
   let effectiveModel, finalEvent, spawnError, stderr = "", lastHeartbeatAt = Date.now(), syntheticSeq = 0;
   let assistantText = "", reasoningText = "", stopPromise, drainTimer;
+  // Background sub-agents (Agent/Task run_in_background) and ScheduleWakeup keep a turn alive past its first `result`.
+  // Launches are tracked by tool_use id so a handback plus a task-notification for one agent count once.
+  const bgLaunches = new Set();
+  const agentTaskIds = new Map();
+  // A message-only handback proves one completion, but cannot identify which concurrent launch returned.
+  const anonymousReturns = [];
+  const notificationReturns = new Map();
+  const backgroundCount = () => Math.max(0, bgLaunches.size - anonymousReturns.length);
+  let waitingOnWakeup = false, wakeupMessageId = "";
+  let settledExitTimer, settledCleanKill = false;
+  const exitGraceMs = settledExitGraceMs != null && Number(settledExitGraceMs) >= 0 ? Number(settledExitGraceMs) : SETTLED_EXIT_GRACE_MS;
 
   const stdinWritable = () => !exited && !stdinClosed && proc.stdin && !proc.stdin.destroyed && proc.stdin.writable;
   const writeFrame = frame => {
@@ -161,6 +178,54 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
     if (!actual || actual === effectiveModel || actual === "<synthetic>") return;
     effectiveModel = actual;
     emit({ type: "effective_model", effectiveModel });
+  };
+
+  const syncBackgroundWork = () => emit({ type: "background_work", activeCount: backgroundCount(), waitingOnWakeup });
+  const handback = (parentId, message) => {
+    const text = String(message || "").trim();
+    if (parentId) {
+      notificationReturns.delete(parentId);
+      if (!bgLaunches.delete(parentId)) return;
+    } else {
+      const duplicate = [...notificationReturns].find(([, report]) => !report || !text || report === text);
+      if (duplicate) { notificationReturns.delete(duplicate[0]); return; }
+      if (backgroundCount() > 0) anonymousReturns.push({ text, launches: new Set(bgLaunches) });
+      else if (!waitingOnWakeup) return;
+    }
+    waitingOnWakeup = false;
+    syncBackgroundWork();
+  };
+  const handleTaskNotification = text => {
+    if (!bgLaunches.size || !text.trimStart().startsWith("<task-notification>")) return;
+    for (const [, body] of text.matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)) {
+      const status = body.match(/<status>([^<]+)<\/status>/)?.[1]?.trim();
+      if (status && !["completed", "failed", "stopped", "killed"].includes(status)) continue;
+      const toolId = body.match(/<tool-use-id>([^<]+)<\/tool-use-id>/)?.[1]?.trim();
+      const taskId = body.match(/<task-id>([^<]+)<\/task-id>/)?.[1]?.trim();
+      const id = toolId || agentTaskIds.get(taskId) || body.trim().match(/^(\S+) (?:completed|failed|stopped)$/)?.[1];
+      if (!bgLaunches.delete(id)) continue;
+      const report = body.match(/<result>([\s\S]*?)<\/result>/)?.[1]?.trim() || "";
+      const duplicate = anonymousReturns.findIndex(r => r.launches.has(id) && (!report || !r.text || r.text === report));
+      if (duplicate >= 0) anonymousReturns.splice(duplicate, 1);
+      else notificationReturns.set(id, report);
+      if (duplicate < 0) {
+        waitingOnWakeup = false;
+        syncBackgroundWork();
+      }
+    }
+  };
+  const clearSettledExitTimer = () => { clearTimeout(settledExitTimer); settledExitTimer = undefined; };
+  // Bounded reaping: Claude already delivered its final result; a lingering process is only a timer shell.
+  const armSettledExit = () => {
+    clearSettledExitTimer();
+    if (closed || exited) return;
+    settledExitTimer = setTimeout(() => {
+      settledExitTimer = undefined;
+      if (closed || exited) return;
+      settledCleanKill = true;
+      void forceKillProcessTree(proc, { processGroup }).catch(() => {});
+    }, exitGraceMs);
+    settledExitTimer.unref?.();
   };
 
   function respondPermissionNow(panelId, payload) {
@@ -320,13 +385,22 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
       return;
     }
     if (event.type === "control_response" || event.type === "keep_alive") return;
+    // A new turn can begin inside the grace period. Only its own result may arm another reap.
+    if (settledExitTimer && ["assistant", "user", "stream_event"].includes(event.type)) clearSettledExitTimer();
     if (event.type === "stream_event") return handleStreamEvent(event);
     if (event.type === "system" && event.subtype === "init") reportModel(event.model);
     const blocks = Array.isArray(event.message?.content) ? event.message.content : [];
     if (event.type === "assistant") {
-      if (!event.parent_tool_use_id) reportModel(event.message?.model);
+      const topLevel = !event.parent_tool_use_id;
+      if (topLevel) reportModel(event.message?.model);
       const messageId = String(event.message?.id || "");
       const key = String(event.parent_tool_use_id || "");
+      if (topLevel && waitingOnWakeup && (!messageId || messageId !== wakeupMessageId) &&
+          blocks.some(item => (item?.type === "text" && item.text?.trim()) || (item?.type === "tool_use" &&
+            !tools.get(item.id)?.full && !["SubagentHandback", "ScheduleWakeup"].includes(item.name)))) {
+        waitingOnWakeup = false;
+        syncBackgroundWork();
+      }
       for (const item of blocks) {
         if (item?.type === "thinking" && typeof item.thinking === "string") {
           const rest = unstreamedRemainder(messageId, key, "thinking", item.thinking);
@@ -338,19 +412,56 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
           const tool = { type: "tool_call", toolCallId: item.id, title: item.name, toolName: item.name, kind: toolKind(item.name), rawInput: item.input };
           tools.set(item.id, { ...tool, full: true });
           emit({ ...tool, status: "in_progress" });
+          if (topLevel && BACKGROUND_LAUNCH_TOOLS.has(item.name) && item.input?.run_in_background === true) {
+            if (!backgroundCount()) {
+              bgLaunches.clear();
+              anonymousReturns.length = 0;
+              notificationReturns.clear();
+            }
+            bgLaunches.add(item.id);
+            syncBackgroundWork();
+          } else if (item.name === "SubagentHandback") {
+            // Top-level handbacks carry just a message. A nested handback belongs only to its named parent.
+            handback(key, item.input?.message);
+          } else if (topLevel && item.name === "ScheduleWakeup") {
+            waitingOnWakeup = true;
+            wakeupMessageId = messageId;
+            syncBackgroundWork();
+          }
         }
       }
     } else if (event.type === "user") {
+      const userText = typeof event.message?.content === "string" ? event.message.content
+        : blockText(blocks.filter(item => item?.type === "text"));
+      if (!event.parent_tool_use_id) handleTaskNotification(userText);
       for (const item of blocks) {
         if (item?.type !== "tool_result" || !item.tool_use_id) continue;
         const tool = tools.get(item.tool_use_id) || { type: "tool_call", toolCallId: item.tool_use_id };
         emit({ ...tool, status: item.is_error ? "failed" : "completed", rawOutput: item.content });
+        if (item.is_error === true && bgLaunches.delete(item.tool_use_id)) {
+          // The background launch itself failed: nothing is running for it.
+          syncBackgroundWork();
+        } else if (!event.parent_tool_use_id) {
+          const output = blockText(item.content);
+          if (bgLaunches.has(item.tool_use_id)) {
+            const agentId = event.tool_use_result?.agentId || output.match(/\bagentId:\s*([\w-]+)/i)?.[1];
+            if (agentId) agentTaskIds.set(agentId, item.tool_use_id);
+          }
+          handleTaskNotification(output);
+        }
       }
     } else if (event.type === "result") {
       finalEvent = event;
+      const errorResult = Boolean(event.is_error) || /^error/.test(event.subtype || "");
+      if (!errorResult && (backgroundCount() > 0 || waitingOnWakeup)) {
+        // Intermediate result: background agents / a wakeup resume this turn. Keep stdin open, no reaping.
+        clearSettledExitTimer();
+        return;
+      }
       // The turn is settled: no approval can arrive any more; let Claude flush and exit normally.
       denyAllPending("Turn already finished", false);
       closeStdin();
+      armSettledExit();
     }
   });
   proc.stdin.on("error", closeStdin);
@@ -358,6 +469,7 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
   proc.on("error", error => { spawnError = error; });
   proc.once("exit", () => {
     exited = true;
+    clearSettledExitTimer();
     pendingRequests.clear();
     closeStdin();
     // A descendant can inherit the streams. Drain normally, but don't hang forever after Claude exits.
@@ -369,6 +481,7 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
   });
   const result = new Promise(resolve => proc.once("close", code => {
     closed = true;
+    clearSettledExitTimer();
     clearTimeout(drainTimer);
     exited = true;
     pendingRequests.clear();
@@ -382,7 +495,9 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
     const actualModels = Object.keys(finalEvent?.modelUsage || {});
     reportModel(finalEvent?.model || (!effectiveModel && actualModels.length === 1 ? actualModels[0] : undefined));
     if (finalEvent?.usage) emit({ type: "usage_updated", usage });
-    const failed = !cancelRequested && (Boolean(spawnError) || code !== 0 || !finalEvent || finalEvent.is_error || /^error/.test(finalEvent.subtype || ""));
+    // Our own settled-exit reaping makes the exit code non-zero (taskkill / SIGKILL); the final result decides.
+    const reapedAfterSuccess = settledCleanKill && Boolean(finalEvent) && !finalEvent.is_error && !/^error/.test(finalEvent.subtype || "");
+    const failed = !cancelRequested && (Boolean(spawnError) || (code !== 0 && !reapedAfterSuccess) || !finalEvent || finalEvent.is_error || /^error/.test(finalEvent.subtype || ""));
     const error = failed ? safeEngineError(finalEvent?.errors?.[0] || finalEvent?.result || spawnError || stderr, "Claude Code 未成功完成本轮。") : undefined;
     const classification = error ? classifyEngineError(error) : {};
     if (error) emit({ type: "error", message: error, error, ...classification });
@@ -397,7 +512,8 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
 
   const forceKill = async () => {
     if (closed || (exited && !processGroup)) return result.then(() => {});
-    if (!finalEvent && !exited) cancelRequested = true;
+    if (!exited) cancelRequested = true;
+    clearSettledExitTimer();
     denyAllPending("Turn cancelled", true);
     closeStdin();
     await forceKillProcessTree(proc, { processGroup });
@@ -405,7 +521,7 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
   };
   const cancel = () => stopPromise ??= (async () => {
     if (closed) return;
-    if (!exited && !finalEvent) {
+    if (!exited) {
       cancelRequested = true;
       denyAllPending("Turn cancelled", true);
       writeFrame({ type: "control_request", request_id: `interrupt_${crypto.randomUUID().slice(0, 8)}`, request: { subtype: "interrupt" } });

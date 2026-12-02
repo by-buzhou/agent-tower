@@ -9,6 +9,7 @@ import { checkAssetUpdate, httpGetJson, isEmbeddedHost, rpcCall, showToast } fro
 import { WORK_ORDER_CONTINUE_INTENTS, applySessionAndUpdatePayload, normalizeBoardMessage, normalizeCollaborationEdge, normalizeExtensionList, normalizeProvidersCatalog, normalizeQueueItem, normalizeRuntimeRequest, normalizeThread, normalizeTurnItem, normalizeWorktree, upsertLocalThread } from './normalize.js';
 import { applyActiveModePayload, mergeRemotePresets, syncCurrentProjectSpecFromGlobal } from './presets.js';
 import { syncComposerSelects } from './options.js';
+import { refreshWorktreesList } from './worktree-view.js';
 
 function pickFirstHostWorkspace(uris) {
   if (!Array.isArray(uris)) return '';
@@ -62,6 +63,7 @@ export async function loadBootstrap() {
     state.activeConversationId = convId;
   }
   const reqSeq = ++state.bootstrapSeq;
+  const worktreeSeq = state.worktreeListSeq;
   const workspaceParam = isEmbeddedHost()
     ? (state.workspace || undefined)
     : (!convId && state.workspace ? state.workspace : undefined);
@@ -76,7 +78,7 @@ export async function loadBootstrap() {
     const data = await task;
     // 旧请求（期间已切换会话或重新发起 Bootstrap）的迟到响应一律丢弃
     if (reqSeq !== state.bootstrapSeq || convId !== getEffectiveConversationId()) return;
-    autoConvId = applyBootstrapSnapshot(data, { requestConvId: convId, reqSeq });
+    autoConvId = applyBootstrapSnapshot(data, { requestConvId: convId, reqSeq, worktreeSeq });
     state.bootstrapLoaded = true;
   } finally {
     if (state.bootstrapPromise === task) {
@@ -108,7 +110,7 @@ export function recoverBootstrap() {
  * - 分支 A（已绑定：请求带会话 ID 或响应带 rootConversationId）：正常应用会话策略 / 线程，并把会话与工作区写回地址栏；
  * - 分支 B（独立网页端裸打开且服务端未解析出会话）：只吸收全局配置，严禁应用空会话响应里的默认 direct 策略。
  */
-function applyBootstrapSnapshot(data, { requestConvId = getEffectiveConversationId(), reqSeq = 0, fromStream = false } = {}) {
+function applyBootstrapSnapshot(data, { requestConvId = getEffectiveConversationId(), reqSeq = 0, fromStream = false, worktreeSeq = state.worktreeListSeq } = {}) {
   if (!data || typeof data !== 'object') return '';
   if (reqSeq && reqSeq !== state.bootstrapSeq) return '';
   const hostConv = getHostConversationId();
@@ -178,7 +180,7 @@ function applyBootstrapSnapshot(data, { requestConvId = getEffectiveConversation
   }
   applySessionAndUpdatePayload(foreignSnapshot ? { ...data, projectConfig: undefined } : data);
 
-  if (bound) applySessionCollections(data);
+  if (bound) applySessionCollections(data, worktreeSeq);
 
   if (typeof data.latestSeq === 'number' && data.latestSeq > state.latestSeq) {
     state.latestSeq = data.latestSeq;
@@ -223,7 +225,7 @@ function markConversationUnbound() {
   state.collaborationEdges = [];
   resetSwarmBoardWatermark();
   state.pendingRequests.clear();
-  state.worktrees = [];
+  resetWorktreeClientState();
   state.healthIncidents = [];
   state.activeMode = null;
   state.modeSwitching = null;
@@ -251,7 +253,7 @@ export function syncStandaloneUrl() {
   } catch { /* 受限环境（about:srcdoc 等）不支持改写地址栏时静默跳过 */ }
 }
 
-function applySessionCollections(data) {
+function applySessionCollections(data, worktreeSeq) {
   if (Array.isArray(data.threads)) {
     const nextIds = new Set();
     for (const rawT of data.threads) {
@@ -287,7 +289,9 @@ function applySessionCollections(data) {
     }
   }
 
-  if (Array.isArray(data.worktrees)) {
+  if (state.activeView === 'diff') {
+    void refreshWorktreesList();
+  } else if (worktreeSeq === state.worktreeListSeq && Array.isArray(data.worktrees)) {
     state.worktrees = data.worktrees.map((w, i) => normalizeWorktree(w, i)).filter(Boolean);
   }
 
@@ -837,7 +841,8 @@ function applySingleEvent(evt) {
     return;
   }
 
-  if (threadId && state.archivedThreadIds.has(threadId)) return;
+  const worktreeEvent = type === 'worktree_updated' || type === 'worktree.updated' || type === 'worktree_created';
+  if (threadId && state.archivedThreadIds.has(threadId) && !worktreeEvent) return;
   if (type === 'thread_created' || type === 'thread.created' || type === 'thread_updated' || type === 'thread.updated') {
     const rawT = data.thread || data;
     const tid = String(rawT.id || rawT.threadId || threadId);
@@ -949,15 +954,18 @@ function applySingleEvent(evt) {
     return;
   }
 
-  if (type === 'worktree_updated' || type === 'worktree.updated' || type === 'worktree_created') {
-    // P2-2：清理（或合入后顺带清理）事件只携带路径，必须移除而不是按路径伪造一条「幽灵」Worktree
-    const cleanedPath = data.cleaned ? data.worktreePath || data.path : data.result?.cleanedUp ? data.result.worktreePath : '';
-    if (cleanedPath) {
-      removeLocalWorktreeByPath(cleanedPath);
-      return;
-    }
-    if (data.integrated && !data.worktree) return;
-    const nw = normalizeWorktree(data.worktree || data);
+  if (worktreeEvent) {
+    // P2-2：清理（或合入后顺带清理）事件只携带路径，必须移除而不是按路径伪造一条「幽灵」Worktree；
+    // 运行缓存批量清理携带 worktreePaths 数组
+    const cleanedPaths = data.cleaned
+      ? [data.worktreePath || data.path, ...(Array.isArray(data.worktreePaths) ? data.worktreePaths : [])].filter(Boolean)
+      : data.result?.cleanedUp && data.result.worktreePath ? [data.result.worktreePath] : [];
+    for (const cleanedPath of cleanedPaths) removeLocalWorktreeByPath(cleanedPath);
+    // 合入 / 清理后由后端快照把卡片平滑转入「本对话做过的活」；停留工区页时任何变动都即时刷新
+    if (cleanedPaths.length || data.integrated || data.cleaned || state.activeView === 'diff') void refreshWorktreesList();
+    else state.worktreeListSeq++;
+    if (cleanedPaths.length || data.cleaned || (data.integrated && !data.worktree)) return;
+    const nw = normalizeWorktree(data.worktree ? { threadId: data.threadId, rootConversationId: data.rootConversationId, ...data.worktree } : data);
     if (nw && (data.worktree || data.worktreeId || data.id || data.path || data.worktreePath)) {
       const idx = state.worktrees.findIndex((w) => w.id === nw.id || (nw.path && w.path === nw.path));
       if (idx >= 0) state.worktrees[idx] = { ...state.worktrees[idx], ...nw };
@@ -1380,7 +1388,7 @@ export async function resetForConversation(nextConvId) {
   state.boardMessages = [];
   state.collaborationEdges = [];
   resetSwarmBoardWatermark();
-  state.worktrees = [];
+  resetWorktreeClientState();
   state.pendingRequests.clear();
   state.healthIncidents = [];
   state.dismissedIncidentIds.clear();
@@ -1412,7 +1420,6 @@ export async function resetForConversation(nextConvId) {
   state.expandedToolIds.clear();
   state.expandedBodies.clear();
   state.expandedPrompts.clear();
-  state.selectedWorktreeId = '';
   state.selectedDiffFile = '';
   state.currentWorktreeDiff = null;
   state.batchDrafts = [];
@@ -1574,11 +1581,21 @@ export function removeLocalWorktreeByPath(rawPath) {
   if (!removed.length) return;
   const removedIds = new Set(removed.map((w) => w.id));
   state.worktrees = state.worktrees.filter((w) => !removedIds.has(w.id));
-  if (removedIds.has(state.selectedWorktreeId)) {
-    state.worktreeDiffSeq++; // 作废在途 Diff 请求
-    state.selectedWorktreeId = '';
-    state.selectedDiffFile = '';
-    state.currentWorktreeDiff = null;
-    state.loadingDiff = false;
+  // 删除展开中的单文件补丁条目即作废其在途请求（响应按条目序号比对）
+  for (const key of [...state.worktreeFileDiffs.keys()]) {
+    if (removedIds.has(key.slice(0, key.indexOf('\n')))) state.worktreeFileDiffs.delete(key);
   }
+}
+
+/** 切换会话：活体、履历、展开补丁与定位一并清空；递增序号作废在途单文件补丁请求。 */
+export function resetWorktreeClientState() {
+  state.worktrees = [];
+  state.worktreeHistory = [];
+  state.worktreeFileDiffs.clear();
+  state.worktreeDiffSeq++;
+  state.worktreeFocusId = '';
+  state.worktreeFocusThreadId = '';
+  state.worktreeFocusPending = false;
+  state.worktreeFocusReady = false;
+  state.worktreeViewHtml = '';
 }
