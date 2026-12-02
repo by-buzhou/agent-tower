@@ -1,14 +1,14 @@
 ---
 name: agent-tower-council
 description: >-
-  召集多模型军师团执行同题原话盲评、跨引擎混编并发派发、完赛点名核验、四段式自然融合白话裁决汇总，并归档会审纪要至 .agent-tower/councils/。当用户要求军师评审、多模型会审或架构复盘时激活。
+  召集多模型军师团执行同题原话盲评、混编并发派发、完赛点名与四段式裁决并归档至 .agent-tower/councils/。仅在当前 <agent_tower_mode> 为 complex 且启用军师时，应邀讨论或遇分歧按需会审。未接管、passthrough 或 direct 免读。
 ---
 
 # AgentTower · 军师团盲评与四段式裁决 SOP
 
 ## 1. 门禁与阵容
 
-- 遇 `direct` 模式、`host_direct_only` 或 `PreToolUse` 拦截时主会话独立分析，禁重试或绕道委派。
+- 遇 `passthrough / direct` 模式、`project_disabled / host_passthrough / host_direct_only` 或 `PreToolUse` 拦截时主会话独立分析，禁重试或绕道委派。
 - 按本项目 `modeProfiles.complex.advisor.enabledKeys` 齐发全部已启用军师（全成员平权，不硬编码键名）；仅用户点名未勾成员时传 `allowDisabledPreset: true`。
 
 ## 2. 第一铁律：同题原话盲评（只读零诱导）

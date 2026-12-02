@@ -192,8 +192,8 @@ function tenMemberRoster() {
   return { presets, modeProfiles, keys: Object.values(modeProfiles.complex).flatMap((g) => g.enabledKeys) };
 }
 
-test("Playbook rev 7 按需路由至 council 与 plan 技能，10 成员保留全部路由且 <= 1400 B", () => {
-  assert.equal(MODE_PLAYBOOK_REVISION, 7);
+test("Playbook rev 9 按需路由至 council 与 plan 技能，10 成员保留全部路由且 <= 1400 B", () => {
+  assert.equal(MODE_PLAYBOOK_REVISION, 9);
   const { presets, modeProfiles, keys } = tenMemberRoster();
   assert.equal(keys.length, 10);
   const complex = buildModePlaybook({ orchestrationMode: "complex", presets, modeProfiles });
@@ -230,7 +230,7 @@ test("Playbook 升版与 Spec 开关变化各触发一次重注", () => withProj
     });
     const hash = createHash("sha256").update(current).digest("hex").slice(0, 12);
     // Even if the rendered content matches, the previous revision must force a re-injection.
-    const staleMode = `6:complex:${settings.presetRevision || 0}:false:${hash}`;
+    const staleMode = `7:complex:${settings.presetRevision || 0}:false:${hash}`;
     const playbookFingerprints = new Map([["council-conv", { fingerprint: `${staleMode}:`, modeFingerprint: staleMode, contextHash: "", lastInitialNumSteps: 3 }]]);
     const scope = createScopePolicyModule({
       db: o.db, dataDir: path.join(dir, "control"), repoRootCache: new Map(), activeRuns: new Map(), playbookFingerprints,
@@ -240,7 +240,8 @@ test("Playbook 升版与 Spec 开关变化各触发一次重注", () => withProj
     const injected = sync();
     assert.equal(injected, current);
     assert.match(injected, /agent-tower-council/);
-    assert.equal(playbookFingerprints.get("council-conv").modeFingerprint, `${MODE_PLAYBOOK_REVISION}:complex:${settings.presetRevision || 0}:false:${hash}`);
+    const { policyRevision } = o.db.getConversationPolicyRecord("council-conv");
+    assert.equal(playbookFingerprints.get("council-conv").modeFingerprint, `${MODE_PLAYBOOK_REVISION}:complex:${policyRevision}:${settings.presetRevision || 0}:false:${hash}`);
     assert.equal(sync(), null);
     o.db.setProjectSpecEnabled(blank, true);
     assert.match(sync(), /spec\/按用户要求派curator或spec_curation/);

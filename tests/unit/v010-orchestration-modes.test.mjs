@@ -2,11 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { inferCallingHostConversation, readTranscriptCompactionWatermark } from "../../core/engines/agy-native.mjs";
 import { ORCHESTRATION_MODES, buildModePlaybook, dispatchEnabledForMode } from "../../core/catalog.mjs";
 import { openOrchestratorDb } from "../../core/db.mjs";
 import { createOrchestrator } from "../../core/orchestrator.mjs";
 import { createDispatchModule } from "../../core/orchestrator/dispatch.mjs";
 import { ROLE_SYSTEM_PREFIXES } from "../../core/spec-context.mjs";
+import { slimMcpPayload } from "../../sidecars/studio/mcp-entry.mjs";
 import { withProjectSandbox } from "../helpers/sandbox.mjs";
 import { offlineCatalog, project } from "../helpers/fixtures.mjs";
 
@@ -313,3 +316,216 @@ test("结案报告按实际运行角色分档，显式上限优先，前缀约�
   assert.match(ROLE_SYSTEM_PREFIXES.executor, /800 characters.*changed files, fast check and unit test results, and remaining risks.*Do not paste large blocks of source code/);
   assert.doesNotMatch(`${ROLE_SYSTEM_PREFIXES.advisor}\n${ROLE_SYSTEM_PREFIXES.executor}`, /test:fast|通俗点讲|白话解读|自然融合/);
 });
+
+test("追加式 CHECKPOINT 压缩、截断轮转、快速切回同模式及 capabilities 会话感知均准确生效", () => withProjectSandbox("v010-checkpoint-and-caps", async dir => {
+  const { o, cwd } = await open(dir, "repo", "direct");
+  const otherCwd = project(dir, "other-repo");
+  const appDataDir = path.join(dir, "appdata");
+  o.updateHostContext({ appDataDir });
+  o.db.setProjectSpecEnabled(cwd, true);
+  const spec = path.join(cwd, ".agent-tower", "spec", "01-business", "rule.md");
+  fs.mkdirSync(path.dirname(spec), { recursive: true });
+  fs.writeFileSync(spec, "---\nid: rule\nscopes: [\"src/**\"]\n---\n业务规范正文\n");
+  const trFile = convId => path.join(appDataDir, "brain", convId, ".system_generated", "logs", "transcript.jsonl");
+  const appendStep = (convId, step) => {
+    const file = trFile(convId);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify(step)}\n`, "utf8");
+  };
+
+  try {
+    // 1) 首轮转录尚未建盘 -> 次轮普通落盘不误判压缩；追加 GENERIC 含 CHECKPOINT 字样不误触发；真实 CHECKPOINT（步数递增）单次重注
+    const conv = "5458b1f0-8db2-424b-a1c6-3b1059ae15a7";
+    await o.setConversationPolicy({ conversationId: conv, workspace: cwd, orchestrationMode: "complex" });
+    const sync = (extra = {}) => o.getConversationPolicy({ conversationId: conv, workspace: cwd, appDataDir, syncHostPlaybook: true, ...extra });
+
+    const first = await sync({ initialNumSteps: 10, deferPlaybookCommit: true });
+    assert.match(first.playbookInject, /<agent_tower_mode mode="complex"/);
+    assert.match(first.playbookInject, /<agent_tower_project_context\b/);
+    await sync({ confirmPlaybookToken: first.playbookCommitToken });
+
+    appendStep(conv, { step_index: 10, source: "USER_EXPLICIT", type: "USER_INPUT", content: "hello" });
+    appendStep(conv, { step_index: 11, source: "MODEL", type: "GENERIC", content: "grep hit: {\"type\":\"CHECKPOINT\"}" });
+    assert.equal((await sync({ initialNumSteps: 12 })).playbookInject, null, "普通步骤与工具输出字面量不得误判压缩");
+
+    // 模拟主动 /compact 或自动压缩：追加 CHECKPOINT 且 initialNumSteps 继续递增（不回退）
+    appendStep(conv, { step_index: 13, source: "SYSTEM", type: "CHECKPOINT", content: "# Resuming from a compaction" });
+    const afterCompact = await sync({ initialNumSteps: 14, deferPlaybookCommit: true });
+    assert.match(afterCompact.playbookInject, /<agent_tower_mode mode="complex"/, "CHECKPOINT 后即使步数递增也必须重注模式");
+    assert.match(afterCompact.playbookInject, /<agent_tower_project_context\b/, "CHECKPOINT 后必须同步重注项目上下文");
+    const retryBeforeConfirm = await sync({ initialNumSteps: 14, deferPlaybookCommit: true });
+    assert.equal(retryBeforeConfirm.playbookInject, afterCompact.playbookInject, "确认投递前重试保持幂等重发");
+    await sync({ confirmPlaybookToken: retryBeforeConfirm.playbookCommitToken });
+    assert.equal((await sync({ initialNumSteps: 15 })).playbookInject, null, "压缩重注确认后后续回合恢复去重");
+
+    // 2) 转录头部截断轮转（如大文件裁剪从高 step_index 起步）同样触发单次重注
+    fs.writeFileSync(trFile(conv), `${JSON.stringify({ step_index: 500, source: "USER_EXPLICIT", type: "USER_INPUT", content: "rolled" })}\n`, "utf8");
+    const afterRoll = await sync({ initialNumSteps: 501 });
+    assert.match(afterRoll.playbookInject, /<agent_tower_mode mode="complex"/, "转录头部轮转重写后必须重注");
+    assert.equal((await sync({ initialNumSteps: 502 })).playbookInject, null);
+
+    // 3) 首轮无转录、首轮回合内即发生自动压缩 CHECKPOINT -> 次轮准确补注
+    const midConv = "11111111-2222-4333-8444-555555555555";
+    await o.setConversationPolicy({ conversationId: midConv, workspace: cwd, orchestrationMode: "relay" });
+    assert.match((await o.getConversationPolicy({ conversationId: midConv, workspace: cwd, appDataDir, syncHostPlaybook: true, initialNumSteps: 1 })).playbookInject,
+      /<agent_tower_mode mode="relay"/);
+    appendStep(midConv, { step_index: 8, source: "SYSTEM", type: "CHECKPOINT", content: "# Resuming from a compaction" });
+    assert.match((await o.getConversationPolicy({ conversationId: midConv, workspace: cwd, appDataDir, syncHostPlaybook: true, initialNumSteps: 9 })).playbookInject,
+      /<agent_tower_mode mode="relay"/, "首轮回合内发生自动压缩时次轮必须补注");
+
+    // 4) Studio 在两轮之间快速切出再切回原模式（complex -> relay -> complex，policyRevision 递增）必须重注
+    await o.setConversationPolicy({ conversationId: conv, workspace: cwd, orchestrationMode: "relay" });
+    await o.setConversationPolicy({ conversationId: conv, workspace: cwd, orchestrationMode: "complex" });
+    const afterRapidToggle = await sync({ initialNumSteps: 503 });
+    assert.match(afterRapidToggle.playbookInject, /<agent_tower_mode mode="complex"/, "快速切出再切回同派发模式应刷新注入");
+    assert.equal((await sync({ initialNumSteps: 504 })).playbookInject, null);
+
+    // 5) passthrough 会话即使追加 CHECKPOINT 也严守零注入
+    const passConv = "22222222-3333-4444-8555-666666666666";
+    await o.setConversationPolicy({ conversationId: passConv, workspace: cwd, orchestrationMode: "passthrough" });
+    appendStep(passConv, { step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", content: "hi" });
+    assert.equal((await o.getConversationPolicy({ conversationId: passConv, workspace: cwd, appDataDir, syncHostPlaybook: true, initialNumSteps: 2 })).playbookInject, null);
+    appendStep(passConv, { step_index: 3, source: "SYSTEM", type: "CHECKPOINT", content: "# Resuming from a compaction" });
+    assert.equal((await o.getConversationPolicy({ conversationId: passConv, workspace: cwd, appDataDir, syncHostPlaybook: true, initialNumSteps: 4 })).playbookInject, null);
+
+    // 6) 原生 Swarm 子成员追加 CHECKPOINT 后同样恢复角色与规范注入
+    const workerConv = "33333333-4444-4555-8666-777777777777";
+    const swarmDir = path.join(appDataDir, "brain", conv, ".system_generated", "swarm");
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(path.join(swarmDir, "members.json"), JSON.stringify({
+      title: "test",
+      members: { advisor_member_1: { conversation_id: workerConv, role: "worker", model: "gemini-4-carbon-high" } },
+    }));
+    await o.saveSettings({
+      scope: "project",
+      workspace: cwd,
+      presets: {
+        ...o.db.getProjectRoster(cwd).presets,
+        advisor_member_1: { label: "碳基米", group: "advisor", role: "design", provider: "antigravity", model: "gemini-4-carbon", effort: "high" },
+      },
+    });
+    appendStep(workerConv, { step_index: 1, source: "SYSTEM", type: "SYSTEM_MESSAGE", content: "start" });
+    const childFirst = await o.getConversationPolicy({ conversationId: workerConv, workspace: cwd, appDataDir, syncHostPlaybook: true, initialNumSteps: 2 });
+    assert.match(childFirst.playbookInject, /\[ROLE: ADVISOR \/ PLANNER\]/);
+    assert.equal((await o.getConversationPolicy({ conversationId: workerConv, workspace: cwd, appDataDir, syncHostPlaybook: true, initialNumSteps: 3 })).playbookInject, null);
+    appendStep(workerConv, { step_index: 4, source: "SYSTEM", type: "CHECKPOINT", content: "# Resuming from a compaction" });
+    const childAfterCompact = await o.getConversationPolicy({ conversationId: workerConv, workspace: cwd, appDataDir, syncHostPlaybook: true, initialNumSteps: 5 });
+    assert.match(childAfterCompact.playbookInject, /\[ROLE: ADVISOR \/ PLANNER\]/, "原生 Swarm 子成员压缩后必须重注角色规范");
+
+    // 7) orchestrator_capabilities：传 conversationId 或 MCP 同项目省略 conversationId 均返回真实 complex 阵容，不误回全局 direct 空表，且不跨项目串台
+    await sync({ initialNumSteps: 505 });
+    const explicitCaps = slimMcpPayload("orchestrator_capabilities", await o.getCapabilities({ cwd, conversationId: conv }), { scope: "roster" });
+    assert.equal(explicitCaps.activeMode.orchestrationMode, "complex");
+    assert.equal(explicitCaps.activeMode.dispatchEnabled, true);
+    assert.ok(Object.keys(explicitCaps.presets).length > 0, "显式传 conversationId 应返回启用阵容");
+
+    const inferredMcpCaps = slimMcpPayload("orchestrator_capabilities", await o.getCapabilities({ cwd, _agentTowerSurface: "mcp" }), { scope: "roster" });
+    assert.equal(inferredMcpCaps.activeMode.orchestrationMode, "complex", "MCP 省略 conversationId 时应命中同项目活跃会话模式");
+    assert.ok(Object.keys(inferredMcpCaps.presets).length > 0);
+
+    const otherMcpCaps = slimMcpPayload("orchestrator_capabilities", await o.getCapabilities({ cwd: otherCwd, _agentTowerSurface: "mcp" }), { scope: "roster" });
+    assert.equal(otherMcpCaps.activeMode.orchestrationMode, "direct", "不同项目目录不得跨仓串用上一个活跃会话");
+    assert.deepEqual(otherMcpCaps.presets, {});
+
+    const rawUnboundUiCaps = await o.getCapabilities({ workspace: cwd });
+    assert.equal(rawUnboundUiCaps.activeMode.orchestrationMode, "direct", "非 MCP 面板未绑定查询保持全局默认");
+  } finally {
+    await o.shutdown();
+  }
+}));
+
+test("MCP 查询与派单都使用目标项目和当前调用窗口", () => withProjectSandbox("v010-mcp-project", async dir => {
+  const { o, cwd } = await open(dir, "repo", "direct");
+  const nested = project(cwd, "independent");
+  const appDataDir = path.join(dir, "host");
+  fs.mkdirSync(appDataDir);
+  const mcp = { cwd, appDataDir, _agentTowerSurface: "mcp" };
+  const mode = async params => (await o.getCapabilities({ ...mcp, ...params })).activeMode.orchestrationMode;
+  const direct = "direct-window", complex = "complex-window";
+  try {
+    await o.setConversationPolicy({ conversationId: complex, workspace: cwd, orchestrationMode: "complex" });
+    const sync = conversationId => o.getConversationPolicy({ cwd, conversationId, appDataDir, syncHostPlaybook: true });
+    await sync(complex);
+    assert.equal(await mode({ cwd: nested }), "direct", "嵌套 Git 仓库有独立的模式");
+    assert.equal(await mode({ cwd: nested, conversationId: complex }), "direct", "显式 ID 也不能混用另一个项目的模式和阵容");
+    assert.equal(await mode({ cwd: undefined }), "direct", "没有项目和会话线索的查询保持未绑定");
+    assert.equal(await mode({ cwd: path.join(dir, "missing") }), "direct", "无效 cwd 不能绑定全局最近窗口");
+    const sub = path.join(cwd, "src");
+    fs.mkdirSync(sub);
+    assert.equal(await mode({ cwd: sub }), "complex", "普通子目录仍属于同一仓库");
+    await o.getConversationPolicy({ cwd: nested, appDataDir, conversationId: "nested-window", syncHostPlaybook: true });
+    assert.equal(await mode({}), "complex", "另一个项目的 Hook 不能覆盖本项目最近活跃会话");
+    const calls = [];
+    engineFixture(o, calls);
+    const result = await o.delegateTask({ ...mcp, task: "read source", presetKey: "executor_codex", isolation: "shared", mode: "wait" });
+    assert.equal(result.status, "completed", "压缩后首个 MCP 调用尚未写入转录时仍可按查询到的模式派单");
+    assert.equal(calls.length, 1);
+    await sync(direct);
+    const logs = path.join(appDataDir, "brain", complex, ".system_generated", "logs");
+    fs.mkdirSync(logs, { recursive: true });
+    const transcript = path.join(logs, "transcript.jsonl");
+    fs.writeFileSync(transcript, JSON.stringify({
+      type: "PLANNER_RESPONSE", tool_calls: [{ name: "orchestrator_capabilities", args: { cwd } }],
+    }) + "\n");
+    await sync(direct);
+    assert.equal(await mode({}), "complex", "同项目另一窗口的最近 Hook 不得覆盖本次调用证据");
+    fs.appendFileSync(transcript, JSON.stringify({ type: "GENERIC", content: "returned" }) + "\n");
+    assert.equal(await mode({}), "direct", "已返回的旧调用不能抢占另一个窗口");
+    const unscopedCall = JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "orchestrator_capabilities", args: {} }] }) + "\n";
+    fs.appendFileSync(transcript, unscopedCall);
+    const noArgs = await o.getCapabilities({ ...mcp, cwd: undefined });
+    assert.equal(noArgs.activeMode.orchestrationMode, "direct");
+    assert.equal(noArgs.projectConfig.workspace, null, "另一个窗口有无参调用在途时也不能为未绑定请求猜测项目");
+  } finally {
+    await o.shutdown();
+  }
+}));
+
+test("转录匹配区分同前缀项目和工具正文", () => withProjectSandbox("v010-caller-path", dir => {
+  const cwd = path.join(dir, "repo");
+  const write = (id, step, age) => {
+    const logs = path.join(dir, "brain", id, ".system_generated", "logs");
+    fs.mkdirSync(logs, { recursive: true });
+    const file = path.join(logs, "transcript.jsonl");
+    fs.writeFileSync(file, JSON.stringify(step) + "\n");
+    const time = new Date(Date.now() - age);
+    fs.utimesSync(file, time, time);
+  };
+  const call = cwd => ({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "delegate_task", args: { cwd } }] });
+  write("caller", call(cwd), 3000);
+  write("sibling", call(cwd + "-other"), 2000);
+  write("output", { type: "GENERIC", content: JSON.stringify(call(cwd)) }, 1000);
+  assert.equal(inferCallingHostConversation({ appDataDir: dir, cwd }), "caller");
+}));
+
+test("水位在打开失败时可重试，识别保留两端锚点的原子轮转", t => withProjectSandbox("v010-roll-race", dir => {
+  const id = "rotating", logs = path.join(dir, "brain", id, ".system_generated", "logs");
+  fs.mkdirSync(logs, { recursive: true });
+  const file = path.join(logs, "transcript.jsonl");
+  const watermark = () => readTranscriptCompactionWatermark(id, dir);
+  const edge = JSON.stringify({ type: "GENERIC", content: "a".repeat(640) }) + "\n";
+  fs.writeFileSync(file, edge + edge);
+  assert.equal(watermark(), "0:0:-1");
+  fs.appendFileSync(file, JSON.stringify({ type: "CHECKPOINT", step_index: 3 }) + "\n");
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (...args) => {
+    if (args[0] === file) throw Object.assign(new Error("rotation"), { code: "ENOENT" });
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(watermark(), "0:0:-1");
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(watermark(), "0:1:3");
+  const ordinary = JSON.stringify({ type: "GENERIC" }).padEnd(128) + "\n";
+  const checkpoint = JSON.stringify({ type: "CHECKPOINT", step_index: 8 }).padEnd(128) + "\n";
+  fs.writeFileSync(file, edge + ordinary + edge);
+  const before = watermark();
+  fs.renameSync(file, file + ".old");
+  fs.writeFileSync(file, edge + checkpoint + edge);
+  assert.notEqual(watermark(), before);
+  assert.match(watermark(), /:1:8$/);
+}));

@@ -1,9 +1,10 @@
-import { closeSync, constants, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { createHash } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import { assertReadOnlySupport } from "../catalog.mjs";
+import { child } from "../storage-paths.mjs";
 export { buildAgyPinnedModelId } from "../catalog.mjs";
 import { captureNoWindow, classifyErrorCategory, resolveHostAgentApiBinary, safeEngineError } from "./proc-utils.mjs";
 
@@ -472,7 +473,138 @@ function readHeadTextSync(filePath, maxBytes = 24576) {
 
 const SUBAGENT_SCAN_CHUNK_BYTES = 256 * 1024;
 const INVOKE_SUBAGENT_ASCII = Buffer.from("invoke_subagent");
+const CHECKPOINT_WORD_ASCII = Buffer.from("CHECKPOINT");
 const subagentScanBuffer = Buffer.allocUnsafe(SUBAGENT_SCAN_CHUNK_BYTES);
+const compactionWatermarkCache = new Map();
+
+function readSliceDigestSync(fd, offset, length) {
+  if (length <= 0) return "";
+  const buf = Buffer.allocUnsafe(length);
+  const actual = readSync(fd, buf, 0, length, offset);
+  if (actual <= 0) return "";
+  return createHash("sha256").update(buf.subarray(0, actual)).digest("hex").slice(0, 16);
+}
+
+/**
+ * Compute a fast incremental compaction watermark (`rollEpoch:checkpointCount:lastCheckpointStep`)
+ * from `<appDataDir>/brain/<conversationId>/.system_generated/logs/transcript.jsonl`.
+ * Antigravity `/compact` and mid-turn auto-compaction append `{"type":"CHECKPOINT",...}` without
+ * shrinking `initialNumSteps`, or may roll/truncate older head records.
+ */
+export function readTranscriptCompactionWatermark(conversationId, appDataDir) {
+  const convId = String(conversationId || "").trim();
+  if (!convId || path.basename(convId) !== convId || convId === "." || convId === "..") return null;
+  const rootDir = resolveDefaultAppDataDir(appDataDir);
+  let fd, cached;
+  try {
+    const trPath = child(path.join(rootDir, "brain"), convId, ".system_generated", "logs", "transcript.jsonl");
+    const st = statSync(trPath);
+    if (!st.isFile()) return null;
+    const stampOf = s => `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+    const stamp = stampOf(st);
+    cached = compactionWatermarkCache.get(trPath);
+    if (cached?.stamp === stamp) return cached.watermark;
+    fd = openSync(trPath, NOFOLLOW_READ | (constants.O_NONBLOCK ?? 0));
+    if (stampOf(fstatSync(fd)) !== stamp) return cached?.watermark ?? null;
+    let rollEpoch = cached?.rollEpoch || 0;
+    let canResume = false;
+    if (cached?.size) {
+      const anchorLen = Math.min(512, cached.size);
+      canResume = st.dev === cached.dev && st.ino === cached.ino && st.size >= cached.size &&
+        readSliceDigestSync(fd, 0, anchorLen) === cached.headDigest &&
+        readSliceDigestSync(fd, cached.size - anchorLen, anchorLen) === cached.seamDigest;
+      if (!canResume) rollEpoch += 1;
+    }
+
+    let offset = canResume ? cached.scannedOffset : 0;
+    let checkpointCount = canResume ? cached.checkpointCount : 0;
+    let lastCheckpointStep = canResume ? cached.lastCheckpointStep : -1;
+    let scannedOffset = offset;
+    let carryChunks = [];
+
+    const inspectLine = (line) => {
+      if (!line || !line.includes("CHECKPOINT")) return;
+      let step;
+      try {
+        step = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (step?.type !== "CHECKPOINT") return;
+      checkpointCount += 1;
+      if (typeof step.step_index === "number" && Number.isFinite(step.step_index)) {
+        lastCheckpointStep = step.step_index;
+      }
+    };
+
+    const inspectSlice = (slice) => {
+      if (slice.indexOf(CHECKPOINT_WORD_ASCII) === -1) return;
+      for (const line of slice.toString("utf8").split(/\r?\n/)) {
+        inspectLine(line);
+      }
+    };
+
+    while (offset < st.size) {
+      const toRead = Math.min(SUBAGENT_SCAN_CHUNK_BYTES, st.size - offset);
+      const actual = readSync(fd, subagentScanBuffer, 0, toRead, offset);
+      if (actual <= 0) return cached?.watermark ?? null;
+      const fresh = subagentScanBuffer.subarray(0, actual);
+      offset += actual;
+      const lastNewline = fresh.lastIndexOf(0x0a);
+      if (lastNewline < 0) {
+        carryChunks.push(Buffer.from(fresh));
+        continue;
+      }
+      const headPart = fresh.subarray(0, lastNewline);
+      const slice = carryChunks.length ? Buffer.concat([...carryChunks, headPart]) : headPart;
+      inspectSlice(slice);
+      const tailStart = lastNewline + 1;
+      scannedOffset = offset - (actual - tailStart);
+      carryChunks = tailStart < actual ? [Buffer.from(fresh.subarray(tailStart))] : [];
+    }
+
+    let finalCount = checkpointCount;
+    let finalStep = lastCheckpointStep;
+    if (carryChunks.length) {
+      const trailing = carryChunks.length === 1 ? carryChunks[0] : Buffer.concat(carryChunks);
+      if (trailing.indexOf(CHECKPOINT_WORD_ASCII) !== -1) {
+        try {
+          const step = JSON.parse(trailing.toString("utf8"));
+          if (step?.type === "CHECKPOINT") {
+            finalCount += 1;
+            if (typeof step.step_index === "number" && Number.isFinite(step.step_index)) {
+              finalStep = step.step_index;
+            }
+          }
+        } catch {}
+      }
+    }
+
+    const anchorLen = Math.min(512, st.size);
+    const headDigest = readSliceDigestSync(fd, 0, anchorLen);
+    const seamDigest = readSliceDigestSync(fd, st.size - anchorLen, anchorLen);
+    const watermark = `${rollEpoch}:${finalCount}:${finalStep}`;
+    if (stampOf(fstatSync(fd)) !== stamp) return cached?.watermark ?? null;
+    rememberTranscriptResult(compactionWatermarkCache, trPath, {
+      stamp,
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      scannedOffset,
+      headDigest,
+      seamDigest,
+      rollEpoch,
+      checkpointCount,
+      lastCheckpointStep,
+      watermark,
+    }, 256);
+    return watermark;
+  } catch {
+    return cached?.watermark ?? null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
 
 function inspectSubagentLine(line, pendingCalls, outputs) {
   if (!line) return;
@@ -685,6 +817,8 @@ export function inferCallingHostConversation({
   maxAgeMs = 60000,
   allowBlindLatest = false,
   strictIncomplete = true,
+  acceptCandidate,
+  toolName = "",
 } = {}) {
   const rootDir = resolveDefaultAppDataDir(appDataDir);
   const brainDir = path.join(rootDir, "brain");
@@ -711,29 +845,56 @@ export function inferCallingHostConversation({
 
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const top = candidates.slice(0, 8);
-  const normalizedCwd = String(cwd || "").trim().replace(/\\/g, "/").toLowerCase();
+  const pathKey = value => {
+    if (typeof value !== "string" || !value) return "";
+    const normalized = path.normalize(value).replace(/[\\/]$/, "");
+    return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  };
+  const target = pathKey(cwd);
+  const normalizeTail = text => process.platform === "win32" ? text.replace(/\\+/g, "/").toLowerCase() : text;
+  const cwdMention = target && new RegExp(RegExp.escape(normalizeTail(target)) + String.raw`(?=$|\s|[/\\]?["'\x60])`);
+  const hasTowerCall = (tail) => (
+    tail.includes("delegate_task") ||
+    tail.includes("delegate_parallel_batch") ||
+    tail.includes("thread_launch") ||
+    tail.includes("review_code") ||
+    tail.includes("orchestrator_capabilities") ||
+    tail.includes("agent-tower")
+  );
 
+  const matches = [];
   for (const item of top) {
     const tail = readTailTextSync(item.trPath, 16384);
-    if (!tail) continue;
-    if (
-      tail.includes("delegate_task") ||
-      tail.includes("delegate_parallel_batch") ||
-      tail.includes("thread_launch") ||
-      tail.includes("review_code") ||
-      tail.includes("agent-tower")
-    ) {
-      return resolveConversationRoot(item.convId, rootDir, { strictIncomplete });
-    }
-  }
-
-  if (normalizedCwd) {
-    for (const item of top) {
-      const tail = readTailTextSync(item.trPath, 16384).replace(/\\\\/g, "/").toLowerCase();
-      if (tail.includes(normalizedCwd)) {
-        return resolveConversationRoot(item.convId, rootDir, { strictIncomplete });
+    const toolMention = hasTowerCall(tail);
+    let projectCall = false;
+    if (target && toolMention) {
+      let returnedTools = 0;
+      for (const line of tail.trimEnd().split("\n").reverse()) {
+        let step;
+        try { step = JSON.parse(line); } catch { continue; }
+        if (step?.type === "CHECKPOINT" || step?.type === "USER_INPUT") break;
+        if (step?.type === "GENERIC") returnedTools++;
+        if (step?.type !== "PLANNER_RESPONSE") continue;
+        projectCall = Array.isArray(step.tool_calls) && step.tool_calls.slice(returnedTools).some(call => {
+          if (typeof call?.name !== "string" || !hasTowerCall(call.name)) return false;
+          if (toolName && !call.name.endsWith(toolName)) return false;
+          const args = normalizeTranscriptToolArgs(call.args);
+          return !args?.conversationId && !args?.parentConversationId && pathKey(args?.cwd || args?.workspace) === target;
+        });
+        break;
       }
     }
+    const pathMention = cwdMention && cwdMention.test(normalizeTail(tail));
+    if (projectCall || toolMention || pathMention) matches.push({
+      ...item, projectCall, toolMention, projectMention: Boolean(toolMention && pathMention),
+    });
+  }
+
+  matches.sort((a, b) => Number(b.projectCall) - Number(a.projectCall) ||
+    Number(b.projectMention) - Number(a.projectMention) || Number(b.toolMention) - Number(a.toolMention));
+  for (const item of matches) {
+    const root = resolveConversationRoot(item.convId, rootDir, { strictIncomplete });
+    if (root === null || !acceptCandidate || acceptCandidate(root, item)) return root;
   }
 
   return allowBlindLatest && top[0] ? resolveConversationRoot(top[0].convId, rootDir, { strictIncomplete }) : "";

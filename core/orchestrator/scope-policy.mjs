@@ -6,7 +6,13 @@ import {
   assembleSpecPrompt, hasActiveProjectSpecs, hasCouncilsIndex, hasPlansIndex, inspectSpecPath, projectSpecFileStamps,
   readOnlyGit, readPlanDocument, readProjectSpecs, resolveEvolutionIndexPath, resolveRoadmapDocPath, specSelection,
 } from "../spec-context.mjs";
-import { inferCallingHostConversation, readNativeSwarmSnapshot, resolveConversationRoot, resolveDefaultAppDataDir } from "../engines/agy-native.mjs";
+import {
+  inferCallingHostConversation,
+  readNativeSwarmSnapshot,
+  readTranscriptCompactionWatermark,
+  resolveConversationRoot,
+  resolveDefaultAppDataDir,
+} from "../engines/agy-native.mjs";
 import {
   ACTIVE_RUN_STATUSES,
   ROOT_REJECTION_TEXT,
@@ -88,6 +94,7 @@ export function createScopePolicyModule(ctx) {
   // Explicit host workspace hints take precedence over an implicit binding to the default DB.
   const policyWorkspaces = new Map();
   const pendingPlaybookCommits = new Map();
+  const recentProjectHosts = new Map();
   let lastActiveHost = { rootConversationId: "", workspace: "", updatedAt: 0 };
   const lastActiveHostTtlMs = 30 * 60 * 1000;
 
@@ -209,6 +216,12 @@ export function createScopePolicyModule(ctx) {
       workspace: refined,
       updatedAt: Date.now(),
     };
+    if (refined) {
+      const project = projectPathKey(resolveSyncWorkspace(refined));
+      recentProjectHosts.delete(project);
+      recentProjectHosts.set(project, lastActiveHost);
+      if (recentProjectHosts.size > 256) recentProjectHosts.delete(recentProjectHosts.keys().next().value);
+    }
   }
 
   function getLastActiveHost() {
@@ -362,7 +375,40 @@ export function createScopePolicyModule(ctx) {
 
   function withDispatchConversation(params) {
     if (params.conversationId || params.parentConversationId || params.parentThreadId || params.threadId || params._skipInferConversation) return params;
+    if (params._agentTowerSurface === "mcp" && (params.cwd || params.workspace)) {
+      const workspace = configWorkspace({ cwd: params.cwd || params.workspace });
+      return inferProjectConversation(params, workspace);
+    }
     const conversationId = resolveEffectiveRootConversationId({ cwd: executionRoot(params), appDataDir: params.appDataDir, allowInfer: true });
+    return conversationId ? { ...params, conversationId } : params;
+  }
+
+  function resolveCapabilitiesConversation(params = {}, workspace = "") {
+    if (params._agentTowerSurface !== "mcp" || !workspace) return params;
+    if (params.conversationId || params.parentConversationId || params.parentThreadId || params.threadId) {
+      const bound = getBoundPolicyWorkspace(policyRoot(params));
+      return bound && projectPathKey(resolveSyncWorkspace(bound)) !== projectPathKey(workspace) ? { workspace } : params;
+    }
+    return inferProjectConversation(params, workspace, "orchestrator_capabilities");
+  }
+
+  function inferProjectConversation(params, workspace, toolName) {
+    if (!workspace) return params;
+    const projectKey = projectPathKey(workspace);
+    const sameProject = candidate => Boolean(candidate && projectPathKey(resolveSyncWorkspace(candidate)) === projectKey);
+    const recent = recentProjectHosts.get(projectKey);
+    const fallback = recent && Date.now() - recent.updatedAt < lastActiveHostTtlMs &&
+      sameProject(getBoundPolicyWorkspace(recent.rootConversationId)) ? recent.rootConversationId : "";
+    const appDataDir = resolveDefaultAppDataDir(params.appDataDir || ctx.hostContext.appDataDir, ctx.hostSync.buildHostEnvForDriver());
+    const inferred = inferCallingHostConversation({
+      appDataDir, cwd: params.cwd || workspace, toolName, strictIncomplete: false,
+      acceptCandidate(root, { projectCall }) {
+        if (fallback && !projectCall) return false;
+        const bound = getBoundPolicyWorkspace(root) || hostProjectRoot(root, {});
+        return bound ? sameProject(bound) : projectCall;
+      },
+    });
+    const conversationId = inferred || fallback;
     return conversationId ? { ...params, conversationId } : params;
   }
 
@@ -531,6 +577,21 @@ export function createScopePolicyModule(ctx) {
     return { ...base, playbookInject, playbookCommitToken };
   }
 
+  function detectHostCompaction(conversationId, previous, lastInitialNumSteps, params = {}) {
+    const compactionWatermark = readTranscriptCompactionWatermark(conversationId, params.appDataDir || ctx.hostContext?.appDataDir);
+    const stepShrank = previous?.lastInitialNumSteps != null && typeof lastInitialNumSteps === "number" &&
+      lastInitialNumSteps < previous.lastInitialNumSteps;
+    const watermarkAdvanced = Boolean(previous && compactionWatermark && (
+      previous.compactionWatermark != null
+        ? compactionWatermark !== previous.compactionWatermark
+        : !compactionWatermark.startsWith("0:0:")
+    ));
+    return {
+      compacted: stepShrank || watermarkAdvanced,
+      compactionWatermark: compactionWatermark ?? previous?.compactionWatermark ?? null,
+    };
+  }
+
   function nativeChildPlaybook({ base, root, caller, params }) {
     const thread = ctx.hostSync.findThreadByHostConversationId(caller);
     const snapshot = ctx.latestSwarmSnapshots.get(root) || ctx.latestSwarmSnapshots.get(root.toLowerCase());
@@ -582,6 +643,7 @@ export function createScopePolicyModule(ctx) {
     const matchedPreset = matchedPresetKey ? ctx.db.getProjectRoster(rosterRoot).presets[matchedPresetKey] : null;
     const rawRole = ticket?.role || matchedPreset?.group || thread?.role || "executor";
     const role = rawRole === "reviewer" ? "review" : rawRole;
+    if (role === "curator" && !specEnabled) return { ...base, playbookInject: null };
     const selection = specSelection(ticket || thread?.meta || {});
     const inventory = specEnabled ? readProjectSpecs(checkout, repoRoot) : undefined;
     let planDoc;
@@ -604,10 +666,10 @@ export function createScopePolicyModule(ctx) {
     const contextHash = createHash("sha256").update(JSON.stringify([ticket?.handoffId || "", playbookInject])).digest("hex");
     const key = caller.toLowerCase();
     const previous = ctx.playbookFingerprints.get(key);
-    const compacted = typeof params.initialNumSteps === "number" && previous?.lastInitialNumSteps != null &&
-      params.initialNumSteps < previous.lastInitialNumSteps;
+    const childSteps = typeof params.initialNumSteps === "number" ? params.initialNumSteps : previous?.lastInitialNumSteps;
+    const { compacted, compactionWatermark } = detectHostCompaction(caller, previous, childSteps, params);
     const next = { fingerprint: `native-child:${contextHash}`, modeFingerprint: "native-child", contextHash,
-      lastInitialNumSteps: typeof params.initialNumSteps === "number" ? params.initialNumSteps : previous?.lastInitialNumSteps };
+      lastInitialNumSteps: childSteps, compactionWatermark };
     return playbookResponse({ base, root, key, next,
       playbookInject: previous && !compacted && previous.contextHash === contextHash ? null : playbookInject, params });
   }
@@ -668,8 +730,8 @@ export function createScopePolicyModule(ctx) {
         playbookInject: buildModePlaybook({ orchestrationMode }),
       });
     }
+    const { compacted, compactionWatermark } = detectHostCompaction(root, previous, lastInitialNumSteps, params);
     const specEnabled = Boolean(workspace && ctx.db.isProjectSpecEnabled(workspace));
-    const compacted = previous?.lastInitialNumSteps != null && lastInitialNumSteps < previous.lastInitialNumSteps;
     const direct = orchestrationMode === "direct";
     const docPaths = direct ? DIRECT_DOC_PATHS : orchestrationMode === "relay" ? RELAY_DOC_PATHS : COMPLEX_DOC_PATHS;
     const globalSettingsStamp = ctx.dataDir ? fileStamp(path.join(ctx.dataDir, "global-settings.json")) : null;
@@ -679,6 +741,7 @@ export function createScopePolicyModule(ctx) {
       workspace ? docPaths.map(rel => fileStamp(path.join(workspace, rel))) : []]);
     if (!compacted && previous?.fastSig === fastSig) {
       previous.lastInitialNumSteps = lastInitialNumSteps;
+      if (compactionWatermark != null) previous.compactionWatermark = compactionWatermark;
       activeMode = structuredClone(previous.activeMode);
       activeMode.queueFrozen = !policy.dispatchEnabled && counts.queuedCount > 0;
       return { ...responseBase(), playbookInject: null };
@@ -696,7 +759,9 @@ export function createScopePolicyModule(ctx) {
     // Hash the rendered playbook so wording or roster model changes re-inject even without a preset revision bump.
     const candidateModeBlock = direct ? "" : renderPlaybook();
     const playbookHash = direct ? "" : createHash("sha256").update(candidateModeBlock).digest("hex").slice(0, 12);
-    const modeFingerprint = direct ? `direct:${specEnabled}` : `${MODE_PLAYBOOK_REVISION}:${orchestrationMode}:${settings.presetRevision || 0}:${specEnabled}:${playbookHash}`;
+    const modeFingerprint = direct
+      ? `direct:${specEnabled}`
+      : `${MODE_PLAYBOOK_REVISION}:${orchestrationMode}:${policy.policyRevision || 0}:${settings.presetRevision || 0}:${specEnabled}:${playbookHash}`;
     const { projectContextBlock, contextHash } = readHostProjectContext(workspace, specEnabled, orchestrationMode);
     const needMode = direct
       ? Boolean(previous && previous.modeFingerprint.split(":")[0] !== "direct")
@@ -707,6 +772,7 @@ export function createScopePolicyModule(ctx) {
       modeFingerprint,
       contextHash,
       lastInitialNumSteps,
+      compactionWatermark,
       hasInjected: Boolean(needMode || needContext || previous?.hasInjected),
       fastSig,
       activeMode: structuredClone(readActiveMode()),
@@ -898,6 +964,7 @@ export function createScopePolicyModule(ctx) {
     promoteUmbrellaWorkspace,
     readConversationPolicy,
     refineUmbrellaWorkspace,
+    resolveCapabilitiesConversation,
     resolveEffectiveRootConversationId,
     setConversationPolicy,
     threadPolicyRoot,

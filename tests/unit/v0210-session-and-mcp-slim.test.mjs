@@ -336,6 +336,7 @@ test("v0.2.10 MCP Schema 去重纠偏与出口瘦身", async () => {
   }
   const capabilities = tool("orchestrator_capabilities");
   assert.doesNotMatch(capabilities.description, /建议首次派单前调用|9 大角色/);
+  assert.deepEqual(capabilities.inputSchema.properties.conversationId, { type: "string" });
   assert.deepEqual(capabilities.inputSchema.properties.scope.enum, ["roster", "full"]);
   assert.equal(capabilities.inputSchema.properties.scope.default, "roster");
   const worktreeDiff = tool("worktree_diff").inputSchema.properties;

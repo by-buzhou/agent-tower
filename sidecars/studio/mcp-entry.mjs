@@ -180,6 +180,7 @@ export const MCP_TOOLS = Object.freeze([
       type: 'object',
       properties: {
         cwd: { type: 'string', description: '附带该项目只读规范摘要。' },
+        conversationId: { type: 'string' },
         scope: { type: 'string', enum: ['roster', 'full'], default: 'roster' },
         search: { type: 'string' },
         refresh: { type: 'boolean', description: '强制重新探测本机引擎目录（不启动 agy acp）。' },

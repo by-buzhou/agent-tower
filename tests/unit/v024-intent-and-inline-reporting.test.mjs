@@ -39,7 +39,7 @@ function tenMemberRoster() {
 test("v0.2.4 三档 Playbook：自然融合白话取代段末白话解读，意图前置分流与上限池选人", () => {
   const { presets, modeProfiles, total } = tenMemberRoster();
   assert.equal(total, 10);
-  assert.equal(MODE_PLAYBOOK_REVISION, 7);
+  assert.equal(MODE_PLAYBOOK_REVISION, 9);
   assert.match(INLINE_PLAIN_REPORT_RULE, /自然融合白话汇报/);
   const render = (orchestrationMode, profiles = modeProfiles, specEnabled) => buildModePlaybook({ orchestrationMode, presets, modeProfiles: profiles, presetRevision: 7, specEnabled });
   const direct = render("direct");
@@ -59,10 +59,16 @@ test("v0.2.4 三档 Playbook：自然融合白话取代段末白话解读，意�
   assert.match(direct, /\n4\. 自然融合白话汇报/);
   const closed = render("complex", { ...modeProfiles, complex: { ...modeProfiles.complex,
     advisor: { ...modeProfiles.complex.advisor, stageEnabled: false }, reviewer: { ...modeProfiles.complex.reviewer, stageEnabled: false } } });
+  assert.match(relay, /L0 .*<=4核心文件\(不含单测\)0派直答、跑快检快测/);
+  assert.match(relay, /L1 单域强耦合1人shared，禁拆源码与单测/);
+  assert.doesNotMatch(relay, /<=2简单文件微调/);
+  for (const text of [complex, closed]) {
+    assert.match(text, /L0 .*<=2简单文件微调\(不含单测\)0派直答、跑快检快测/);
+    assert.match(text, /L1 状态机\/跨模块或单域强耦合1人shared，禁拆源码与单测/);
+    assert.doesNotMatch(text, /<=4核心文件/);
+  }
   for (const text of [relay, complex, closed]) {
     assert.match(text, /可用上限池/);
-    assert.match(text, /L0 .*<=4核心文件\(不含单测\)0派直答、跑快检快测/);
-    assert.match(text, /L1 .*强耦合1人shared，禁拆源码与单测/);
     assert.match(text, /L2 .*低耦合.*agent-tower-plan.*Worktree.*worktree_diff.*worktree_integrate绕开★宿主原生成员.*hostActions \+ workspace: "share"/);
     assert.doesNotMatch(text, />=6文件/);
     assert.match(text, /点名→★\(单兵\/并派主力\)/);
@@ -215,18 +221,33 @@ test("v0.2.4 随包规则、README、配置页与本仓业务规范同步自然�
   assert.match(agentsDoc, /先说效果再带机制与风险.*禁段末白话与口头禅.*简答\/子 Agent 豁免/);
   assert.doesNotMatch(agentsDoc, /agent-tower-plan|agent-tower-council|worktree_integrate|review_code|finalReport|spec_curation/);
   const towerSkill = read("skills/agent-tower/SKILL.md");
-  assert.ok(Buffer.byteLength(towerSkill) <= 3200, `skills/agent-tower/SKILL.md 超过 3200 B（当前 ${Buffer.byteLength(towerSkill)} B）`);
   assert.match(towerSkill, /常驻规则 rules\/AGENTS\.md 已生效时免读/);
   assert.match(towerSkill, /默认 `mode: "async"` 立即返回 `taskId` 后台执行[\s\S]*`task_status`[\s\S]*`mode: "wait"`[\s\S]*`timeoutMs`/);
-  assert.match(towerSkill, /核心源码 `<= 4` 个文件明确改动[\s\S]*单领域强耦合改动[\s\S]*严禁把源码与单测或强耦合样式劈进隔离 Worktree 盲写[\s\S]*每轨自带本层单测/);
+  assert.match(towerSkill, /`relay` 核心源码 `<= 4` 个文件明确改动、`complex` 简单文件微调 `<= 2` 个走 0 派直答[\s\S]*单领域强耦合改动（及 `complex` 下状态机、跨模块逻辑）[\s\S]*严禁把源码与单测或强耦合样式劈进隔离 Worktree 盲写[\s\S]*每轨自带本层单测/);
   assert.doesNotMatch(towerSkill, /跨模块 `>= 6` 个文件/);
-  const councilSkill = read("skills/agent-tower-council/SKILL.md");
-  assert.ok(Buffer.byteLength(councilSkill) <= 3200, `skills/agent-tower-council/SKILL.md 超过 3200 B（当前 ${Buffer.byteLength(councilSkill)} B）`);
   const planSkill = read("skills/agent-tower-plan/SKILL.md");
-  assert.ok(Buffer.byteLength(planSkill) <= 3200, `skills/agent-tower-plan/SKILL.md 超过 3200 B（当前 ${Buffer.byteLength(planSkill)} B）`);
+  const bundledSkillDirs = fs.readdirSync(path.join(repoRoot, "skills"), { withFileTypes: true })
+    .filter(entry => entry.isDirectory())
+    .map(entry => entry.name)
+    .sort();
+  assert.ok(bundledSkillDirs.length <= 4, `随包顶层技能数量不得超过 4 个（当前 ${bundledSkillDirs.length}）`);
+  let totalSkillFrontmatterBytes = 0;
+  for (const dirName of bundledSkillDirs) {
+    const rawSkill = read(`skills/${dirName}/SKILL.md`);
+    const skillBytes = Buffer.byteLength(rawSkill);
+    assert.ok(skillBytes <= 3200, `skills/${dirName}/SKILL.md 超过 3200 B（当前 ${skillBytes} B）`);
+    const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(rawSkill);
+    assert.ok(fmMatch, `skills/${dirName}/SKILL.md 缺少 YAML Frontmatter`);
+    totalSkillFrontmatterBytes += Buffer.byteLength(fmMatch[0]);
+    const description = /^description:([^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*)/m.exec(fmMatch[1])?.[1] ?? "";
+    assert.match(description, /未接管[\s\S]*passthrough[\s\S]*direct[\s\S]*免读/, `skills/${dirName}/SKILL.md 描述需声明未接管/passthrough/direct 免读`);
+    assert.match(description, /<agent_tower_mode\b/, `skills/${dirName}/SKILL.md 描述需声明 <agent_tower_mode> 激活门禁`);
+    if (dirName === "agent-tower-council") assert.match(description, /complex[\s\S]*分歧/);
+  }
+  assert.ok(totalSkillFrontmatterBytes <= 1024, `随包技能 Frontmatter 总目录税超过 1024 B（当前 ${totalSkillFrontmatterBytes} B）`);
   assert.match(planSkill, /按耦合度拆轨/);
-  assert.match(planSkill, /核心源码 `<= 4` 文件明确改动（顺带改断言的单测不计入拆单门槛）/);
-  assert.match(planSkill, /单兵执行[\s\S]*未点名时默认选 ★ 首选[\s\S]*严禁把源码与单测、HTML\/JS 与 CSS 硬劈成隔离 Worktree 盲写/);
+  assert.match(planSkill, /`relay` 核心源码 `<= 4` 文件明确改动 \/ `complex` `<= 2` 简单文件微调/);
+  assert.match(planSkill, /单兵执行[\s\S]*单领域强耦合（及 `complex` 状态机\/跨模块逻辑）[\s\S]*未点名时默认选 ★ 首选[\s\S]*严禁把源码与单测、HTML\/JS 与 CSS 硬劈成隔离 Worktree 盲写/);
   assert.match(planSkill, /仅当任务天然包含 2 个及以上接口边界清晰、彼此低耦合的独立模块[\s\S]*每轨自带本层单测（严禁把单测单拆成一条隔离轨）/);
   assert.match(planSkill, /默认异步返回 `taskId`[\s\S]*`task_status`/);
   assert.doesNotMatch(planSkill, /当改动涉及 >= 6 个文件|强制拆成 2～3 路并发执行轨/);

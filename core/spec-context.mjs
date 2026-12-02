@@ -728,8 +728,15 @@ export function buildCuratorStaticProbe(root, { curatedHead = "", specLimits } =
   const limits = normalizeSpecQuotaLimits(specLimits);
   const specs = readProjectSpecs(root).specs.filter(spec => PROJECT_KINDS.includes(spec.kind));
   const changed = recentChangedPaths(root, curatedHead);
-  if (!specs.length && !changed.length) return "";
-  const { files, partial } = specs.length ? collectWorkspaceFiles(root) : { files: [], partial: false };
+  if (!specs.length) {
+    const bootLines = [
+      `- 规范总水位：共 0 篇（冷启动空仓，单篇上限 ${limits.singleMaxBytes}B，总预算 ${limits.totalMaxBytes}B）`,
+      `- 冷启动建规指南：首建精控 <= 5 篇（无跨版本硬约束直接 no_change）；02-coding 仅提炼目录/架构/测试硬不变量，01-business 无用户明确原话严禁凭代码脑补；每篇 scopes 仅绑直接主责路径（严禁绑全局公共枢纽或宽泛 **），仅底层架构死线标 required: true，禁塞宽泛口头 tags`,
+      changed.length && `- 近期变更文件(${changed.length})：${changed.slice(0, 10).join(", ")}${changed.length > 10 ? " ..." : ""}`,
+    ].filter(Boolean);
+    return `[CURATOR STATIC PROBE]\n${bootLines.join("\n")}`;
+  }
+  const { files, partial } = collectWorkspaceFiles(root);
   const drift = [], dead = [], highWater = [];
   let totalBytes = 0, bizCount = 0, codCount = 0, reqCount = 0;
   for (const spec of specs) {

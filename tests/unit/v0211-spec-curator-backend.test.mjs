@@ -62,7 +62,7 @@ specTest("维护官角色卡独家注入，首装预填外部引擎，窄 argv �
   assert.equal(full.meta.inlineCount, 0);
   assert.equal(full.meta.summaryCount, 0);
   assert.deepEqual(full.meta.items.map(item => item.key), ["plugin/curator"]);
-  assert.doesNotMatch(full.prompt, /PROJECT_SPEC_ONLY|TRELLIS_ONLY|\[EVOLUTION INDEX\]|\[EVOLUTION MATCHES\]|docs\/evolution\/INDEX\.md/);
+  assert.doesNotMatch(full.prompt, /PROJECT_SPEC_ONLY|TRELLIS_ONLY|冷启动建规指南|\[EVOLUTION INDEX\]|\[EVOLUTION MATCHES\]|docs\/evolution\/INDEX\.md/);
   write(dir, ".agent-tower/docs/evolution/INDEX.md", "| 版本 | 关键模块与检索关键词 |\n| --- | --- |\n| v1.0.0 | rule |");
   const withIndex = assembleSpecPrompt(opts).full.prompt;
   assert.equal(withIndex.match(/^\[EVOLUTION INDEX\]$/gm)?.length, 1);
@@ -426,6 +426,16 @@ specTest("静态漂移探针识别改动撞域、跨语言 tests、死符号、�
   write(root, "src/order.mjs", "export const ok = 1;\n");
   write(root, "tests/py/test_orders.py", "def test_ok(): pass\n");
   write(root, ".agent-tower/councils/2026-11-25-secret.md", "SECRET_COUNCIL");
+  const coldProbe = buildCuratorStaticProbe(root);
+  assert.match(coldProbe, /\[CURATOR STATIC PROBE\]/);
+  assert.match(coldProbe, /规范总水位：共 0 篇（冷启动空仓，单篇上限 2048B，总预算 16384B）/);
+  assert.match(coldProbe, /冷启动建规指南：首建精控 <= 5 篇[\s\S]*02-coding[\s\S]*01-business[\s\S]*严禁绑全局公共枢纽或宽泛 \*\*/);
+  assert.match(coldProbe, /近期变更文件.*src\/order\.mjs/);
+  assert.match(coldProbe, /仅底层架构死线标 required: true/);
+  const cold = { cwd: root, inventory: readProjectSpecs(root), role: "curator", rawPrompt: "init", dynamicPrompt: "初始化规范" };
+  assert.match(assembleSpecPrompt(cold).full.prompt, /冷启动建规指南/);
+  assert.doesNotMatch(assembleSpecPrompt({ ...cold, transport: "argv" }).full.prompt, /冷启动建规指南/);
+  assert.doesNotMatch(assembleSpecPrompt({ ...cold, role: "executor" }).full.prompt, /冷启动建规指南/);
   write(root, ".agent-tower/spec/01-business/orders.md",
     markdown("orders", "ORDER_BODY_ `legacy_dead_flag` " + "x".repeat(1630), 'scopes: ["src/order.mjs"]\ntests: ["tests/py/test_orders.py"]\n'));
   write(root, ".agent-tower/spec/02-coding/stale.md",
@@ -433,6 +443,7 @@ specTest("静态漂移探针识别改动撞域、跨语言 tests、死符号、�
   const probe = buildCuratorStaticProbe(root);
   assert.match(probe, /\[CURATOR STATIC PROBE\]/);
   assert.match(probe, /规范总水位：共 2 篇/);
+  assert.doesNotMatch(probe, /冷启动建规指南/);
   assert.match(probe, /近期变更文件.*src\/order\.mjs/);
   assert.match(probe, /疑似漂移规范.*business\/orders \(\.agent-tower\/spec\/01-business\/orders\.md\) <= src\/order\.mjs/);
   assert.match(probe, /失效死路标告警.*coding\/stale.*scopes=\["src\/deleted-module\.mjs"\].*tests=\["missing-suite"\]/);
@@ -546,6 +557,7 @@ specTest("主会话在三种模式只提交提案，按会话隔离并在打回�
       await o.setConversationPolicy({ ...args, orchestrationMode });
       const initial = await curate("begin");
       assert.match(initial.prompt, /ROLE: SPEC CURATOR/);
+      assert.match(initial.prompt, /冷启动建规指南/);
       assert.equal(initial.curation.activeExecutorKind, "host_main");
       assert.equal((await curate("begin")).runId, initial.runId);
       await assert.rejects(curate("submit", { sessionId: "other", rawText: none }), { code: "CURATOR_SESSION_NOT_FOUND" });
@@ -708,6 +720,11 @@ specTest("锁模维护官从 Swarm 黑板结算，驻留成员再派只认新一
     assert.equal(state.pendingProposal, null);
     assert.equal(state.lastNoChange.runId, revision.runId);
     assert.equal((await o.getBootstrap(args)).specCuration.lastNoChange.runId, revision.runId);
+    // 同一驻留成员在项目停用规范后仍可能收到宿主下一轮 PreInvocation。
+    await curate("setEnabled", { enabled: false });
+    const disabledChild = o.getConversationPolicy({ ...args, conversationId: child, syncHostPlaybook: true });
+    assert.equal(disabledChild.playbookInject, null);
+    await curate("setEnabled", { enabled: true });
     const removed = await curate("trigger");
     assert.equal(removed.hostAction.tool, "post_message");
     putRoster(name, "manual");

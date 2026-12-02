@@ -2037,7 +2037,7 @@ export function normalizeMemberPool(rawPool = {}, activePresets = DEFAULT_ROLE_P
   }
   return result;
 }
-export const MODE_PLAYBOOK_REVISION = 7;
+export const MODE_PLAYBOOK_REVISION = 9;
 export const INLINE_PLAIN_REPORT_RULE = "自然融合白话汇报取代段末白话:先讲效果,带机制/文件/结果/风险,禁口头禅,简答/子Agent豁免。";
 export function modeRosterSummary(profile, activePresets, { preferred = false, descriptionLimit = 20, compact = false } = {}) {
   const keys = Array.isArray(profile?.enabledKeys) ? profile.enabledKeys : [];
@@ -2078,7 +2078,9 @@ export function buildModePlaybook({ orchestrationMode, presetRevision = 0, prese
   const activePresets = mergeActivePresets(presets, [], { rosterVersion: presets === undefined ? 1 : 2 });
   const profile = normalizeModeProfiles(modeProfiles, activePresets, { memberPool, relayTargetPresetKey })[mode];
   const parallel = mode === "complex" || profile.executor.enabledKeys.length >= 2;
-  const intent = "可用上限池 L0 问答/拍板/明确改动<=4核心文件(不含单测)0派直答、跑快检快测;L1 单域强耦合1人shared，禁拆源码与单测。点名→★(单兵/并派主力)，余轨按专长/空闲复用。";
+  const intent = mode === "relay"
+    ? "可用上限池 L0 问答/拍板/明确改动<=4核心文件(不含单测)0派直答、跑快检快测;L1 单域强耦合1人shared，禁拆源码与单测。点名→★(单兵/并派主力)，余轨按专长/空闲复用。"
+    : "可用上限池 L0 问答/拍板/<=2简单文件微调(不含单测)0派直答、跑快检快测;L1 状态机/跨模块或单域强耦合1人shared，禁拆源码与单测。点名→★(单兵/并派主力)，余轨按专长/空闲复用。";
   const worktree = 'L2 多个独立低耦合模块读agent-tower-plan，并派Worktree(先worktree_diff后合入清理)。禁为worktree_integrate绕开★宿主原生成员，走hostActions + workspace: "share"混编。';
   const followUp = "新单干净会话，返工thread_send，读finalReport(截断itemId+nextTextOffset续读)。";
   const curation = "spec/按用户要求派curator或spec_curation，targetPaths写审/readPaths只读。";

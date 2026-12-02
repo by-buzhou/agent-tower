@@ -427,6 +427,7 @@ export function createCatalogSettingsModule(ctx) {
     const rawSettings = ctx.db.getSettings();
     const workspace = await ctx.scopePolicy.resolveConfigWorkspace(params);
     const config = configPayload(workspace, rawSettings);
+    const modeParams = ctx.scopePolicy.resolveCapabilitiesConversation({ ...params, workspace }, workspace);
 
     let providers = catalog.providers;
     if (search && String(search).trim()) {
@@ -458,7 +459,7 @@ export function createCatalogSettingsModule(ctx) {
       ...config,
       customProviders: config.settings.customProviders,
       binaries,
-      activeMode: ctx.scopePolicy.getActiveModeSummary({ ...params, workspace }),
+      activeMode: ctx.scopePolicy.getActiveModeSummary(modeParams),
     };
   }
 
