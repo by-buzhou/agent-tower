@@ -12,7 +12,12 @@
   </p>
 </div>
 
-![AgentTower 看板预览](.github/readme/01-board.png)
+![AgentTower 协作看板预览](.github/readme/01-board.png)
+
+> **① 会话级四档模式**：同一项目下不同对话窗口可独立切换「原生透传 / 直出 / 简单 / 复杂」，互不串台。  
+> **② 主帅分轨与多引擎回执**：Gemini 4 主帅按施工图分轨派单，Claude Code、Codex、Kimi Code 并发执行并在同一信息流实时回传结论。  
+> **③ 实时状态与工区速览**：右侧栏集中展示当前阶段开关、活跃/排队成员、待处理审批与隔离 Worktree 分支进度。  
+> **④ 运行中实时纠偏**：无需中止重跑，选中正在施工的成员即可通过 `⚡ Steer` 即时注入补充约束，或执行两段式优雅中断。
 
 ---
 
@@ -50,7 +55,7 @@
 ```bash
 git clone https://github.com/by-buzhou/agent-tower.git
 cd agent-tower
-npm run setup
+npm run setup          # 安装并启动本机守护进程（日常可用 npm run status:plugin 查看运行状态）
 ```
 
 > 支持直接下载 Release ZIP 解压安装（无需 `.git/` 目录）。安装后重载一次 Antigravity 窗口即可在右侧栏打开 **AgentTower**；后续可在「全局配置」内一键校验热更新或秒级回滚上一版本。
@@ -87,48 +92,55 @@ npm run setup
 
 ## 界面预览
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>成员总览与运行中干预</strong><br/>
-      实时查看各角色模型、耗时与本轮 Token，支持运行中 <code>⚡ Steer</code> 纠偏、两段式停止与一键归档闲置分身。<br/><br/>
-      <img src=".github/readme/02-members.png" alt="成员卡片总览" />
-    </td>
-    <td width="50%" valign="top">
-      <strong>隔离 Worktree 工区动态与履历</strong><br/>
-      多路并发改码互不干扰，自动合入清理后仍留存分支履历与改动文件清单，支持按需展开单文件 Diff。<br/><br/>
-      <img src=".github/readme/03-diff.png" alt="Worktree 工区动态与履历" />
-    </td>
-  </tr>
-</table>
+### 1. 成员总览与运行中干预
+
+![成员卡片总览](.github/readme/02-members.png)
+
+- **① 单卡实时进展与即时干预**：直观展示每位运行中成员当前正在执行的命令或工具步骤、累计耗时与本轮 Token，支持在卡片上直接发起 `⚡ Steer` 纠偏或两段式中断。
+- **② 宿主原生与外部 CLI 同屏协同**：Antigravity 宿主原生会话（`🏠 宿主原生`）与 Claude Code、Codex、Kimi Code 等外部引擎统一编入同一花名册，无需跨窗口排查进度。
+- **③ 按状态快速过滤**：一键切换「全部 / 工作中·待介入 / 已完结」，在多轮长对话中快速聚焦当前阻塞点。
+- **④ 完结分身续聊与归档**：已完成任务的成员既可点击 `💬 续聊` 沿原上下文追问返工，也可一键归档清理闲置分身。
+
+### 2. 隔离 Worktree 工区动态与履历
+
+![Worktree 工区动态与履历](.github/readme/03-diff.png)
+
+- **① 活跃隔离分支实时追踪**：「正在干 / 待收尾」分区实时呈现各并发 Worktree 分支的当前执行命令与增删行统计；若任务中途停笔残留未合入改动，支持二次确认后安全丢弃清理。
+- **② 按需展开单文件 Diff**：默认仅拉取轻量文件清单保障秒开流畅，点击具体改动文件上的 `▸Diff` 才按需加载单文件统一补丁，告别大改动整页卡顿。
+- **③ 合入清理后冻结留存履历**：主会话自动校验合入并回收临时工作树目录后，「本对话做过的活」仍完整保留分支结论摘要与改动文件清单，方便事后回溯复盘。
 
 <details>
-  <summary><strong>点击展开：项目配置（3 子页）与全局配置（4 子页）完整界面</strong></summary>
+  <summary><strong>点击展开：项目配置（3 子页）与全局配置（2 子页）完整标注导览</strong></summary>
   <br/>
   <table>
     <tr>
       <td width="50%" valign="top">
-        <strong>项目配置 · 成员与阵容</strong>（按项目定制角色、阶段开关与 <code>★</code> 主力）<br/><br/>
+        <strong>项目配置 · 成员与阵容</strong><br/>
+        ① 四阶段流水线独立启停 · ② 逐角色定制引擎/模型/思考档位与 Worktree 隔离 · ③ <code>★</code> 主力标记与全局模板双向同步。<br/><br/>
         <img src=".github/readme/04-project-roles.png" alt="项目配置 - 成员与阵容" />
       </td>
       <td width="50%" valign="top">
-        <strong>项目配置 · 项目规范</strong>（热插拔 Spec 开关与维护官提案确认卡）<br/><br/>
+        <strong>项目配置 · 项目规范（Spec）</strong><br/>
+        ① 规范热插拔与无损归档 · ② 维护官只读生成变更提案，人工拍板后原子写入 · ③ 必读路径绑定与单篇/总量字节预算红线。<br/><br/>
         <img src=".github/readme/05-project-specs.png" alt="项目配置 - 项目规范" />
       </td>
     </tr>
     <tr>
       <td width="50%" valign="top">
-        <strong>项目配置 · 会话与缓存</strong>（项目接管开关、外部无痕策略与安全清缓存）<br/><br/>
+        <strong>项目配置 · 会话与缓存</strong><br/>
+        ① 项目级接管总开关与外部客户端无痕防刷屏策略 · ② 四重安全锁一键清缓存（自动保护运行中与含未合入改动的工区）。<br/><br/>
         <img src=".github/readme/06-project-cache.png" alt="项目配置 - 会话与缓存" />
       </td>
       <td width="50%" valign="top">
-        <strong>全局配置 · 默认策略与在线热更新</strong>（四档新对话默认、主题与一键回滚）<br/><br/>
+        <strong>全局配置 · 默认策略与在线热更新</strong><br/>
+        ① 新对话四档默认模式（含零注入原生透传） · ② 跟随宿主/暗色/亮色三态主题 · ③ 在线校验热更新与一键秒级回滚。<br/><br/>
         <img src=".github/readme/07-global-general.png" alt="全局配置 - 默认与外观" />
       </td>
     </tr>
     <tr>
       <td colspan="2" valign="top">
-        <strong>全局配置 · 开放平台扩展中心</strong>（本机 CLI 自动检测、<code>envPolicy</code> 隔离切换与自定义接入）<br/><br/>
+        <strong>全局配置 · 开放平台扩展中心</strong><br/>
+        ① 仅扫描系统 PATH 自动识别本机已装 CLI（零点目录触碰） · ② 逐平台独立切换 <code>minimal</code> 极简环境变量隔离与继承模式 · ③ 内置标准 ACP 模板库并支持自定义 CLI 向导接入。<br/><br/>
         <img src=".github/readme/08-global-extensions.png" alt="全局配置 - 扩展平台" />
       </td>
     </tr>
@@ -137,16 +149,28 @@ npm run setup
 
 ---
 
-## 本地自检与致谢许可
+## 🌐 社区与致谢
 
-```bash
-npm run check          # 语法与架构红线快检
-npm run status:plugin  # 查看本机守护进程运行状态
-```
+### 📮 交流与反馈
 
-**灵感致谢**（本项目源码独立实现）：名字与想法受 Kimi Code Tower 模式启发；协作面板交互参考 Antigravity 原生 Swarm；调度协议参考 T3Code 与 Agent Client Protocol (ACP) 生态；规范上下文治理参考 Trellis 与 OpenSpec。
+AgentTower 以**完全开源**的方式持续迭代，所有编排状态与项目记忆均运行保存在本地（零云端遥测，也没有任何形式的付费在线产品），与开发者社区共同演进。欢迎通过 [GitHub Issues](https://github.com/by-buzhou/agent-tower/issues) 反馈 Bug 与功能建议，或在 [GitHub Discussions](https://github.com/by-buzhou/agent-tower/discussions) 交流多模型混编心得与协作点子；本地安全边界与私密漏洞报告方式请参阅 [SECURITY.md](SECURITY.md)。
 
-本地数据边界与安全反馈方式见 [SECURITY.md](SECURITY.md)。Copyright (C) 2026 AgentTower Team，基于 [Apache-2.0](LICENSE) 许可开源；文中提及的第三方产品名称与商标归各自权利人所有，本项目仅通过公开本地接口调用，无背书或隶属关系。
+### 🙏 致谢与灵感来源
+
+衷心感谢开源社区每一位朋友的支持——你们的每一个 Star、Issue、Pull Request 与真实场景讨论，都在推动 AgentTower 不断打磨进化。
+
+AgentTower（源码独立设计与实现）同样站在众多优秀开源项目与工具生态的肩膀之上，在此向带给我们工具支撑与设计灵感的项目致敬：
+
+| 项目 / 生态 | 角色定位与灵感启发 |
+| :--- | :--- |
+| [Antigravity](https://idx.google.com/) | 插件宿主运行底座，以及原生 `swarm` 多成员协作面板的极简交互参考 |
+| [Kimi Code](https://github.com/MoonshotAI/kimi-cli) | 项目命名与主帅统筹想法最初受 Kimi Code Tower 协作模式启发 |
+| [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) | 跨厂商编程 Agent 统一流式会话、模型探测与权限握手的开放协议基石 |
+| [T3Code](https://github.com/pingdotgg/t3code) | 多线程并发派单、运行态事件流与 Git Worktree 隔离调度的工程参考 |
+| [Claude Code](https://docs.anthropic.com/en/docs/claude-code) & [Codex](https://github.com/openai/codex) | 塑造了运行中 `Steer` 实时纠偏与沙盒审改闭环的 Agent 原生 CLI 标杆 |
+| [Trellis](https://github.com/Mindfold-ai/Trellis) & [OpenSpec](https://github.com/Fission-AI/OpenSpec) | 按目录范围按需挂载的可插拔项目规范（Spec）与提案式上下文治理启发 |
+
+Copyright (C) 2026 AgentTower Contributors，基于 [Apache-2.0](LICENSE) 许可开源；文中提及的第三方产品名称与商标归各自权利人所有，本项目仅通过公开本地接口调用，无背书或隶属关系。
 
 <p>
   <a href="https://linux.do?ref=seal-click" target="_blank" rel="noopener noreferrer" title="Powered by LINUX DO">
