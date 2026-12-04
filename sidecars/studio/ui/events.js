@@ -6,17 +6,17 @@ import { deriveInteractionMode, normalizePermissionForProvider } from './permiss
 import { BOARD_PAGE_SIZES, EMPTY_MEMBER_FALLBACK, applyThreadToComposerConfig, boardLimitFor, currentOrchestrationMode, getEffectiveConversationId, getEffectiveCwd, fallbackGroupPreset, isProjectEnabled, isStatusActive, preferredGroupPreset, state, storeBoardPageSize } from './state.js';
 import { resetBoardFollow, scheduleRender, scrollMainToBottom, updateJumpLatestButtonVisibility } from './render.js';
 import { copyPlainText, isEmbeddedHost, rpcCall, showToast } from './net.js';
-import { normalizeProvidersCatalog, normalizeThread, presetDispatchRoute, shortMemberName } from './normalize.js';
+import { groupThreadWorkOrders, normalizeProvidersCatalog, normalizeThread, presetDispatchRoute, shortMemberName } from './normalize.js';
 import { saveAllGlobalRolePresets, saveAllRolePresets } from './presets.js';
 import { isComposerNativeHostTarget, populateLinkedSelectTrio, reconcileModelSelection, remapPermissionOnProviderChange, syncComposerSelects } from './options.js';
 import { cancelCustomModelModal, confirmCustomModelModal, handleModelSelectChange } from './custom-model.js';
-import { UNBOUND_CONVERSATION_HINT, closeMemberDrawer, hydrateOrderRunItems, isConversationDispatchEnabled, loadBootstrap, resetForConversation } from './stream.js';
+import { UNBOUND_CONVERSATION_HINT, closeMemberDrawer, hydrateNativeDetails, hydrateOrderRunItems, isConversationDispatchEnabled, loadBootstrap, resetForConversation } from './stream.js';
 import { applySystemUpdate, cancelSystemUpdate, checkSystemUpdates, dismissSystemUpdate, handleTwoStageCancel, respondToRequest, rollbackSystemUpdate, setProjectExternalSessionMode, toggleAutoCheckUpdates, toggleDefaultExternalSessionVisible } from './actions.js';
 import { focusWorktreeCard, handleCleanupWorktree, refreshWorktreesList, toggleWorktreeFileDiff } from './worktree-view.js';
-import { applyCatalogFilter, applyExtLibState, cancelAddGlobalMember, cancelAddMember, cancelSpecCurationTicket, confirmAddGlobalMember, confirmAddMember, confirmSpecProposal, copyText, deleteCustomMember, deleteGlobalCustomMember, dismissSpecProposal, editGlobalRolePreset, ensureExtensionProvidersLoaded, editRolePreset, editingGlobalModeProfile, editingModeProfile, gotoProjectSpecsSection, gotoRolePreset, handleArchiveProjectSpecs, handleCleanRuntimeCache, handleInitProjectSpecs, handleResetRosterToGlobal, handleRestoreProjectSpecs, handleSyncPluginSpecTemplates, handleSyncRosterToGlobal, openProjectSpecInEditor, quickEnableTemplateProvider, refreshExtensionProviders, refreshRuntimeCacheStatus, reloadProjectSpecs, removeOrDisableExtension, revealSpecCurationPanel, saveSpecCurationLimits, setEditingModeProfile, setGlobalEditingModeProfile, setGlobalMemberDraftGroup, setGlobalMemberLabel, setGlobalModePreferred, setMemberDraftGroup, setMemberLabel, setModePreferred, setSettingsPane, setSpecCurationDetailOpen, startAddGlobalMember, startAddMember, submitSpecCurationTrigger, submitSpecProposalRevise, toggleCatalogProvider, toggleDefaultProjectEnabled, toggleDefaultSpecEnabled, toggleGlobalMemberDrawer, toggleGlobalModeMember, toggleGlobalModeStage, toggleGlobalPoolGroup, toggleMemberDrawer, toggleModeMember, toggleModeStage, togglePoolGroup, toggleProjectEnabled, toggleProjectSpec, toggleProjectSpecEnabled, toggleSpecCurationAuto, toggleSpecCurationTriggerBar, toggleSpecProposalRevise, updateGlobalMemberDraftField, updateMemberDraftField, updateSpecCurationDraft } from './config-view.js';
+import { applyCatalogFilter, applyExtLibState, cancelAddGlobalMember, cancelAddMember, cancelSpecCurationTicket, confirmAddGlobalMember, confirmAddMember, confirmSpecProposal, copyText, deleteCustomMember, deleteGlobalCustomMember, dismissSpecProposal, editGlobalRolePreset, ensureExtensionProvidersLoaded, editRolePreset, editingGlobalModeProfile, editingModeProfile, gotoProjectSpecsSection, gotoRolePreset, handleArchiveProjectSpecs, handleCleanRuntimeCache, handleInitProjectSpecs, handleResetRosterToGlobal, handleRestoreProjectSpecs, handleSyncPluginSpecTemplates, handleSyncRosterToGlobal, onRuntimeCacheListChange, onRuntimeCacheListClick, openProjectSpecInEditor, quickEnableTemplateProvider, refreshExtensionProviders, refreshRuntimeCacheStatus, reloadProjectSpecs, removeOrDisableExtension, revealSpecCurationPanel, saveSpecCurationLimits, setEditingModeProfile, setGlobalEditingModeProfile, setGlobalMemberDraftGroup, setGlobalMemberLabel, setGlobalModePreferred, setMemberDraftGroup, setMemberLabel, setModePreferred, setSettingsPane, setSpecCurationDetailOpen, startAddGlobalMember, startAddMember, submitSpecCurationTrigger, submitSpecProposalRevise, toggleCatalogProvider, toggleDefaultProjectEnabled, toggleDefaultSpecEnabled, toggleGlobalMemberDrawer, toggleGlobalModeMember, toggleGlobalModeStage, toggleGlobalPoolGroup, toggleMemberDrawer, toggleModeMember, toggleModeStage, togglePoolGroup, toggleProjectEnabled, toggleProjectSpec, toggleProjectSpecEnabled, toggleSpecCurationAuto, toggleSpecCurationTriggerBar, toggleSpecProposalRevise, updateGlobalMemberDraftField, updateMemberDraftField, updateSpecCurationDraft } from './config-view.js';
 import { openFileInHostOrInspector, setActiveView } from './nav.js';
 import { handleArchiveIdleMembers, handleDeleteThread, jumpToNativeHostConversation, openMemberDrawer } from './members-view.js';
-import { renderBoardView, revealBoardSeq } from './board-view.js';
+import { buildBoardPosts, renderBoardView, revealBoardSeq } from './board-view.js';
 import { closeModePopover, focusThreadInComposer, handleChangeDefaultOrchestrationMode, handleEnableFromPassthroughGuide, handleComposerSubmit, handleDismissHealthIncident, handleQueueAction, handleSetOrchestrationMode, handleSetProjectEnabled, handleToggleConversationDispatch, openModePopover, positionModePopover, renderComposerState } from './composer.js';
 import { applyPresetToDispatchForm, batchRowFromPreset, closeCodeReviewModal, closeCouncilModal, executeRetry, fillBatchTemplate, handleReviewPoolAction, openCouncilModal, openDispatchDrawer, openExtensionWizard, openRetryModal, probeWizardExtension, renderBatchDraftRows, renderDispatchDrawerMode, renderDispatchPermSelect, renderReviewModalState, saveWizardExtension, selectReviewMember, submitCodeReviewModal, submitCouncilSummon, submitDispatchDrawer, triggerAstraCodeReview } from './modals.js';
 import { setThemeMode, toggleStudioTheme } from './theme.js';
@@ -346,7 +346,14 @@ export function bindGlobalEvents() {
     if (traceBtn) {
       const pid = traceBtn.dataset.tracePost;
       if (state.expandedTraces.has(pid)) state.expandedTraces.delete(pid);
-      else state.expandedTraces.add(pid);
+      else {
+        state.expandedTraces.add(pid);
+        const thread = state.threadsMap.get(traceBtn.closest('[data-thread-id]')?.dataset.threadId);
+        if (thread?.isNativeHost) {
+          const post = buildBoardPosts([thread]).find(p => p.postId === pid);
+          if (post) void hydrateNativeDetails(thread.id, post.reasoningItems);
+        }
+      }
       scheduleRender();
       return;
     }
@@ -355,7 +362,12 @@ export function bindGlobalEvents() {
     if (toolOutBtn) {
       const key = toolOutBtn.dataset.toggleToolOut;
       if (state.expandedToolIds.has(key)) state.expandedToolIds.delete(key);
-      else state.expandedToolIds.add(key);
+      else {
+        state.expandedToolIds.add(key);
+        const thread = state.threadsMap.get(toolOutBtn.closest('[data-thread-id]')?.dataset.threadId);
+        const item = thread?.items.find(it => `${thread.id}:${it.id}` === key);
+        if (item) void hydrateNativeDetails(thread.id, [item]);
+      }
       scheduleRender();
       return;
     }
@@ -552,6 +564,14 @@ export function bindGlobalEvents() {
     const det = e.target;
     const key = det?.getAttribute?.('data-drawer-trace');
     if (!key) return;
+    if (det.open && !state.expandedTraces.has(key) && key.endsWith(':trace')) {
+      const thread = state.threadsMap.get(state.detailDrawerThreadId);
+      if (thread?.isNativeHost) {
+        const order = groupThreadWorkOrders(thread).find(o =>
+          key === `${thread.id}:order_${o.key}:trace` || key === `${thread.id}:hist_${o.key}:trace`);
+        if (order) void hydrateNativeDetails(thread.id, order.processItems);
+      }
+    }
     if (det.open) state.expandedTraces.add(key);
     else state.expandedTraces.delete(key);
     if (det.open && det.getAttribute('data-hist-empty') === '1') {
@@ -776,6 +796,16 @@ export function bindGlobalEvents() {
   // v0.1.2 运行缓存清理：↻ 重新统计 / 一键安全清理（后端四重安全锁复检后才删除闲置工作树）
   document.getElementById('btn-refresh-runtime-cache')?.addEventListener('click', () => void refreshRuntimeCacheStatus({ silent: false }));
   document.getElementById('btn-clean-runtime-cache')?.addEventListener('click', () => void handleCleanRuntimeCache());
+  // v0.3.11 缓存明细：分类 / 工作树 / 高危项勾选与折叠、快捷全选清空统一委托（列表按签名重建，不逐节点绑定）
+  const rcList = document.getElementById('runtime-cache-list');
+  rcList?.addEventListener('change', (e) => {
+    const input = e.target.closest?.('input[type="checkbox"]');
+    if (input && rcList.contains(input)) onRuntimeCacheListChange(input);
+  });
+  rcList?.addEventListener('click', (e) => {
+    const btn = e.target.closest?.('button');
+    if (btn && rcList.contains(btn)) onRuntimeCacheListClick(btn);
+  });
   // v0.2.0 项目规范（Spec）：↻ 重读清单 / 初始化示例骨架 / 点行懒加载只读预览
   document.getElementById('btn-refresh-project-specs')?.addEventListener('click', () => reloadProjectSpecs());
   document.getElementById('btn-init-project-specs')?.addEventListener('click', () => void handleInitProjectSpecs());

@@ -6,6 +6,8 @@ import { inspectSpecPath } from "../spec-context.mjs";
 import { stat } from "node:fs/promises";
 import {
   ingestNativeConversation,
+  nativeMirrorPreview,
+  nativeTranscriptItemLocator,
   peekCachedHostConversationTitle,
   readNativeConversationTitle,
   readNativeSwarmSnapshot,
@@ -619,6 +621,9 @@ export function createHostSyncModule(ctx) {
           } else if (ev.type === "reasoning_delta" && (ev.text || ev.delta)) {
             const itemId = `agy_think_${targetConvId}_${ev.stepIndex ?? Date.now()}`;
             const thinkText = String(ev.text || ev.delta || "").trim();
+            const { text, nativeMirror } = nativeMirrorPreview({
+              conversationId: targetConvId, stepIndex: ev.stepIndex, sourceOffset: ev.sourceOffset, text: thinkText,
+            });
             ctx.db.upsertTurnItem({
               id: itemId,
               threadId: t.id,
@@ -626,7 +631,8 @@ export function createHostSyncModule(ctx) {
               type: "reasoning",
               title: "Host Thinking",
               status: "completed",
-              text: thinkText,
+              text,
+              ...(nativeMirror ? { meta: { nativeMirror } } : {}),
               createdAt: ev.item?.createdAt ?? ev.timestamp,
               completedAt: ev.item?.completedAt ?? null,
               durationMs: Number(ev.item?.durationMs || 0),
@@ -638,10 +644,16 @@ export function createHostSyncModule(ctx) {
               runId,
               workspace: ws,
               itemId,
-              delta: ev.delta || `${thinkText}\n`,
+              delta: nativeMirror ? text : ev.delta || `${text}\n`,
+              ...(nativeMirror ? { meta: { nativeMirror } } : {}),
             });
           } else if (ev.type === "tool_call") {
             const rawId = ev.toolCallId || ev.id || `agy_tc_${Date.now()}`;
+            const { output, rawInput, nativeMirror } = nativeMirrorPreview({
+              conversationId: targetConvId,
+              ...nativeTranscriptItemLocator(targetConvId, { id: rawId, type: "tool_call" }),
+              sourceOffset: ev.sourceOffset, output: ev.output || "", rawInput: ev.rawInput ?? ev.input,
+            });
             ctx.db.upsertTurnItem({
               id: rawId,
               threadId: t.id,
@@ -653,8 +665,10 @@ export function createHostSyncModule(ctx) {
               toolCallId: rawId,
               command: ev.command || "",
               filePath: ev.filePath || "",
-              rawInput: ev.rawInput ?? ev.input,
-              output: ev.output || "",
+              rawInput,
+              output,
+              error: ev.error,
+              meta: { nativeMirror },
               createdAt: ev.timestamp,
               durationMs: ev.durationMs || 0,
             });
@@ -671,8 +685,10 @@ export function createHostSyncModule(ctx) {
               status: ev.status || "completed",
               command: ev.command || "",
               filePath: ev.filePath || "",
-              input: ev.input ?? ev.rawInput,
-              output: ev.output || "",
+              input: rawInput,
+              output,
+              error: ev.error,
+              meta: { nativeMirror },
               durationMs: ev.durationMs || 0,
             });
           } else if (ev.type === "message_delta" && (ev.text || ev.delta)) {

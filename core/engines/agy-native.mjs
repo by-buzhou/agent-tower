@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { createHash } from "node:crypto";
 import * as os from "node:os";
@@ -1103,6 +1103,92 @@ export function resolveTranscriptPath(conversationId, appDataDir) {
   return path.join(root, "brain", String(conversationId || "").trim(), ".system_generated", "logs", "transcript.jsonl");
 }
 
+const NATIVE_PREVIEW_CHARS = 1024;
+const NATIVE_INPUT_KEYS = ["command", "CommandLine", "path", "Path", "TargetFile", "toolSummary", "query", "url"];
+
+function previewText(text, limit) {
+  return text.length > limit ? text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "") : text;
+}
+
+export function nativeTranscriptDetailHash({ text, rawInput = null, output = "" }) {
+  const hash = createHash("sha256");
+  if (text !== undefined) return hash.update(text, "utf16le").digest("hex");
+  return hash.update(JSON.stringify(rawInput)).update("\0").update(output, "utf16le").digest("hex");
+}
+
+export function nativeMirrorPreview({ conversationId, stepIndex, toolIndex, sourceOffset, text, output = "", rawInput = null }) {
+  const nativeMirror = { slimmed: true, convId: conversationId, stepIndex, toolIndex: toolIndex ?? null,
+    outputTruncated: false, inputTruncated: false, ...(sourceOffset === undefined ? {} : { sourceOffset }) };
+  if (text !== undefined) {
+    if (sourceOffset !== undefined && text.length > NATIVE_PREVIEW_CHARS) nativeMirror.sourceHash = nativeTranscriptDetailHash({ text });
+    return text.length > NATIVE_PREVIEW_CHARS
+      ? { text: previewText(text, NATIVE_PREVIEW_CHARS), nativeMirror } : { text };
+  }
+  const input = rawInput == null ? null : {};
+  if (input) for (const key of NATIVE_INPUT_KEYS) {
+    if (typeof rawInput[key] === "string") input[key] = previewText(rawInput[key], 512);
+  }
+  nativeMirror.inputTruncated = rawInput != null && (Array.isArray(rawInput) || typeof rawInput !== "object" ||
+    Object.keys(rawInput).length !== Object.keys(input).length || Object.keys(input).some(key => rawInput[key] !== input[key]));
+  nativeMirror.outputTruncated = output.length > NATIVE_PREVIEW_CHARS;
+  if (sourceOffset !== undefined && (nativeMirror.inputTruncated || nativeMirror.outputTruncated)) {
+    nativeMirror.sourceHash = nativeTranscriptDetailHash({ rawInput, output });
+  }
+  return { output: previewText(output, NATIVE_PREVIEW_CHARS), rawInput: input, nativeMirror };
+}
+
+function nativeTranscriptSource(conversationId, appDataDir) {
+  if (typeof conversationId !== "string" || !conversationId || conversationId === "." || conversationId === ".." ||
+    path.win32.basename(conversationId) !== conversationId) return null;
+  const root = appDataDir ? path.resolve(appDataDir) : resolveDefaultAppDataDir();
+  const file = child(root, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  return stat?.isFile() && stat.size > 0 ? { file, stat } : null;
+}
+
+function sameTranscript(a, b) {
+  return b.isFile() && a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+    a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
+const NATIVE_READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
+export function inspectNativeTranscriptSource(conversationId, appDataDir) {
+  let fd;
+  try {
+    const source = nativeTranscriptSource(conversationId, appDataDir);
+    if (!source) return null;
+    fd = openSync(source.file, NATIVE_READ_FLAGS);
+    if (sameTranscript(source.stat, fstatSync(fd)) && readSync(fd, Buffer.alloc(1), 0, 1, 0) === 1) return source;
+  } catch { /* Unavailable or linked originals must keep their stored copies. */ }
+  finally { if (fd !== undefined) closeSync(fd); }
+  return null;
+}
+
+export function nativeTranscriptSourceUnchanged(source, conversationId, appDataDir) {
+  const current = inspectNativeTranscriptSource(conversationId, appDataDir);
+  return Boolean(current && source.file === current.file && sameTranscript(source.stat, current.stat));
+}
+
+function nativeItemIndices(conversationId, id, reasoning) {
+  const prefix = `agy_${reasoning ? "think" : "tc"}_${conversationId}_`;
+  if (!id?.startsWith(prefix)) return null;
+  const parts = id.slice(prefix.length);
+  if (!(reasoning ? /^-?\d+$/ : /^-?\d+_\d+$/).test(parts)) return null;
+  const [stepIndex, toolIndex] = parts.split("_").map(Number);
+  return { stepIndex, toolIndex };
+}
+
+export function nativeTranscriptItemLocator(conversationId, { id, type, meta, toolCallId, stepIndex, toolIndex }) {
+  const indices = nativeItemIndices(conversationId, toolCallId || meta?.toolCallId || id, type === "reasoning");
+  stepIndex ??= meta?.stepIndex ?? indices?.stepIndex;
+  toolIndex ??= meta?.toolIndex ?? indices?.toolIndex;
+  if (typeof stepIndex === "string" && /^\d+$/.test(stepIndex)) stepIndex = Number(stepIndex);
+  if (!Number.isSafeInteger(stepIndex) ||
+    (type !== "reasoning" && (!Number.isSafeInteger(toolIndex) || toolIndex < 0))) return null;
+  return { stepIndex, toolIndex };
+}
+
 export function userWorkspaceHints(text) {
   const hints = [];
   // Host metadata follows the request. Quoted examples in the user's prompt are not workspace reports.
@@ -1187,6 +1273,146 @@ function stripDuplicateTimestampHeader(rawOutput = "") {
   return String(rawOutput || "")
     .replace(/^(?:Created At:[^\n]*\nCompleted At:[^\n]*\n)+/i, "")
     .trim();
+}
+
+// Split raw bytes on LF so each line carries the exact byte offset the live watcher records
+// (a CR before LF stays in the line and is ignored by JSON.parse).
+async function* transcriptLines(handle, start, end) {
+  const chunk = Buffer.allocUnsafe(64 * 1024);
+  let pieces = [];
+  let lineStart = start;
+  for (let position = start; position <= end;) {
+    const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, end - position + 1), position);
+    if (!bytesRead) break;
+    const view = chunk.subarray(0, bytesRead);
+    let from = 0;
+    for (let nl = view.indexOf(0x0a); nl !== -1; nl = view.indexOf(0x0a, from)) {
+      const line = pieces.length ? Buffer.concat([...pieces, view.subarray(from, nl)]) : view.subarray(from, nl);
+      yield { line: line.toString("utf8"), offset: lineStart };
+      lineStart = position + nl + 1;
+      pieces = [];
+      from = nl + 1;
+    }
+    if (from < bytesRead) pieces.push(Buffer.from(view.subarray(from)));
+    position += bytesRead;
+  }
+  if (pieces.length) yield { line: Buffer.concat(pieces).toString("utf8"), offset: lineStart };
+}
+
+// Resolve the same PLANNER_RESPONSE / GENERIC pairing used by the live watcher.
+// Visit each requested item as its source becomes available to bound memory on long transcripts.
+// An item stays requested until `visit` returns true, so a host replay that repeats a `step_index`
+// later in the file is still offered; `detail.sourceOffset` is the byte offset of the PLANNER_RESPONSE line.
+export async function visitNativeTranscriptItemDetails({ conversationId, appDataDir, items, sourceOffset, expectedSource, relocatedStepIndex }, visit) {
+  let handle;
+  try {
+    const source = nativeTranscriptSource(conversationId, appDataDir);
+    if (!source || (expectedSource && !sameTranscript(expectedSource.stat, source.stat))) return false;
+    const seek = Number.isSafeInteger(sourceOffset) && sourceOffset >= 0;
+    if (seek && (items.length !== 1 || sourceOffset >= source.stat.size)) return false;
+    handle = await fsp.open(source.file, NATIVE_READ_FLAGS);
+    if (!sameTranscript(source.stat, await handle.stat())) return false;
+    if (seek && sourceOffset > 0) {
+      const previous = Buffer.alloc(1);
+      if ((await handle.read(previous, 0, 1, sourceOffset - 1)).bytesRead !== 1 || previous[0] !== 0x0a) return false;
+    }
+    const requested = new Map();
+    for (const item of items) {
+      const index = nativeTranscriptItemLocator(conversationId, item);
+      if (!index) continue;
+      const key = `${index.stepIndex}:${index.toolIndex ?? ""}`;
+      const matches = requested.get(key) || [];
+      matches.push(item);
+      requested.set(key, matches);
+    }
+    const finish = (keys, detail) => {
+      for (const key of keys) {
+        const waiting = requested.get(key);
+        if (!waiting) continue;
+        const left = waiting.filter(item => visit(item, detail) !== true);
+        if (left.length) requested.set(key, left);
+        else requested.delete(key);
+      }
+    };
+    let pending = [];
+    const finishPending = () => {
+      for (const tool of pending) if (tool) finish(tool.keys, { rawInput: tool.rawInput, output: "", sourceOffset: tool.sourceOffset });
+      pending = [];
+    };
+    let parsedCount = 0;
+    if (!requested.size) return true;
+    for await (const { line, offset } of transcriptLines(handle, seek ? sourceOffset : 0, source.stat.size - 1)) {
+      if (seek && parsedCount === 0 && offset !== sourceOffset) return false;
+      let step;
+      try { step = JSON.parse(line); } catch { continue; }
+      if (!step || typeof step !== "object") continue;
+      if (seek && parsedCount === 0) {
+        const seekIndex = step.step_index ?? relocatedStepIndex ?? -(offset + 1);
+        if (step.type !== "PLANNER_RESPONSE" || String(seekIndex) !== String(items[0].stepIndex)) return false;
+      }
+      // A seek targets exactly one planner step: the next turn boundary ends it.
+      if (seek && parsedCount > 0 && (step.type === "PLANNER_RESPONSE" || step.type === "USER_INPUT")) break;
+      // Unindexed lines answer to their byte-offset ID and to the older positional ID.
+      const stepIndices = step.step_index != null ? [step.step_index] : [-(offset + 1), parsedCount + 1];
+      if (step.step_index == null && relocatedStepIndex !== undefined && !stepIndices.includes(relocatedStepIndex)) {
+        stepIndices.push(relocatedStepIndex);
+      }
+      parsedCount++;
+      if (step.type === "USER_INPUT") finishPending();
+      if (step.type === "PLANNER_RESPONSE") {
+        finishPending();
+        if (typeof step.thinking === "string" && step.thinking.trim()) {
+          finish(stepIndices.map(stepIndex => `${stepIndex}:`), { text: step.thinking.trim(), sourceOffset: offset });
+        }
+        const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+        for (const [i, call] of calls.entries()) {
+          if (!call?.name) continue;
+          const keys = stepIndices.map(stepIndex => `${stepIndex}:${i}`);
+          pending.push(keys.some(key => requested.has(key))
+            ? { keys, rawInput: normalizeTranscriptToolArgs(call.args) ?? null, sourceOffset: offset } : null);
+        }
+      }
+      if (step.type === "GENERIC" && pending.length) {
+        const tool = pending.shift();
+        if (tool) finish(tool.keys, { rawInput: tool.rawInput, output: stripDuplicateTimestampHeader(step.content), sourceOffset: tool.sourceOffset });
+      }
+      if (!requested.size) break;
+    }
+    finishPending();
+    return nativeTranscriptSourceUnchanged(source, conversationId, appDataDir);
+  } catch {
+    return false;
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+  }
+}
+
+// On a full scan, an old preview may match several different originals. Return the preview in that case.
+export async function readNativeTranscriptItemDetail({ conversationId, toolCallId, stepIndex, toolIndex, itemType, appDataDir, sourceOffset, sourceHash, match }) {
+  const item = { toolCallId, stepIndex, toolIndex, type: itemType };
+  const index = nativeTranscriptItemLocator(conversationId, item);
+  if (!index) return { found: false };
+  Object.assign(item, index);
+  if (index.stepIndex < 0 && (sourceOffset === undefined || !sourceHash)) sourceOffset = -index.stepIndex - 1;
+  const readAt = async offset => {
+    let detail;
+    // A negative ID encodes the old byte address. After a rewrite only the full content hash can relocate it.
+    const relocatedStepIndex = sourceHash ? index.stepIndex : undefined;
+    const previewOnlyScan = offset === undefined && match && !sourceHash;
+    const read = await visitNativeTranscriptItemDetails({ conversationId, appDataDir, sourceOffset: offset, items: [item], relocatedStepIndex }, (_item, value) => {
+      if (match && !match(value)) return false;
+      if (sourceHash && nativeTranscriptDetailHash(value) !== sourceHash) return false;
+      if (detail && previewOnlyScan && nativeTranscriptDetailHash(detail) !== nativeTranscriptDetailHash(value)) {
+        detail = null;
+        return true;
+      }
+      detail = value;
+      return !previewOnlyScan && Boolean(sourceHash || match);
+    });
+    return read && detail ? { found: true, ...detail } : null;
+  };
+  const detail = Number.isSafeInteger(sourceOffset) && sourceOffset >= 0 ? await readAt(sourceOffset) : null;
+  return detail || (index.stepIndex >= 0 || sourceHash ? await readAt(undefined) : null) || { found: false };
 }
 
 /**
@@ -1332,9 +1558,6 @@ export async function readNativeTranscriptSnapshot({
   const consumedBytes = lastNl + 1;
   const nextByteOffset = effectiveOffset + consumedBytes;
 
-  const rawText = completeBuf.toString("utf-8");
-  const lines = rawText.split(/\r?\n/).filter((l) => l.trim().length > 0);
-
   const events = [];
   const turnItems = [];
   let workspaceHints;
@@ -1359,23 +1582,30 @@ export async function readNativeTranscriptSnapshot({
   let openReasoning = initialOpenReasoning && Number.isFinite(Number(initialOpenReasoning.createdMs))
     ? { ...initialOpenReasoning } : null;
   const parsedSteps = [];
-  for (const line of lines) {
+  for (let from = 0; from < completeBuf.length;) {
+    const nl = completeBuf.indexOf(0x0a, from);
+    const startOffset = effectiveOffset + from;
+    const line = completeBuf.toString("utf8", from, nl);
+    from = nl + 1;
     let step;
     try {
       step = JSON.parse(line);
     } catch {
       continue;
     }
-    const stepIdx = step.step_index ?? parsedSteps.length + 1;
+    if (!step || typeof step !== "object") continue;
+    // Unindexed legacy lines need stable IDs across watcher ticks and restarts.
+    // Negative byte positions cannot collide with the host's nonnegative step indices.
+    const stepIdx = step.step_index ?? -(startOffset + 1);
     const createdMs = step.created_at ? Date.parse(step.created_at) || Date.now() : Date.now();
-    parsedSteps.push({ step, stepIdx, createdMs });
+    parsedSteps.push({ step, stepIdx, createdMs, sourceOffset: startOffset });
   }
   const stepsParsed = parsedSteps.length;
   let turnStartedAt = Number(initialTurnStartedAt || 0);
   let lastStepMs = 0;
 
   for (let parsedIdx = 0; parsedIdx < parsedSteps.length; parsedIdx++) {
-    const { step, stepIdx, createdMs } = parsedSteps[parsedIdx];
+    const { step, stepIdx, createdMs, sourceOffset } = parsedSteps[parsedIdx];
     const nextStepMs = parsedSteps[parsedIdx + 1]?.createdMs;
     lastStepMs = createdMs;
 
@@ -1392,7 +1622,7 @@ export async function readNativeTranscriptSnapshot({
         durationMs,
       };
       events.push({ type: "reasoning_delta", delta: "", text: openReasoning.text, stepIndex: openReasoning.stepIdx,
-        timestamp: createdMs, backfill: true, item });
+        sourceOffset: openReasoning.sourceOffset, timestamp: createdMs, backfill: true, item });
       openReasoning = null;
     }
 
@@ -1466,7 +1696,8 @@ export async function readNativeTranscriptSnapshot({
         const thinkStr = step.thinking.trim();
         const completedAt = nextStepMs ?? (step.status === "DONE" && toolCalls.length === 0 ? createdMs : null);
         // Last step of this tick and still open: back-filled once the next step lands in a later tick.
-        if (nextStepMs == null && completedAt == null) openReasoning = { stepIdx, createdMs, text: thinkStr };
+        if (nextStepMs == null && completedAt == null) openReasoning = { stepIdx, createdMs, text: thinkStr,
+          ...(sourceOffset === undefined ? {} : { sourceOffset }) };
         const thinkItem = {
           id: `agy_think_${convId}_${stepIdx}`,
           type: "reasoning",
@@ -1483,6 +1714,7 @@ export async function readNativeTranscriptSnapshot({
           delta: `${thinkStr}\n`,
           text: `${thinkStr}\n`,
           stepIndex: stepIdx,
+          sourceOffset,
           timestamp: createdMs,
           item: thinkItem,
         });
@@ -1501,6 +1733,7 @@ export async function readNativeTranscriptSnapshot({
 
         const toolEntry = {
           toolCallId,
+          sourceOffset,
           id: toolCallId,
           toolName: tc.name,
           name: tc.name,
@@ -1563,8 +1796,8 @@ export async function readNativeTranscriptSnapshot({
       const completedTool = {
         ...matchedTool,
         status: isErr ? "failed" : "completed",
-        output: cleanedOut.slice(0, 8000),
-        rawOutput: cleanedOut.slice(0, 8000),
+        output: cleanedOut,
+        rawOutput: cleanedOut,
         completedAt: createdMs,
         durationMs: Math.max(0, createdMs - (matchedTool.createdAt || createdMs)),
       };
@@ -2172,6 +2405,12 @@ export function runAgyNativeTurn(opts = {}) {
               assistantText += ev.delta;
             } else if (ev.type === "usage_updated" && ev.usage) {
               usage = { ...usage, ...ev.usage };
+            }
+            // Preserve the existing output limit at the engine boundary.
+            if (ev.type === "tool_call" && ev.output?.length > 8000) {
+              const preview = ev.output.slice(0, 8000);
+              emit({ ...ev, output: preview, rawOutput: preview });
+              return;
             }
             emit(ev);
           },

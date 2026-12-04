@@ -407,11 +407,19 @@ export function createSpecsModule(ctx) {
     const hostThread = ctx.hostSync.findThreadByHostConversationId(rootConversationId) ||
       ctx.db.getConversationThread(rootConversationId);
     if (hostThread) {
-      const userLines = ctx.db.listTurnItems({ threadId: hostThread.id })
-        .filter(item => (item.type === "user_message" || item.type === "user") && item.text && !bridgeCurationMessage.test(item.text))
-        .slice(-4)
-        .map(item => cleanExcerpt(item.text, 220))
-        .filter(Boolean);
+      const userLines = [];
+      let beforeOrdinal;
+      while (userLines.length < 4) {
+        const page = ctx.db.listTurnItems({ threadId: hostThread.id, view: "messages", limit: 200, tail: true, beforeOrdinal });
+        for (const item of page.reverse()) {
+          if (!["user_message", "user"].includes(item.type) || bridgeCurationMessage.test(item.text)) continue;
+          const line = cleanExcerpt(item.text, 220);
+          if (line) userLines.unshift(line);
+          if (userLines.length === 4) break;
+        }
+        if (page.length < 200) break;
+        beforeOrdinal = page.at(-1).ordinal;
+      }
       if (userLines.length) {
         blocks.push(`[本会话用户原话摘录（01-business 立规唯一权威依据）]\n${userLines.map((line, i) => `${i + 1}. ${line}`).join("\n")}`);
       }

@@ -3,6 +3,9 @@ import { openOrchestratorDb, inspectSqliteHeaderFile, probeSpecCuration } from "
 import { globalSettings } from "./global-settings.mjs";
 import { safeRoot, inside, child, studioDir, rotateLog, recoverDefaultStudioRoot } from "./storage-paths.mjs";
 
+const UNINSPECTED_ARCHIVE = { inspected: false, threadCount: 0, skippedCount: 0, runCount: 0, turnItemCount: 0,
+  estimatedBytes: 0, preservedBoardThreads: 0, preservedWorktreeRuns: 0 };
+
 /** One daemon owns writes. All ID assignment, SQLite writes and event publication are synchronous. */
 export function openProjectStore(controlDir, specifiedRoot) {
   const settings = globalSettings(controlDir, specifiedRoot);
@@ -23,6 +26,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
   const managedSessions = new Set();
   const managedSessionIdsByThread = new Map();
   let seq = 0;
+  let readScope = null;
   const resolveRoot = (p) => safeRoot(p, null, controlDir) ?? recoverDefaultStudioRoot(settings.root, controlDir);
   const policyKey = (id) => String(id || "").trim().toLowerCase();
   function indexThread(record, store) {
@@ -94,6 +98,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
   }
   seq = controlEvents.eventClock(Math.max(seq, controlEvents.getLatestSeq()));
   function stores() {
+    if (readScope) return readScope;
     // Another live client can initialize the previously empty default project after startup.
     if (!projects.has(settings.root) && safeRoot(settings.root, null, controlDir) &&
         fs.existsSync(child(settings.root, ".agent-tower", "conversations", "tower.sqlite"))) {
@@ -101,7 +106,31 @@ export function openProjectStore(controlDir, specifiedRoot) {
     }
     return projects.values();
   }
-  const byThread = (id) => indexes.threads.get(id) || indexes.tasks.get(id);
+  const indexedStore = (key, id) => id ? (readScope ? readScope[0] : indexes[key].get(id)) : undefined;
+  const byThread = id => indexedStore("threads", id) || indexedStore("tasks", id);
+  const projectStore = root => projects.get(safeRoot(root, null, controlDir));
+  // Reconciliation and event publication do their SQL work synchronously, including index-miss reads.
+  function withProjectStoreReads(root, callback) {
+    if (!root && !readScope) return callback();
+    const previous = readScope;
+    const store = root && projectStore(root);
+    readScope = root ? (store ? [store] : []) : null;
+    try { return callback(); } finally { readScope = previous; }
+  }
+  function existingProjectStore(root) {
+    const resolved = safeRoot(root, null, controlDir);
+    if (!resolved) return { reason: "restricted" };
+    if (projects.has(resolved)) return { store: projects.get(resolved) };
+    let file;
+    try {
+      file = child(resolved, ".agent-tower", "conversations", "tower.sqlite");
+    } catch {
+      return { reason: "unsafe" };
+    }
+    if (!fs.existsSync(file)) return { reason: "missing" };
+    try { return { store: open(resolved) }; }
+    catch { return { reason: "open_failed" }; }
+  }
   // Index misses (rows written by another daemon sharing the same project database, or projects opened after the
   // row was created) fall back to scanning every opened project store, then backfill the index.
   function scanThread(id, opts) {
@@ -138,7 +167,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
   const recent = (a, b) =>
     b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
   const indexedWrite = (key, method, p) => {
-    const s = indexes[key].get(p.id || p.runId || p.requestId) || byPatch(p);
+    const s = indexedStore(key, p.id || p.runId || p.requestId) || byPatch(p);
     const row = s[method](p);
     indexes[key].set(row.id, s);
     return row;
@@ -264,6 +293,27 @@ export function openProjectStore(controlDir, specifiedRoot) {
       return match?.store.getThread(match.id) || null;
     },
     getThread: (id, opts) => (id && byThread(id)?.getThread(id, opts)) || scanThread(id, opts),
+    getIndexedThread: id => byThread(id)?.getThread(id, { includeQueue: false }) || null,
+    withProjectStoreReads,
+    listProjectThreads: (root, opts) => projectStore(root)?.listThreads({ limit: Infinity, includeQueue: false, ...opts }) || [],
+    isProjectStoreBusy: (root, opts) => projectStore(root)?.isStoreBusy(opts) ?? false,
+    inspectProjectArchivedHistory: (root, opts) => projectStore(root)?.inspectArchivedHistory(opts) ?? { ...UNINSPECTED_ARCHIVE },
+    openExistingProjectDb: root => existingProjectStore(root).reason,
+    planProjectArchivedHistory: (root, opts) => projectStore(root)?.planArchivedHistory(opts),
+    listProjectNativeMirrorThreads: (root, locks) => projectStore(root)?.listNativeMirrorThreads(locks),
+    listProjectNativeMirrorItems: (root, threadId) => projectStore(root)?.listNativeMirrorItems(threadId) ?? [],
+    slimProjectNativeMirrorBatch: (root, threads, opts) => projectStore(root)?.slimNativeMirrorBatch(threads, opts),
+    purgeProjectArchivedHistory(root, opts) {
+      const store = projectStore(root);
+      const { result, deleted } = store.purgeArchivedHistory(opts);
+      for (const [key, rows] of Object.entries(deleted)) {
+        for (const { id, taskId } of rows) {
+          if (indexes[key].get(id) === store) indexes[key].delete(id);
+          if (taskId && indexes.taskRuns.get(taskId) === id) indexes.taskRuns.delete(taskId);
+        }
+      }
+      return result;
+    },
     hasProjectDb(root) {
       const resolved = safeRoot(root, null, controlDir);
       if (!resolved) return false;
@@ -313,7 +363,7 @@ export function openProjectStore(controlDir, specifiedRoot) {
       const id = indexes.taskRuns.get(taskId);
       return indexes.runs.get(id)?.getRun(id) || null;
     },
-    getRun: (id) => (id && indexes.runs.get(id)?.getRun(id)) || scanRun(id),
+    getRun: (id) => indexedStore("runs", id)?.getRun(id) || scanRun(id),
     getLatestRun: (id) => byThread(id)?.getLatestRun(id) || null,
     listRuns: (opts = {}) =>
       opts.threadId
@@ -422,25 +472,24 @@ export function openProjectStore(controlDir, specifiedRoot) {
     // Runtime-cache hygiene: trim old events and fold the WAL back, but never create a database where none existed.
     // Physical reclaim (VACUUM / incremental_vacuum) only runs on explicit manual request while the project is idle.
     compactProjectDb(root, opts = {}) {
-      const resolved = safeRoot(root, null, controlDir);
-      if (!resolved) return { ok: false, compacted: false, reason: "restricted" };
-      let s = projects.get(resolved);
-      if (!s) {
-        let file = "";
-        try { file = child(resolved, ".agent-tower", "conversations", "tower.sqlite"); } catch { return { ok: false, compacted: false, reason: "unsafe" }; }
-        if (!fs.existsSync(file)) return { ok: true, compacted: false, reason: "missing" };
-        try { s = open(resolved); } catch { return { ok: false, compacted: false, reason: "open_failed" }; }
-      }
+      const { store: s, reason } = existingProjectStore(root);
+      const fileBytesBefore = s?.storageFileBytes() ?? 0;
+      const fileResult = () => {
+        const fileBytesAfter = s?.storageFileBytes() ?? 0;
+        return { fileBytesBefore, fileBytesAfter, physicalFreedBytes: fileBytesBefore - fileBytesAfter, checkpointedAfterVacuum: false };
+      };
+      if (!s) return { ok: reason === "missing", compacted: false, vacuumed: false, vacuumSkippedReason: reason, reason, ...fileResult() };
       if (opts.allowPhysicalVacuum === true && opts.isIdle !== false) {
         try { return s.compactStorage(opts); } catch (error) {
-          return { ok: false, compacted: false, vacuumed: false, vacuumSkippedReason: "vacuum_failed", error: String(error?.message || error) };
+          return { ok: false, compacted: false, vacuumed: false, vacuumSkippedReason: "vacuum_failed", error: String(error?.message || error), ...fileResult() };
         }
       }
       let trimmed = false;
       let checkpointed = false;
-      try { s.trimEvents(); trimmed = true; } catch { /* SQLite busy: keep going */ }
-      try { const r = s.checkpoint(); checkpointed = !r?.busy; } catch { /* WAL busy: retry on a later cleanup */ }
-      const result = { ok: true, compacted: trimmed || checkpointed, trimmed, checkpointed };
+      const trim = opts.reclaimDeltaPages === undefined;
+      if (trim) try { s.trimEvents(); trimmed = true; } catch { /* SQLite busy: keep going */ }
+      try { const r = trim ? s.checkpoint() : s.checkpointStorage(); checkpointed = !r?.busy; } catch { /* WAL busy: retry on a later cleanup */ }
+      const result = { ok: true, compacted: trimmed || checkpointed, trimmed, checkpointed, ...fileResult() };
       return opts.allowPhysicalVacuum === true ? { ...result, vacuumed: false, vacuumSkippedReason: "active_tasks" } : result;
     },
     getStats(p) {

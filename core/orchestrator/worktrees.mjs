@@ -1,9 +1,15 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import * as fsp from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { constants, existsSync, rmdirSync } from "node:fs";
+import { setImmediate } from "node:timers/promises";
 import * as path from "node:path";
 import { matchSpecGlob, normalizeTargetPath } from "../spec-context.mjs";
 import { canonicalFsPath, child, inside } from "../storage-paths.mjs";
-import { resolveDefaultAppDataDir, resolveTranscriptPath } from "../engines/agy-native.mjs";
+import {
+  inspectNativeTranscriptSource, nativeMirrorPreview, nativeTranscriptDetailHash, nativeTranscriptItemLocator, nativeTranscriptSourceUnchanged,
+  resolveDefaultAppDataDir, resolveTranscriptPath, visitNativeTranscriptItemDetails,
+} from "../engines/agy-native.mjs";
 import {
   cleanupWorktree as gitCleanupWorktree,
   getRepoRoot,
@@ -59,6 +65,7 @@ export function extractCompletionSummary(text, max = 200) {
 }
 
 export function createWorktreesModule(ctx) {
+  const cacheWorktreeId = wtPath => `wt_${createHash("sha1").update(projectPathKey(wtPath)).digest("hex").slice(0, 12)}`;
   async function resolveWorktreeTargetPath(params = {}) {
     const { worktreeId, threadId, worktreePath, path: altPath, cwd, workspace } = params;
     // Explicit / recorded directories are fail-closed: never diff or review a different project by fallback.
@@ -346,10 +353,12 @@ export function createWorktreesModule(ctx) {
   }
 
   // Threads bound to a worktree path (any state) and whether one of them is still executing there.
-  function threadsOnWorktree(targetPath) {
+  function threadsOnWorktree(targetPath, projectRoot) {
+    const opts = { boundPath: targetPath, includeSubagents: true, includeArchived: true, includeQueue: false };
+    if (projectRoot) return ctx.db.listProjectThreads(projectRoot, { ...opts, boundWorktreeId: cacheWorktreeId(targetPath) });
     const contains = candidate => candidate && (projectPathKey(candidate) === projectPathKey(targetPath) ||
       inside(targetPath, canonicalFsPath(candidate)));
-    return ctx.db.listThreads({ boundPath: targetPath, includeSubagents: true, includeArchived: true, limit: 1000 })
+    return ctx.db.listThreads({ ...opts, limit: 1000 })
       .filter(t => contains(t.worktreePath) || contains(t.cwd));
   }
 
@@ -363,12 +372,13 @@ export function createWorktreesModule(ctx) {
     }
   }
 
-  async function withWorktreeOperation(targetPath, action, operation) {
+  async function withWorktreeOperation(targetPath, action, operation, projectRoot) {
+    if (projectRoot) child(projectRoot, path.relative(projectRoot, targetPath));
     const real = ctx.scopePolicy.assertUsableRoot(targetPath, "worktreePath");
     if ([...ctx.worktreeOperations.keys()].some(root => projectPathKey(root) === projectPathKey(real))) {
       throw Object.assign(new Error("工作树已有合入或清理正在进行。"), { code: "WORKTREE_BUSY" });
     }
-    assertWorktreeIdle(real, action);
+    if (!projectRoot) assertWorktreeIdle(real, action);
     ctx.worktreeOperations.set(real, action);
     try {
       await ctx.engineManager?.waitForPathClosed?.(real);
@@ -376,9 +386,9 @@ export function createWorktreesModule(ctx) {
     } finally { ctx.worktreeOperations.delete(real); }
   }
 
-  function worktreeEventScopes(targetPath, params = {}) {
+  function worktreeEventScopes(targetPath, params = {}, projectRoot) {
     const roots = new Map();
-    const threads = threadsOnWorktree(targetPath);
+    const threads = threadsOnWorktree(targetPath, projectRoot);
     for (const thread of threads) {
       const rootConversationId = ctx.scopePolicy.threadPolicyRoot(thread);
       if (!rootConversationId) continue;
@@ -395,10 +405,10 @@ export function createWorktreesModule(ctx) {
 
   // After a worktree is removed, rebind its threads to their primary project so a later follow-up never starts in a
   // directory that no longer exists.
-  function detachCleanedWorktree(targetPath, repoRoot) {
+  function detachCleanedWorktree(targetPath, repoRoot, projectRoot) {
     const targetKey = projectPathKey(targetPath);
     const updatedIds = [];
-    for (const t of threadsOnWorktree(targetPath)) {
+    for (const t of threadsOnWorktree(targetPath, projectRoot)) {
       const workspace = t.workspace && projectPathKey(t.workspace) !== targetKey ? t.workspace : "";
       const outside = candidate => candidate && projectPathKey(candidate) !== targetKey && !inside(targetPath, candidate);
       const primary = [t.meta?.projectRoot, workspace, repoRoot].find(outside);
@@ -413,11 +423,11 @@ export function createWorktreesModule(ctx) {
   }
 
   // Runs that will carry this worktree's frozen outcome: the latest run of every thread still bound to it.
-  function boundWorktreeRuns(targetPath) {
+  function boundWorktreeRuns(targetPath, projectRoot) {
     const key = projectPathKey(targetPath);
     const out = [];
-    for (const thread of threadsOnWorktree(targetPath)) {
-      if (!thread.worktreePath || projectPathKey(thread.worktreePath) !== key) continue;
+    for (const thread of threadsOnWorktree(targetPath, projectRoot)) {
+      if (projectPathKey(thread.worktreePath) !== key && !(projectRoot && thread.worktreeId === cacheWorktreeId(targetPath))) continue;
       const [run] = ctx.db.listRuns({ threadId: thread.id, limit: 1, tail: true });
       if (run) out.push({ thread, run, snapshot: threadWorktreeSnapshot(thread, key) });
     }
@@ -563,6 +573,7 @@ export function createWorktreesModule(ctx) {
   /* ---------- v0.1.2 运行缓存统计与四重安全锁清理 ---------- */
   // Only these five runtime areas are measured or cleaned; spec/, spec-archive/, councils/ and plans/ are permanent documents.
   const CACHE_AREAS = [["tmp", "tmp"], ["testRuns", "test-runs"], ["logs", "logs"], ["conversations", "conversations"], ["worktrees", "worktrees"]];
+  const cacheCleanLocks = new Set();
   const LOG_RECLAIM_TRUNCATE = ["daemon.log", "tower.log"];
   const LOG_RECLAIM_DELETE = ["daemon.log.1", "tower.log.1"];
   const LOG_PRESERVE = new Set(["publish-stage.json", "publish-receipt.json"]);
@@ -571,29 +582,62 @@ export function createWorktreesModule(ctx) {
   const lstatOrNull = p => fsp.lstat(p).catch(() => null);
   const readEntries = dir => fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
 
-  const isPermanentArchive = p => ["councils", "plans"].includes(path.basename(p).toLowerCase()) &&
-    path.basename(path.dirname(p)).toLowerCase() === ".agent-tower";
+  const protectedCacheEntry = p => {
+    const name = path.basename(p).toLowerCase();
+    return name === ".gitignore" || LOG_PRESERVE.has(name) ||
+      (["spec", "spec-archive", "councils", "plans", "docs"].includes(name) && path.basename(path.dirname(p)).toLowerCase() === ".agent-tower");
+  };
 
   // Recursive byte count over lstat: links / NTFS junctions are never followed nor counted.
-  async function treeBytes(p) {
+  async function treeBytes(p, onLink, onProtected) {
     const st = await lstatOrNull(p);
-    if (!st || st.isSymbolicLink() || (st.isDirectory() && isPermanentArchive(p))) return 0;
+    if (!st) return 0;
+    if (st.isSymbolicLink()) {
+      onLink?.();
+      return 0;
+    }
+    if (protectedCacheEntry(p)) {
+      onProtected?.(p);
+      return 0;
+    }
     if (!st.isDirectory()) return st.isFile() ? st.size : 0;
     let total = 0;
     for (const e of await readEntries(p)) {
-      if (!e.isSymbolicLink()) total += await treeBytes(path.join(p, e.name));
+      total += await treeBytes(path.join(p, e.name), onLink, onProtected);
     }
     return total;
   }
 
-  // Removal that unlinks links instead of following them, so it never reaches outside the cache area.
-  async function safeRemove(p) {
+  async function safeRemove(projectRoot, p) {
+    if (protectedCacheEntry(p)) return false;
     const st = await lstatOrNull(p);
-    if (!st) return;
-    if (st.isDirectory() && isPermanentArchive(p)) throw new Error("保留会审与定稿规划归档");
-    if (st.isSymbolicLink() || !st.isDirectory()) return fsp.unlink(p);
-    for (const name of await fsp.readdir(p)) await safeRemove(path.join(p, name));
-    await fsp.rmdir(p);
+    if (!st) return true;
+    if (st.isSymbolicLink()) return false;
+    child(projectRoot, path.relative(projectRoot, p));
+    if (!st.isDirectory()) {
+      await fsp.unlink(p);
+      return true;
+    }
+    let empty = true;
+    for (const name of await fsp.readdir(p)) {
+      if (!await safeRemove(projectRoot, path.join(p, name))) empty = false;
+    }
+    if (empty) await fsp.rmdir(child(projectRoot, path.relative(projectRoot, p)));
+    return empty;
+  }
+
+  // A leftover unregistered shell may only hold real, empty, unprotected directories (bounded walk).
+  // Any file, link / junction, protected name or unreadable entry fails closed.
+  async function emptyDirTree(p, budget = { entries: 4096 }) {
+    const st = await lstatOrNull(p);
+    if (!st?.isDirectory() || st.isSymbolicLink() || protectedCacheEntry(p)) return false;
+    let names;
+    try { names = await fsp.readdir(p); } catch { return false; }
+    for (const name of names) {
+      if (--budget.entries < 0 || !await emptyDirTree(path.join(p, name), budget)) return false;
+    }
+    budget.directories?.push(p);
+    return true;
   }
 
   // Real (non-link) directory under `<projectRoot>/.agent-tower`, or "" when absent / linked.
@@ -609,9 +653,10 @@ export function createWorktreesModule(ctx) {
     if (params.cwd !== undefined || params.workspace !== undefined) {
       root = ctx.scopePolicy.explicitExecutionRoot(params);
     } else {
-      const thread = (params.threadId && ctx.db.getThread(params.threadId, { includeQueue: false })) ||
+      const thread = (params.threadId && ctx.db.getIndexedThread(params.threadId)) ||
         (params.conversationId && (ctx.db.getConversationThread(params.conversationId) ||
-          ctx.hostSync.findThreadByHostConversationId(params.conversationId))) || null;
+          ctx.db.getIndexedThread(`thr_native_${params.conversationId}`) ||
+          ctx.db.getIndexedThread(params.conversationId))) || null;
       const candidate = thread?.meta?.projectRoot || thread?.workspace || thread?.cwd ||
         ctx.db.defaultStudioRoot;
       root = ctx.scopePolicy.assertUsableRoot(candidate, "workspace");
@@ -628,36 +673,75 @@ export function createWorktreesModule(ctx) {
     return root;
   }
 
-  function pendingRequestCount(threadId) {
-    try { return ctx.db.listPendingRequests({ threadId }).length; } catch { return 1; }
+  function lockedThreadIds() {
+    return [...new Set([...ctx.activeRunByThread.keys(), ...ctx.pendingTurnStartLocks,
+      ...Array.from(ctx.activeRuns.values(), entry => entry?.threadId).filter(Boolean)])];
   }
 
   // Lock ①: unlike merging, a queued thread also protects its worktree.
-  function worktreeBusy(wtPath, { ignoreOperations = false } = {}) {
-    const busy = threadsOnWorktree(wtPath).some(t => ctx.activeRunByThread.has(t.id) || ctx.pendingTurnStartLocks.has(t.id) ||
-      isThreadBusyStatus(t.status) || (Array.isArray(t.queue) && t.queue.length > 0) || pendingRequestCount(t.id) > 0);
-    return busy || (!ignoreOperations &&
-      [...ctx.worktreeOperations.keys()].some(root => containsOrEqual(root, wtPath) || containsOrEqual(wtPath, root)));
+  function worktreeBusy(projectRoot, wtPath, { ignoreOperations = false } = {}) {
+    const busy = ctx.db.isProjectStoreBusy(projectRoot, { boundPath: wtPath, boundWorktreeId: cacheWorktreeId(wtPath), lockedThreadIds: lockedThreadIds() });
+    return busy || [...ctx.worktreeOperations.keys()].some(root =>
+      !(ignoreOperations && sameKey(root, wtPath)) && (containsOrEqual(root, wtPath) || containsOrEqual(wtPath, root)));
   }
 
-  async function evaluateCacheWorktree(entry, repoRoot, opts = {}) {
+  async function evaluateCacheWorktree(entry, projectRoot, repoRoot, opts = {}) {
     const reasons = [];
-    if (worktreeBusy(entry.worktreePath, opts)) reasons.push({ code: "active_thread", label: "存在活跃/排队/待审批任务" });
-    const names = await fsp.readdir(entry.worktreePath).catch(() => null);
-    const empty = Array.isArray(names) && names.length === 0;
+    child(projectRoot, path.relative(projectRoot, entry.worktreePath));
+    if (worktreeBusy(projectRoot, entry.worktreePath, opts)) reasons.push({ code: "active_thread", label: "存在活跃/排队/待审批任务" });
+    let hasLinks = false;
+    let hasProtectedFiles = false;
+    let hasPlans = false;
+    let runtimeIgnore = "";
+    const archiveCopies = [];
+    const bytes = await treeBytes(entry.worktreePath, () => { hasLinks = true; }, p => {
+      const name = path.basename(p).toLowerCase();
+      const rel = path.relative(entry.worktreePath, p).split(path.sep).join("/");
+      if (name === "plans") hasPlans = true;
+      else if (/^\.agent-tower\/(spec|spec-archive|docs)$/i.test(rel)) archiveCopies.push(rel);
+      else if (rel.toLowerCase() === ".agent-tower/.gitignore") runtimeIgnore = p;
+      else if (name !== ".gitignore" || rel.toLowerCase().split("/").includes(".agent-tower")) {
+        hasProtectedFiles = true;
+      }
+    });
     const safety = repoRoot ? await inspectWorktreeSafety({ worktreePath: entry.worktreePath, repoRoot }) : null;
     const registered = Boolean(safety?.registered);
+    const empty = !registered && await emptyDirTree(entry.worktreePath);
     if (safety?.isGitRepo) {
+      if (runtimeIgnore) {
+        const opts = { encoding: "utf8", flag: constants.O_RDONLY | (constants.O_NOFOLLOW || 0) };
+        try {
+          const local = await fsp.readFile(child(projectRoot, path.relative(projectRoot, runtimeIgnore)), opts);
+          // v0.1.2 worktrees may have the old "*" marker or a copy of the project's managed rules.
+          if (local.trim() !== "*") hasProtectedFiles ||= local !== await fsp.readFile(child(projectRoot, ".agent-tower", ".gitignore"), opts);
+        } catch { hasProtectedFiles = true; }
+      }
+      if (archiveCopies.length) {
+        // A committed checkout copy can be recreated. Include ignored files when checking for local-only content.
+        const listing = await runGit(["--no-optional-locks", "ls-files", "-t", "--stage", "--cached", "--others", "-z", "--", ...archiveCopies],
+          { cwd: entry.worktreePath }).then(result => result.stdout, () => "");
+        const entries = listing.split("\0").filter(Boolean);
+        hasLinks ||= entries.some(line => /^\w 120000 /.test(line));
+        hasProtectedFiles ||= entries.some(line => line.startsWith("? ")) ||
+          archiveCopies.some(dir => !entries.some(line => line.includes("\t" + dir + "/")));
+      }
       if (safety.hasCouncilArchive) reasons.push({ code: "council_archive", label: "包含军师会审归档" });
-      if (await lstatOrNull(path.join(entry.worktreePath, ".agent-tower", "plans"))) reasons.push({ code: "plan_archive", label: "包含定稿施工规划" });
+      if (hasPlans) {
+        reasons.push({ code: "plan_archive", label: "包含定稿施工规划" });
+      }
+      if (hasProtectedFiles && !safety.hasCouncilArchive) {
+        reasons.push({ code: "protected_files", label: "包含项目规范、文档或发布回执" });
+      }
       if (safety.stagedCount > 0 || safety.unstagedCount > 0) reasons.push({ code: "dirty_changes", label: "存在未提交修改" });
       if (safety.untrackedCount > 0 || safety.ignoredCount > 0) reasons.push({ code: "untracked_files", label: "存在未跟踪新文件" });
       if (!safety.unverified && safety.aheadCount > 0) reasons.push({ code: "unmerged_commits", label: `分支含 ${safety.aheadCount} 个未合入基线的提交` });
     }
-    // Fail closed: only a verified registered tree, or a completely empty unregistered shell, may be removed.
+    // Fail closed: only a verified registered tree, or an unregistered shell of empty directories, may be removed.
     if (registered ? safety.unverified : !empty) {
       reasons.push({ code: "unverified_git_state", label: registered ? "Git 工作树状态无法核验" : "目录未在 Git 工作树注册且非空" });
     }
+    if (hasLinks) reasons.push({ code: "linked_files", label: "包含符号链接或目录联接" });
+    const memberLabel = memberLabelOf(threadsOnWorktree(entry.worktreePath, projectRoot)[0]);
     return {
       ...entry,
       worktreeId: safety?.worktreeId || entry.worktreeId || "",
@@ -666,6 +750,8 @@ export function createWorktreesModule(ctx) {
       aheadCount: safety?.aheadCount || 0,
       cleanable: reasons.length === 0,
       reasons,
+      bytes,
+      ...(memberLabel ? { memberLabel } : {}),
     };
   }
 
@@ -676,6 +762,7 @@ export function createWorktreesModule(ctx) {
     return (await readEntries(dir))
       .filter(e => !e.isSymbolicLink())
       .map(e => path.join(dir, e.name))
+      .filter(item => !protectedCacheEntry(item))
       .filter(item => !guards.some(g => containsOrEqual(item, g)));
   }
 
@@ -688,50 +775,102 @@ export function createWorktreesModule(ctx) {
       .map(e => path.join(dir, e.name));
   }
 
+  async function liveCacheWorktrees(repoRoot, managedDir) {
+    const paths = new Map();
+    const add = wtPath => {
+      const key = projectPathKey(wtPath);
+      if (!paths.has(key)) paths.set(key, { path: wtPath, key, id: cacheWorktreeId(wtPath) });
+    };
+    if (managedDir) for (const e of await readEntries(managedDir)) {
+      if (e.isDirectory() && !e.isSymbolicLink()) add(path.join(managedDir, e.name));
+    }
+    if (repoRoot) {
+      const listing = await runGit(["--no-optional-locks", "worktree", "list", "--porcelain", "-z"], { cwd: repoRoot })
+        .then(result => result.stdout, () => "");
+      for (const field of listing.split("\0")) {
+        if (field.startsWith("worktree ") && !sameKey(field.slice(9), repoRoot)) add(field.slice(9));
+      }
+    }
+    return [...paths.values()];
+  }
+
   async function scanRuntimeCache(projectRoot, sqliteOpts = {}) {
+    const scannedAt = Date.now();
     const bytesByArea = { tmp: 0, testRuns: 0, logs: 0, conversations: 0, worktrees: 0 };
-    const scan = { projectRoot, exists: false, bytesByArea, totalBytes: 0, reclaimableBytes: 0, worktrees: [], gitRoot: "", dirs: {}, sqlite: null };
-    if (!(await cacheDir(projectRoot))) return scan;
-    scan.exists = true;
+    const areas = {
+      tmp: { bytes: 0, reclaimableBytes: 0, itemCount: 0, busy: projectWorktreeOperation(projectRoot) },
+      testRuns: { bytes: 0, reclaimableBytes: 0, itemCount: 0, cleanableCount: 0, protectedCount: 0 },
+      logs: { bytes: 0, reclaimableBytes: 0, itemCount: 0, preservedCount: 0 },
+      conversations: { bytes: 0, reclaimableBytes: 0, walBytes: 0, sqliteFreeBytes: 0, overWatermark: false,
+        freeBytes: 0, manualReclaimableBytes: 0, fragmentBytes: 0, uniqueHistoryBytes: 0 },
+      worktrees: { bytes: 0, reclaimableBytes: 0, totalCount: 0, cleanableCount: 0, protectedCount: 0 },
+    };
+    const scan = { projectRoot, scannedAt, areas, bytesByArea, exists: false, totalBytes: 0, reclaimableBytes: 0,
+      worktrees: [], liveWorktrees: [], gitRoot: "", dirs: {}, sqlite: null };
+    scan.exists = Boolean(await cacheDir(projectRoot));
     for (const [key, area] of CACHE_AREAS) {
       scan.dirs[key] = await cacheDir(projectRoot, area);
-      bytesByArea[key] = scan.dirs[key] ? await treeBytes(scan.dirs[key]) : 0;
+      areas[key].bytes = bytesByArea[key] = scan.dirs[key] ? await treeBytes(scan.dirs[key]) : 0;
     }
     const { dirs } = scan;
-    let reclaimable = bytesByArea.tmp;
-    for (const item of await testRunItems(dirs.testRuns, projectRoot)) reclaimable += await treeBytes(item);
-    for (const file of await logReclaimFiles(dirs.logs)) reclaimable += (await lstatOrNull(file))?.size || 0;
+    if (dirs.tmp) {
+      areas.tmp.itemCount = (await readEntries(dirs.tmp)).length;
+      if (!areas.tmp.busy) areas.tmp.reclaimableBytes = bytesByArea.tmp;
+    }
+    if (dirs.testRuns) {
+      const items = await testRunItems(dirs.testRuns, projectRoot);
+      areas.testRuns.itemCount = (await readEntries(dirs.testRuns)).length;
+      areas.testRuns.cleanableCount = items.length;
+      areas.testRuns.protectedCount = Math.max(0, areas.testRuns.itemCount - items.length);
+      for (const item of items) areas.testRuns.reclaimableBytes += await treeBytes(item);
+    }
+    if (dirs.logs) {
+      const files = await logReclaimFiles(dirs.logs);
+      areas.logs.itemCount = (await readEntries(dirs.logs)).length;
+      areas.logs.preservedCount = Math.max(0, areas.logs.itemCount - files.length);
+      for (const file of files) {
+        const stat = await lstatOrNull(file);
+        if (stat?.isFile()) areas.logs.reclaimableBytes += stat.size;
+      }
+    }
+    // Probe the header even on a new project so callers can distinguish an unopened database.
+    scan.sqlite = ctx.db.inspectProjectDb(projectRoot, { ...sqliteOpts, includeFragments: true });
     if (dirs.conversations) {
+      const dbFile = await lstatOrNull(path.join(dirs.conversations, "tower.sqlite"));
+      scan.sqliteFileBytes = dbFile?.isFile() ? dbFile.size : 0;
       const wal = await lstatOrNull(path.join(dirs.conversations, "tower.sqlite-wal"));
       // Read-only probe (PRAGMA on an open store, 100-byte header otherwise): dead pages count only past both watermarks.
-      try { scan.sqlite = ctx.db.inspectProjectDb(projectRoot, sqliteOpts) || null; } catch { scan.sqlite = null; }
       // An un-checkpointed WAL and the freelist can overlap; never report more than the area physically occupies.
-      reclaimable += Math.min(bytesByArea.conversations,
-        (wal?.isFile() ? wal.size : 0) + Math.max(0, Number(scan.sqlite?.reclaimableBytes) || 0));
+      const walBytes = wal?.isFile() ? wal.size : 0;
+      Object.assign(areas.conversations, { walBytes, sqliteFreeBytes: scan.sqlite?.freeBytes || 0,
+        freeBytes: scan.sqlite?.freeBytes || 0, manualReclaimableBytes: scan.sqlite?.reclaimableBytes || 0,
+        fragmentBytes: scan.sqlite?.fragmentBytes || 0,
+        overWatermark: Boolean(scan.sqlite?.overWatermark),
+        reclaimableBytes: Math.min(bytesByArea.conversations, walBytes + (scan.sqlite?.reclaimableBytes || 0)) });
     }
-    const repoRoot = await getRepoRoot(projectRoot);
+    const repoRoot = scan.exists ? await getRepoRoot(projectRoot) : "";
     scan.gitRoot = repoRoot && sameKey(repoRoot, projectRoot) ? repoRoot : "";
+    scan.liveWorktrees = await liveCacheWorktrees(scan.gitRoot, dirs.worktrees);
+    areas.tmp.busy = projectWorktreeOperation(projectRoot, scan.liveWorktrees);
+    if (areas.tmp.busy) areas.tmp.reclaimableBytes = 0;
     if (dirs.worktrees) {
-      const candidates = new Map();
-      const add = p => candidates.has(projectPathKey(p)) || candidates.set(projectPathKey(p), p);
-      for (const e of await readEntries(dirs.worktrees)) {
-        if (e.isDirectory() && !e.isSymbolicLink()) add(path.join(dirs.worktrees, e.name));
-      }
-      if (scan.gitRoot) {
-        for (const wt of await gitListWorktrees({ workspace: scan.gitRoot, includeMain: false }).catch(() => [])) {
-          const st = inside(dirs.worktrees, wt.worktreePath) ? await lstatOrNull(wt.worktreePath) : null;
-          if (st?.isDirectory() && !st.isSymbolicLink()) add(wt.worktreePath);
+      for (const { path: wtPath } of scan.liveWorktrees) {
+        if (!inside(dirs.worktrees, wtPath)) continue;
+        try { child(projectRoot, path.relative(projectRoot, wtPath)); } catch { continue; }
+        if (!(await lstatOrNull(wtPath))?.isDirectory()) continue;
+        const entry = await evaluateCacheWorktree({ worktreePath: wtPath, name: path.basename(wtPath) }, projectRoot, scan.gitRoot);
+        if (entry.cleanable) {
+          areas.worktrees.reclaimableBytes += entry.bytes;
+          areas.worktrees.cleanableCount++;
+        } else {
+          areas.worktrees.protectedCount++;
         }
-      }
-      for (const wtPath of candidates.values()) {
-        const entry = await evaluateCacheWorktree({ worktreePath: wtPath, name: path.basename(wtPath) }, scan.gitRoot);
-        entry.bytes = await treeBytes(wtPath);
-        if (entry.cleanable) reclaimable += entry.bytes;
         scan.worktrees.push(entry);
       }
     }
+    areas.worktrees.totalCount = scan.worktrees.length;
     scan.totalBytes = Object.values(bytesByArea).reduce((a, b) => a + b, 0);
-    scan.reclaimableBytes = reclaimable;
+    scan.reclaimableBytes = Object.values(areas).reduce((total, area) => total + area.reclaimableBytes, 0);
     return scan;
   }
 
@@ -739,8 +878,18 @@ export function createWorktreesModule(ctx) {
     const worktrees = scan.worktrees.map(w => ({
       worktreeId: w.worktreeId, worktreePath: w.worktreePath, name: w.name, branch: w.branch, bytes: w.bytes || 0,
       cleanable: w.cleanable, reasons: w.reasons, registered: w.registered, aheadCount: w.aheadCount,
+      ...(w.memberLabel ? { memberLabel: w.memberLabel } : {}),
     }));
     const idle = worktrees.filter(w => w.cleanable).length;
+    const archiveOpts = {
+      archivedBefore: scan.scannedAt, lockedThreadIds: lockedThreadIds(), liveWorktrees: scan.liveWorktrees,
+    };
+    const archivedThreads = ctx.db.inspectProjectArchivedHistory(scan.projectRoot, archiveOpts);
+    const { nativeMirrors, archivedOverlapBytes } = inspectNativeMirrors(scan.projectRoot, archiveOpts, archivedThreads.threadCount);
+    const conversations = scan.areas.conversations;
+    conversations.archivedHistoryBytes = Math.max(0, archivedThreads.estimatedBytes - archivedOverlapBytes);
+    conversations.uniqueHistoryBytes = Math.max(0, conversations.bytes - conversations.reclaimableBytes -
+      conversations.fragmentBytes - conversations.archivedHistoryBytes - nativeMirrors.estimatedBytes);
     return {
       ok: true,
       projectRoot: scan.projectRoot,
@@ -753,13 +902,18 @@ export function createWorktreesModule(ctx) {
       protectedWorktreeCount: worktrees.length - idle,
       worktrees,
       sqlite: scan.sqlite,
+      scannedAt: scan.scannedAt,
+      areas: scan.areas,
+      projectIdle: isProjectIdle(scan.projectRoot, scan.liveWorktrees),
+      archivedThreads,
+      nativeMirrors,
     };
   }
 
   // Only the compaction thresholds may be tuned from RPC params (tests use tiny values); nothing else passes through.
   function sqliteThresholds(params = {}) {
     const raw = params._sqliteCompactOptions || params.sqliteCompactOptions;
-    if (!raw || typeof raw !== "object") return {};
+    if (!raw || typeof raw !== "object") return { manual: true };
     const out = {};
     for (const key of ["minFreeBytes", "minFreeRatio", "reserveFreeBytes"]) {
       const value = Number(raw[key]);
@@ -768,41 +922,115 @@ export function createWorktreesModule(ctx) {
     return out;
   }
 
-  // Manual physical-compaction gate: the project must have zero active runs, start locks, worktree operations,
-  // queued turns, pending runtime requests and busy threads. Unknown ownership fails closed (counts as busy).
-  function isProjectIdle(projectRoot) {
-    if ([...ctx.worktreeOperations.keys()].some(root => containsOrEqual(projectRoot, root))) return false;
-    const inProject = t => [t?.meta?.projectRoot, t?.workspace, t?.cwd, t?.worktreePath].some(p => containsOrEqual(projectRoot, p));
-    const ownedBusy = threadId => {
-      const t = ctx.db.getThread(threadId, { includeQueue: false });
-      return !t || inProject(t);
-    };
-    for (const entry of ctx.activeRuns.values()) if (ownedBusy(entry?.threadId)) return false;
-    for (const threadId of ctx.activeRunByThread.keys()) if (ownedBusy(threadId)) return false;
-    for (const threadId of ctx.pendingTurnStartLocks) if (ownedBusy(threadId)) return false;
-    for (const threadId of ctx.db.listThreadsWithQueuedRuns()) if (ownedBusy(threadId)) return false;
-    try {
-      if (ctx.db.listPendingRequests({ workspace: projectRoot }).length > 0) return false;
-    } catch { return false; }
-    // Archived threads never block; neither does the user's own top-level host chat, a passive transcript watch that
-    // the Swarm roster keeps "working" while the user talks to it. Real child work (Swarm members, subagents) still blocks.
-    const threads = ctx.db.listThreads({ includeSubagents: true, includeArchived: false, limit: 500 }).filter(inProject);
-    return !threads.some(t => !isPassiveRootHost(t) &&
-      (isThreadBusyStatus(t.status) || (Array.isArray(t.queue) && t.queue.length > 0) || pendingRequestCount(t.id) > 0));
+  function projectWorktreeOperation(projectRoot, liveWorktrees = []) {
+    const managed = path.join(projectRoot, ".agent-tower", "worktrees");
+    return [...ctx.worktreeOperations.keys()].some(root => containsOrEqual(managed, root) ||
+      liveWorktrees.some(w => sameKey(w.path, root)));
   }
 
-  function isPassiveRootHost(t) {
-    return Boolean(t?.isNativeHost && (!t.parentThreadId || t.role === "commander" ||
-      String(t.meta?.memberName || "").toLowerCase() === "coordinator"));
+  function isProjectIdle(projectRoot, liveWorktrees) {
+    return !projectWorktreeOperation(projectRoot, liveWorktrees) &&
+      !ctx.db.isProjectStoreBusy(projectRoot, { lockedThreadIds: lockedThreadIds() });
+  }
+
+  const mirrorAppDataDir = () => resolveDefaultAppDataDir(ctx.hostContext.appDataDir, ctx.hostSync.buildHostEnvForDriver());
+
+  function nativeMirrorCandidate(conversationId, item) {
+    const meta = JSON.parse(item.metaJson);
+    const indices = nativeTranscriptItemLocator(conversationId, { ...item, meta });
+    if (!indices) return null;
+    let rawInput;
+    try { rawInput = JSON.parse(item.rawInputJson); } catch { return null; }
+    const preview = nativeMirrorPreview({ conversationId, ...indices,
+      ...(item.type === "reasoning" ? { text: item.text } : { output: item.output, rawInput }) });
+    const bytes = preview.text !== undefined
+      ? Buffer.byteLength(item.text) - Buffer.byteLength(preview.text)
+      : Buffer.byteLength(item.output) - Buffer.byteLength(preview.output) +
+        Buffer.byteLength(item.rawInputJson || "") - Buffer.byteLength(preview.rawInput === null ? "" : JSON.stringify(preview.rawInput));
+    return bytes > 0 ? { item, preview, rawInput, bytes, ...indices } : null;
+  }
+
+  function inspectNativeMirrors(projectRoot, archiveOpts, archiveCount) {
+    const threads = ctx.db.listProjectNativeMirrorThreads(projectRoot, lockedThreadIds());
+    const result = { inspected: Boolean(threads), threadCount: 0, itemCount: 0, estimatedBytes: 0, skippedMissingSource: 0, skippedActive: 0 };
+    let archivedOverlapBytes = 0;
+    let archivedIds;
+    if (!threads?.length) return { nativeMirrors: result, archivedOverlapBytes };
+    const appDataDir = mirrorAppDataDir();
+    for (const thread of threads) {
+      if (thread.busy) { result.skippedActive++; continue; }
+      if (!inspectNativeTranscriptSource(thread.conversationId, appDataDir)) { result.skippedMissingSource++; continue; }
+      let itemCount = 0;
+      if (archiveCount && thread.archivedAt && !archivedIds) {
+        archivedIds = new Set(ctx.db.planProjectArchivedHistory(projectRoot, archiveOpts).threadIds);
+      }
+      for (const item of ctx.db.listProjectNativeMirrorItems(projectRoot, thread.id)) {
+        const candidate = nativeMirrorCandidate(thread.conversationId, item);
+        if (!candidate) continue;
+        itemCount++;
+        result.estimatedBytes += candidate.bytes;
+        if (archivedIds?.has(thread.id)) archivedOverlapBytes += candidate.bytes;
+      }
+      if (itemCount) result.threadCount++;
+      result.itemCount += itemCount;
+    }
+    return { nativeMirrors: result, archivedOverlapBytes };
+  }
+
+  async function slimNativeMirrors(projectRoot, receipt, idle) {
+    const threads = ctx.db.listProjectNativeMirrorThreads(projectRoot, lockedThreadIds()) || [];
+    const appDataDir = mirrorAppDataDir();
+    const validateSource = thread => nativeTranscriptSourceUnchanged(thread.source, thread.conversationId, appDataDir);
+    const freeBefore = ctx.db.inspectProjectDb(projectRoot)?.freelistCount ?? 0;
+    try {
+      for (let offset = 0; offset < threads.length; offset += 20) {
+        if (!idle()) { receipt.skippedReason = "active_tasks"; break; }
+        const batch = [];
+        for (const thread of threads.slice(offset, offset + 20)) {
+          if (thread.busy) { receipt.skippedActive++; continue; }
+          const source = inspectNativeTranscriptSource(thread.conversationId, appDataDir);
+          if (!source) { receipt.skippedMissingSource++; continue; }
+          const { conversationId } = thread;
+          const candidates = ctx.db.listProjectNativeMirrorItems(projectRoot, thread.id)
+            .map(item => nativeMirrorCandidate(conversationId, item)).filter(Boolean);
+          const items = [];
+          const lookups = candidates.map(candidate => ({ type: candidate.item.type,
+            stepIndex: candidate.stepIndex, toolIndex: candidate.toolIndex, candidate }));
+          // Accept item by item: a repeated step_index keeps scanning until the line that matches the stored copy,
+          // and the few items without a matching original keep their full copy without vetoing the rest.
+          const read = await visitNativeTranscriptItemDetails({ conversationId, appDataDir, items: lookups, expectedSource: source }, ({ candidate }, detail) => {
+            const { item, rawInput, preview } = candidate;
+            const matched = item.type === "reasoning" ? item.text === detail.text
+              : (rawInput === null || isDeepStrictEqual(rawInput, detail.rawInput)) &&
+                (!item.output || item.output === detail.output || item.output === detail.output.slice(0, 8000));
+            if (matched) {
+              Object.assign(preview.nativeMirror, { sourceOffset: detail.sourceOffset, sourceHash: nativeTranscriptDetailHash(detail) });
+              items.push(candidate);
+            }
+            return matched;
+          });
+          if (read && items.length) batch.push({ ...thread, source, items, partial: items.length < candidates.length });
+          else if (!read || candidates.length) receipt.skippedMissingSource++;
+        }
+        if (!batch.length) continue;
+        if (!idle()) { receipt.skippedReason = "active_tasks"; break; }
+        const result = ctx.db.slimProjectNativeMirrorBatch(projectRoot, batch, { lockedThreadIds: lockedThreadIds(), validateSource });
+        if (result.skippedReason) { receipt.skippedReason = result.skippedReason; break; }
+        for (const [field, value] of Object.entries(result)) receipt[field] += value;
+        receipt.committed ||= result.affectedThreads > 0;
+        if (offset + 20 < threads.length) await setImmediate();
+      }
+    } finally {
+      const netFreePages = (ctx.db.inspectProjectDb(projectRoot)?.freelistCount ?? freeBefore) - freeBefore;
+      receipt.deltaFreePages = Math.max(0, Math.min(receipt.deltaFreePages, netFreePages));
+    }
   }
 
   // Manual-cleanup-only reaping of busy rows that can never settle, so they stop pinning the idle gate:
   // - native rows whose host transcript does not exist at all (e.g. fixture rows leaked by a bare `node --test`);
   // - external rows this daemon holds no handle for and no live foreign owner (reuses the cancellation orphan path).
   async function reconcileStaleBusyThreads(projectRoot) {
-    const inProject = t => [t?.meta?.projectRoot, t?.workspace, t?.cwd, t?.worktreePath].some(p => containsOrEqual(projectRoot, p));
-    const busy = ctx.db.listThreads({ includeSubagents: true, includeArchived: false, limit: 500 })
-      .filter(t => inProject(t) && isThreadBusyStatus(t.status));
+    const busy = ctx.db.listProjectThreads(projectRoot, { busyOnly: true });
     const appDataDir = resolveDefaultAppDataDir(ctx.hostContext.appDataDir, ctx.hostSync.buildHostEnvForDriver());
     // Only trust "missing transcript" when the host data root itself resolves; otherwise reap nothing native.
     const hostRootKnown = Boolean(appDataDir) && existsSync(path.join(appDataDir, "brain"));
@@ -812,17 +1040,21 @@ export function createWorktreesModule(ctx) {
         const convId = String(t.hostConversationId || "").trim();
         if (!hostRootKnown || !convId || ctx.nativeWatchers.has(convId)) continue;
         if (existsSync(resolveTranscriptPath(convId, appDataDir))) continue;
-        const archived = ctx.db.upsertThread({ id: t.id, status: "interrupted", archived: true,
-          meta: { ...t.meta, archivedMissingTranscript: true } });
+        ctx.db.withProjectStoreReads(projectRoot, () => {
+          const archived = ctx.db.upsertThread({ id: t.id, status: "interrupted", archived: true,
+            meta: { ...t.meta, archivedMissingTranscript: true } });
+          ctx.context.emitEvent({ type: "thread_archived", threadId: t.id, workspace: archived.workspace || archived.cwd, thread: archived });
+        });
         reaped.phantomNative.push(t.id);
-        ctx.context.emitEvent({ type: "thread_archived", threadId: t.id, workspace: archived.workspace || archived.cwd, thread: archived });
         continue;
       }
       if (ctx.activeRunByThread.has(t.id) || ctx.pendingTurnStartLocks.has(t.id)) continue;
       if ([...ctx.activeRuns.values()].some(entry => entry?.threadId === t.id)) continue;
-      if (ctx.db.listQueuedRuns(t.id).length) continue;
-      if (ctx.cancellation.computeCancelCapability(t) !== "reconcilable_orphan") continue; // includes the live-foreign-owner check
-      const outcome = await ctx.cancellation.stopThreadExecution(t, { keepQueue: true });
+      const outcome = await ctx.db.withProjectStoreReads(projectRoot, () => {
+        // The orphan path reuses cancellation's foreign-owner checks and has no asynchronous writes.
+        if (ctx.db.listQueuedRuns(t.id).length || ctx.cancellation.computeCancelCapability(t) !== "reconcilable_orphan") return null;
+        return ctx.cancellation.stopThreadExecution(t, { keepQueue: true });
+      });
       if (outcome?.reconciledOrphan) reaped.orphanExternal.push(t.id);
     }
     return reaped;
@@ -834,54 +1066,119 @@ export function createWorktreesModule(ctx) {
   }
 
   async function cleanRuntimeCache(params = {}) {
-    const projectRoot = await resolveCacheProjectRoot(params);
-    const sqliteOpts = sqliteThresholds(params);
-    const before = await scanRuntimeCache(projectRoot, sqliteOpts);
-    if (!before.exists) {
-      return { ok: true, projectRoot, beforeBytes: 0, afterBytes: 0, freedBytes: 0, removedWorktrees: [], skippedWorktrees: [], sqliteCompaction: null, status: publicCacheStatus(before) };
+    const startedAt = Date.now();
+    const allowedAreas = CACHE_AREAS.map(([key]) => key);
+    const hasSelection = ["areas", "worktreePaths", "purgeArchivedThreads", "archivedBefore"].some(key => params[key] !== undefined);
+    if (hasSelection && (!Array.isArray(params.areas) || params.areas.some(area => !allowedAreas.includes(area)))) {
+      throw Object.assign(new Error("请选择有效的运行缓存分类。"), { code: "INVALID_PARAMS" });
     }
+    if (params.worktreePaths !== undefined && (!params.areas?.includes("worktrees") ||
+      !Array.isArray(params.worktreePaths) || params.worktreePaths.some(p => typeof p !== "string" || !path.isAbsolute(p)))) {
+      throw Object.assign(new Error("工作树路径须为绝对路径，并与 worktrees 分类一起选择。"), { code: "INVALID_PARAMS" });
+    }
+    if (params.archivedBefore !== undefined && !Number.isFinite(params.archivedBefore)) {
+      throw Object.assign(new Error("归档水位须为数字时间戳。"), { code: "INVALID_PARAMS" });
+    }
+    const selectedAreas = [...new Set(params.areas ?? allowedAreas)];
+    const projectRoot = await resolveCacheProjectRoot(params);
+    const key = projectPathKey(projectRoot);
+    if (cacheCleanLocks.has(key)) {
+      throw Object.assign(new Error("当前项目已有运行缓存清理正在进行。"), { code: "RUNTIME_CACHE_CLEAN_BUSY" });
+    }
+    cacheCleanLocks.add(key);
+    try {
+      return await cleanSelectedCache(projectRoot, selectedAreas, params, startedAt);
+    } finally {
+      cacheCleanLocks.delete(key);
+    }
+  }
+
+  async function cleanSelectedCache(projectRoot, selectedAreas, params, startedAt) {
+    const selected = new Set(selectedAreas);
+    const selectedPaths = params.worktreePaths && new Map(params.worktreePaths.map(p => [projectPathKey(p), p]));
+    const sqliteOpts = sqliteThresholds(params);
+    const purge = selected.has("conversations") && params.purgeArchivedThreads === true;
+    const explicitConversations = params.areas?.includes("conversations");
+    const slim = explicitConversations && params.slimNativeMirrors === true;
+    const deepVacuum = explicitConversations && params.deepVacuum === true;
+    const nativeMirrorsSlimmed = slim ? { committed: false, affectedThreads: 0, slimmedItems: 0,
+      skippedMissingSource: 0, skippedActive: 0, deltaFreePages: 0, skippedReason: null } : null;
+    const archivedThreadsPurged = purge ? { committed: false, affectedThreads: 0, deletedRuns: 0,
+      deletedTurnItems: 0, deletedRequests: 0, deletedIncidents: 0, deletedEvents: 0, skippedThreads: 0,
+      preservedBoardThreads: 0, preservedWorktreeRuns: 0, deltaFreePages: 0, skippedReason: null } : null;
+    const archiveOpts = { archivedBefore: params.archivedBefore ?? startedAt };
+    const before = await scanRuntimeCache(projectRoot, sqliteOpts);
+    const notFoundWorktreePaths = selectedPaths && [...selectedPaths].filter(([key]) =>
+      !before.worktrees.some(w => projectPathKey(w.worktreePath) === key)).map(([, p]) => p);
+    const selection = { selectedAreas, archivedThreadsPurged, nativeMirrorsSlimmed, ...(selectedPaths ? { notFoundWorktreePaths } : {}) };
+    if (!before.exists && slim) nativeMirrorsSlimmed.skippedReason = "missing";
+    if (!before.exists) return { ok: true, projectRoot, beforeBytes: 0, afterBytes: 0, freedBytes: 0, removedWorktrees: [],
+      skippedWorktrees: [], sqliteCompaction: null, ...selection, status: publicCacheStatus(before) };
     const { dirs } = before;
+    archiveOpts.liveWorktrees = before.liveWorktrees;
     const errors = [];
     const attempt = async (label, fn) => {
       try { await fn(); } catch (err) { errors.push(`${label}: ${err?.message || err}`); }
     };
 
     // tmp/ holds shadow indexes and patches of in-flight merges: only swept while no worktree operation runs.
-    if (dirs.tmp && ctx.worktreeOperations.size === 0) {
+    if (selected.has("tmp") && dirs.tmp && !projectWorktreeOperation(projectRoot, before.liveWorktrees)) {
       for (const e of await readEntries(dirs.tmp)) {
-        if (!e.isSymbolicLink()) await attempt(`tmp/${e.name}`, () => safeRemove(path.join(dirs.tmp, e.name)));
+        if (!e.isSymbolicLink()) await attempt(`tmp/${e.name}`, () => safeRemove(projectRoot, path.join(dirs.tmp, e.name)));
       }
     }
-    for (const item of await testRunItems(dirs.testRuns, projectRoot)) {
-      await attempt(`test-runs/${path.basename(item)}`, () => safeRemove(item));
+    if (selected.has("testRuns")) for (const item of await testRunItems(dirs.testRuns, projectRoot)) {
+      await attempt(`test-runs/${path.basename(item)}`, () => safeRemove(projectRoot, item));
     }
 
     const removedWorktrees = [];
     const skippedWorktrees = [];
     const skip = (w, reasons) => skippedWorktrees.push({ worktreeId: w.worktreeId, worktreePath: w.worktreePath, name: w.name, branch: w.branch, reasons });
     const removedWorktreesByRoot = new Map();
-    for (const w of before.worktrees) {
-      if (!w.cleanable) { skip(w, w.reasons); continue; }
+    const worktrees = selected.has("worktrees")
+      ? before.worktrees.filter(w => !selectedPaths || selectedPaths.has(projectPathKey(w.worktreePath))) : [];
+    const worktreeStoreReason = worktrees.length ? ctx.db.openExistingProjectDb(projectRoot) : null;
+    for (const w of worktrees) {
+      const key = projectPathKey(w.worktreePath);
+      if (worktreeStoreReason && worktreeStoreReason !== "missing") {
+        skip(w, [{ code: "unverified_project_store", label: "无法核验项目库中的工作树任务" }]);
+        continue;
+      }
+      if (!w.cleanable && !selectedPaths) { skip(w, w.reasons); continue; }
       try {
         await withWorktreeOperation(w.worktreePath, "清理", async real => {
           // Re-check all four locks while holding the operation slot (TOCTOU guard against a racing dispatch).
           const recheck = await evaluateCacheWorktree({ worktreePath: real, name: w.name, branch: w.branch, worktreeId: w.worktreeId },
-            before.gitRoot, { ignoreOperations: true });
+            projectRoot, before.gitRoot, { ignoreOperations: true });
           if (!recheck.cleanable || recheck.registered !== w.registered) {
             skip(w, recheck.reasons.length ? recheck.reasons : [{ code: "unverified_git_state", label: "复检时工作树状态已变化" }]);
             return;
           }
-          const record = await recordCleanupOutcome(boundWorktreeRuns(real), recheck.registered ? real : "", "cache_cleaned");
+          const bound = ctx.db.withProjectStoreReads(projectRoot, () => boundWorktreeRuns(real, projectRoot));
+          const record = await recordCleanupOutcome(bound, recheck.registered ? real : "", "cache_cleaned");
+          const directories = [];
+          if (!recheck.registered && !await emptyDirTree(real, { entries: 4096, directories })) {
+            throw Object.assign(new Error("空目录壳复检失败：内容已变化"), { code: "WORKTREE_SHELL_CHANGED" });
+          }
+          if (worktreeBusy(projectRoot, real, { ignoreOperations: true })) {
+            skip(w, [{ code: "active_thread", label: "存在活跃/排队/待审批任务" }]);
+            return;
+          }
+          child(projectRoot, path.relative(projectRoot, real));
           let res = {};
           if (recheck.registered) {
             res = await gitCleanupWorktree({ worktreePath: real, repoRoot: projectRoot, force: false, deleteBranch: true });
           } else {
-            await fsp.rmdir(real); // empty shell only: rmdir refuses anything non-empty
+            // Commit the verified paths bottom-up without yielding to another dispatch. rmdir rejects new content.
+            for (const dir of directories) rmdirSync(child(projectRoot, path.relative(projectRoot, dir)));
           }
-          const historyError = record({ repoRoot: res.repoRoot || projectRoot, branch: res.branch });
+          const historyError = ctx.db.withProjectStoreReads(projectRoot, () => record({ repoRoot: res.repoRoot || projectRoot,
+            worktreePath: real, branch: res.branch }));
           if (historyError) errors.push(historyError);
-          const scopes = worktreeEventScopes(real);
-          const detachedThreadIds = detachCleanedWorktree(real, res.repoRoot || projectRoot);
+          const [scopes, detachedThreadIds] = ctx.db.withProjectStoreReads(projectRoot, () => [
+            worktreeEventScopes(real, {}, projectRoot),
+            detachCleanedWorktree(real, res.repoRoot || projectRoot, projectRoot),
+          ]);
           for (const scope of scopes) {
             const key = String(scope.rootConversationId || "").toLowerCase();
             if (!removedWorktreesByRoot.has(key)) removedWorktreesByRoot.set(key, { ...scope, worktreePaths: [] });
@@ -889,31 +1186,116 @@ export function createWorktreesModule(ctx) {
           }
           removedWorktrees.push({ worktreeId: w.worktreeId, worktreePath: real, name: w.name, branch: res.branch || w.branch, bytes: w.bytes,
             branchDeleted: Boolean(res.branchDeleted), ...(detachedThreadIds.length ? { detachedThreadIds } : {}) });
-        });
+        }, projectRoot);
       } catch (err) {
+        if (selectedPaths && !await lstatOrNull(w.worktreePath)) {
+          notFoundWorktreePaths.push(selectedPaths.get(key));
+          continue;
+        }
         skip(w, [err?.code === "WORKTREE_BUSY"
           ? { code: "active_thread", label: "存在活跃/排队/待审批任务" }
           : { code: "cleanup_failed", label: err?.message || String(err) }]);
       }
     }
-    if (before.gitRoot) await pruneStaleWorktrees(before.gitRoot);
-    for (const scope of removedWorktreesByRoot.values()) {
-      ctx.context.emitEvent({ type: "worktree_updated", workspace: projectRoot, cleaned: true, runtimeCache: true, ...scope });
-    }
+    if (selected.has("worktrees") && before.gitRoot) await pruneStaleWorktrees(before.gitRoot);
+    ctx.db.withProjectStoreReads(projectRoot, () => {
+      for (const scope of removedWorktreesByRoot.values()) {
+        ctx.context.emitEvent({ type: "worktree_updated", workspace: projectRoot, cleaned: true, runtimeCache: true, ...scope });
+      }
+    });
     // Database and logs go last: worktree rebinding and events above still write to both
     // (and opening a project database appends to tower.log). Physical reclaim only on this manual path, and only when idle.
     let sqliteCompaction = null;
     let reconciledThreads = null;
-    await attempt("conversations", async () => {
-      reconciledThreads = await reconcileStaleBusyThreads(projectRoot);
-      sqliteCompaction = ctx.db.compactProjectDb(projectRoot, { ...sqliteOpts, allowPhysicalVacuum: true, isIdle: isProjectIdle(projectRoot) });
-    });
-    for (const file of await logReclaimFiles(dirs.logs)) {
+    if (selected.has("conversations")) {
+      const storeReason = ctx.db.openExistingProjectDb(projectRoot);
+      await attempt("conversations", async () => {
+        reconciledThreads = await reconcileStaleBusyThreads(projectRoot);
+      });
+      const idle = () => isProjectIdle(projectRoot, archiveOpts.liveWorktrees);
+      const initialFreePages = purge || slim ? ctx.db.inspectProjectDb(projectRoot)?.freelistCount ?? 0 : 0;
+      if (purge) {
+        const excluded = [...(reconciledThreads?.phantomNative || []), ...(reconciledThreads?.orphanExternal || []),
+          ...removedWorktrees.flatMap(w => w.detachedThreadIds || [])];
+        const locks = () => [...lockedThreadIds(), ...excluded];
+        let freeBefore;
+        let remaining = 0;
+        try {
+          if (storeReason) archivedThreadsPurged.skippedReason = storeReason;
+          else if (!idle()) archivedThreadsPurged.skippedReason = "active_tasks";
+          else {
+            const { threadIds, skippedThreads } = ctx.db.planProjectArchivedHistory(projectRoot, { ...archiveOpts, lockedThreadIds: locks() });
+            archivedThreadsPurged.skippedThreads = skippedThreads;
+            remaining = threadIds.length;
+            freeBefore = ctx.db.inspectProjectDb(projectRoot)?.freelistCount;
+            for (let offset = 0; offset < threadIds.length; offset += 20) {
+              if (offset) await setImmediate();
+              // A path/ID-only binding may have appeared since the scan or the previous commit.
+              archiveOpts.liveWorktrees = await liveCacheWorktrees(before.gitRoot, await cacheDir(projectRoot, "worktrees"));
+              if (!idle()) {
+                archivedThreadsPurged.skippedReason = "active_tasks";
+                break;
+              }
+              const batch = ctx.db.purgeProjectArchivedHistory(projectRoot, {
+                ...archiveOpts, threadIds: threadIds.slice(offset, offset + 20), lockedThreadIds: locks(),
+              });
+              if (batch.skippedReason) {
+                archivedThreadsPurged.skippedReason = batch.skippedReason;
+                break;
+              }
+              for (const [field, value] of Object.entries(batch)) archivedThreadsPurged[field] += value;
+              remaining -= batch.affectedThreads + batch.skippedThreads;
+              archivedThreadsPurged.committed = true;
+            }
+          }
+        } catch (err) {
+          archivedThreadsPurged.skippedReason = "purge_failed";
+          errors.push(`archivedThreads: ${err?.message || err}`);
+        }
+        archivedThreadsPurged.skippedThreads += remaining;
+        // Pages used by another writer between batches no longer belong to the reclaim budget.
+        const netFreePages = freeBefore === undefined ? 0 : (ctx.db.inspectProjectDb(projectRoot)?.freelistCount ?? freeBefore) - freeBefore;
+        archivedThreadsPurged.deltaFreePages = Math.max(0, Math.min(archivedThreadsPurged.deltaFreePages, netFreePages));
+      }
+      if (slim) {
+        try {
+          if (storeReason) nativeMirrorsSlimmed.skippedReason = storeReason;
+          else if (!idle()) nativeMirrorsSlimmed.skippedReason = "active_tasks";
+          else await slimNativeMirrors(projectRoot, nativeMirrorsSlimmed, idle);
+          if (!nativeMirrorsSlimmed.committed && nativeMirrorsSlimmed.skippedActive && !nativeMirrorsSlimmed.skippedReason) {
+            nativeMirrorsSlimmed.skippedReason = "active_tasks";
+          }
+        } catch (err) {
+          nativeMirrorsSlimmed.skippedReason = "slim_failed";
+          errors.push(`nativeMirrors: ${err?.message || err}`);
+        }
+      }
+      await attempt("conversations", async () => {
+        const delta = (archivedThreadsPurged?.deltaFreePages ?? 0) + (nativeMirrorsSlimmed?.deltaFreePages ?? 0);
+        const netFreePages = purge || slim ? (ctx.db.inspectProjectDb(projectRoot)?.freelistCount ?? 0) - initialFreePages : 0;
+        sqliteCompaction = ctx.db.compactProjectDb(projectRoot, { ...sqliteOpts, allowPhysicalVacuum: true, isIdle: idle(), deepVacuum,
+          ...(purge || slim ? { reclaimDeltaPages: Math.max(0, Math.min(delta, netFreePages)) } : {}) });
+      });
+    }
+    if (selected.has("logs")) for (const file of await logReclaimFiles(dirs.logs)) {
       const name = path.basename(file);
-      await attempt(`logs/${name}`, () => (LOG_RECLAIM_TRUNCATE.includes(name) ? fsp.truncate(file, 0) : fsp.unlink(file)));
+      await attempt(`logs/${name}`, async () => {
+        child(projectRoot, path.relative(projectRoot, file));
+        if (!(await lstatOrNull(file))?.isFile()) return;
+        if (!LOG_RECLAIM_TRUNCATE.includes(name)) return fsp.unlink(file);
+        const handle = await fsp.open(file, constants.O_WRONLY | (constants.O_NOFOLLOW || 0));
+        try { await handle.truncate(0); } finally { await handle.close(); }
+      });
     }
 
-    const status = await getRuntimeCacheStatus({ workspace: projectRoot, _sqliteCompactOptions: sqliteOpts });
+    const after = await scanRuntimeCache(projectRoot, sqliteOpts);
+    const status = publicCacheStatus(after);
+    if (sqliteCompaction) {
+      // Committing a purge can checkpoint the WAL before compactStorage even starts.
+      sqliteCompaction.fileBytesBefore = before.sqliteFileBytes ?? 0;
+      sqliteCompaction.fileBytesAfter = after.sqliteFileBytes ?? 0;
+      sqliteCompaction.physicalFreedBytes = sqliteCompaction.fileBytesBefore - sqliteCompaction.fileBytesAfter;
+    }
     return {
       ok: true,
       projectRoot,
@@ -923,6 +1305,7 @@ export function createWorktreesModule(ctx) {
       removedWorktrees,
       skippedWorktrees,
       sqliteCompaction,
+      ...selection,
       ...(reconciledThreads && (reconciledThreads.phantomNative.length || reconciledThreads.orphanExternal.length) ? { reconciledThreads } : {}),
       ...(errors.length ? { errors } : {}),
       status,

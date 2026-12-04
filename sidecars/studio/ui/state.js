@@ -765,7 +765,8 @@ export const state = {
   catalogSearchCollapsed: new Set(), // 搜索期间被手动收起的引擎
   extLibOpen: false, // 扩展「可接入模板库」折叠态
   // v0.1.2 运行缓存清理：按需拉取（切入「全局与扩展」或会话 / 工作区变化后），不做定时轮询
-  runtimeCache: { loading: false, cleaning: false, loadedForWorkspace: '', data: null, lastResult: null, error: '' },
+  // v0.3.11 selection：分类 / 工作树逐选与高危项勾选态（绑定 runtimeCacheScopeKey()，切换会话 / 项目自动失效）
+  runtimeCache: { loading: false, cleaning: false, loadedForWorkspace: '', data: null, lastResult: null, error: '', selection: null },
   // v0.2.0 项目规范（Spec）：与运行缓存同款按需只读拉取；bodies 为点开单条后懒加载的只读正文（key → spec）
   projectSpecs: { loading: false, initializing: false, loadedForWorkspace: '', data: null, error: '', openKey: '', bodies: {}, bodyLoading: '', bodyError: '' },
   // v0.2.11 规范维护（按项目）：服务端快照（bootstrap.specCuration / listProjectSpecs.curation / SSE spec_curation_updated）

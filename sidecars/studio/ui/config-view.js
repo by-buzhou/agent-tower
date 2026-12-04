@@ -1856,30 +1856,193 @@ export async function refreshRuntimeCacheStatus({ silent = false } = {}) {
   }
 }
 
+// v0.3.11 五大安全区：显示名与一句话说明（顺序即 RPC areas 顺序）
+const RC_AREAS = [
+  { key: 'tmp', label: '临时文件', desc: '合并残留的影子索引与补丁；有合并进行中时自动跳过' },
+  { key: 'testRuns', label: '测试沙盒', desc: '.agent-tower/test-runs/ 下残留的测试目录' },
+  { key: 'logs', label: '运行日志', desc: '轮转日志与临时文件；发布回执始终保留' },
+  { key: 'conversations', label: '会话数据库瘦身', desc: '折叠 WAL，空白页达到 8 MiB 时回收预留缓冲以外的部分，裁剪旧事件。会话历史零损失' },
+  { key: 'worktrees', label: '闲置工作树', desc: '干净且已合入的隔离工作树；运行中 / 有改动 / 未合入自动保护' },
+];
+const RC_AREA_KEYS = RC_AREAS.map((a) => a.key);
+const RC_FILE_AREAS = new Set(['tmp', 'testRuns', 'logs']);
+
+// 勾选状态绑定 runtimeCacheScopeKey()：切会话 / 项目后自动回到默认全选安全项、未勾高危项
+function rcSelection() {
+  const rc = state.runtimeCache;
+  const scope = runtimeCacheScopeKey();
+  if (!rc.selection || rc.selection.scope !== scope) {
+    rc.selection = { scope, areas: new Set(RC_AREA_KEYS), wtPicked: null, purge: false, slimNative: false, deepVacuum: false, wtOpen: null };
+  }
+  return rc.selection;
+}
+
+function rcWorktreeKey(w) {
+  return w?.worktreePath ? projectPathKey(w.worktreePath) : '';
+}
+
+// wtPicked === null 表示「全部干净闲置工作树」；否则为按 projectPathKey 逐条勾选的子集
+function rcWorktreePick(sel, data) {
+  const list = Array.isArray(data?.worktrees) ? data.worktrees.filter((w) => w && typeof w === 'object') : [];
+  const cleanable = list.filter((w) => w.cleanable && w.worktreePath);
+  const inArea = sel.areas.has('worktrees');
+  const picked = !inArea ? [] : sel.wtPicked ? cleanable.filter((w) => sel.wtPicked.has(rcWorktreeKey(w))) : cleanable;
+  const on = inArea && (sel.wtPicked === null || picked.length > 0);
+  return { list, cleanable, picked, on, partial: on && picked.length > 0 && picked.length < cleanable.length };
+}
+
+// 危险区可用性：旧后端无 archivedThreads 时整块隐藏（返回 null）
+function rcPurgeState(data) {
+  const at = data?.archivedThreads;
+  if (!at || typeof at !== 'object') return null;
+  if (data.projectIdle === false) return { disabled: true, reason: '项目有运行中 / 排队 / 待审批任务，暂不可清除' };
+  if (at.inspected && !(Number(at.threadCount) > 0)) return { disabled: true, reason: '暂无可清除的已归档会话明细' };
+  return { disabled: false, reason: '' };
+}
+
+// v0.3.11 档位 2 推荐档：精简宿主原生镜像 / 深度重建数据库；旧后端缺新字段时整项隐藏（返回 null）
+const RC_BUSY_REASON = '项目有运行中 / 排队 / 待审批任务，暂不可执行';
+function rcRecommendState(data) {
+  const nm = data?.nativeMirrors && typeof data.nativeMirrors === 'object' ? data.nativeMirrors : null;
+  const conv = data?.areas?.conversations;
+  const busy = data?.projectIdle === false;
+  const slim = !nm ? null
+    : busy ? { disabled: true, reason: RC_BUSY_REASON }
+      : nm.inspected && !(Number(nm.itemCount) > 0) ? { disabled: true, reason: '暂无可精简的宿主原生镜像' }
+        : { disabled: false, reason: '' };
+  const deepSupported = Boolean(nm) || Boolean(conv && typeof conv === 'object' && conv.fragmentBytes !== undefined);
+  const deep = !deepSupported ? null : busy ? { disabled: true, reason: RC_BUSY_REASON } : { disabled: false, reason: '' };
+  return { slim, deep };
+}
+
+function rcEffectiveAreas(sel, pick) {
+  return RC_AREA_KEYS.filter((k) => (k === 'worktrees' ? pick.on : sel.areas.has(k)));
+}
+
+// 未改默认全选且未勾推荐 / 高危项 → {}（兼容旧后端旧行为）；否则显式传 areas / worktreePaths / 推荐项 / 高危清除参数
+function runtimeCacheCleanParams(sel, data) {
+  const pick = rcWorktreePick(sel, data);
+  const areas = rcEffectiveAreas(sel, pick);
+  const conv = areas.includes('conversations');
+  const purge = sel.purge && conv;
+  const slim = Boolean(sel.slimNative) && conv;
+  const deep = Boolean(sel.deepVacuum) && conv;
+  if (areas.length === RC_AREA_KEYS.length && !purge && !slim && !deep && sel.wtPicked === null) return {};
+  const params = { areas };
+  if (areas.includes('worktrees')) params.worktreePaths = pick.picked.map((w) => w.worktreePath);
+  if (slim) params.slimNativeMirrors = true;
+  if (deep) params.deepVacuum = true;
+  if (purge) {
+    params.purgeArchivedThreads = true;
+    const at = Number(data?.scannedAt);
+    if (at > 0) params.archivedBefore = at;
+  }
+  return params;
+}
+
+function rcSelectionSig(params) {
+  return JSON.stringify([runtimeCacheScopeKey(), params.archivedBefore, params.areas, (params.worktreePaths || []).map(projectPathKey).sort(),
+    Boolean(params.slimNativeMirrors), Boolean(params.deepVacuum)]);
+}
+
+// 任意改勾：作废旧的高危二次确认（确认键绑定勾选签名），再重绘
+function rcSelectionChanged() {
+  for (const key of [...state.pendingConfirms.keys()]) {
+    if (String(key).startsWith('rc-purge:')) state.pendingConfirms.delete(key);
+  }
+  renderRuntimeCacheSection();
+}
+
+export function onRuntimeCacheListChange(input) {
+  const rc = state.runtimeCache;
+  if (rc.cleaning || !input) return;
+  const sel = rcSelection();
+  const area = input.getAttribute('data-rc-area');
+  const wtPath = input.getAttribute('data-rc-wt-path');
+  if (area && RC_AREA_KEYS.includes(area)) {
+    if (input.checked) sel.areas.add(area);
+    else sel.areas.delete(area);
+    if (area === 'worktrees') sel.wtPicked = null;
+    if (area === 'conversations' && !input.checked) Object.assign(sel, { purge: false, slimNative: false, deepVacuum: false });
+  } else if (wtPath) {
+    const pick = rcWorktreePick(sel, rc.data);
+    const next = new Set(pick.picked.map(rcWorktreeKey));
+    if (input.checked) next.add(projectPathKey(wtPath));
+    else next.delete(projectPathKey(wtPath));
+    if (!next.size) {
+      sel.areas.delete('worktrees');
+      sel.wtPicked = null;
+    } else {
+      sel.areas.add('worktrees');
+      sel.wtPicked = pick.cleanable.every((w) => next.has(rcWorktreeKey(w))) ? null : next;
+    }
+  } else if (input.hasAttribute('data-rc-purge-archived')) {
+    const ps = rcPurgeState(rc.data);
+    sel.purge = Boolean(input.checked && ps && !ps.disabled);
+    if (sel.purge) sel.areas.add('conversations');
+  } else if (input.hasAttribute('data-rc-slim-native') || input.hasAttribute('data-rc-deep-vacuum')) {
+    const slimInput = input.hasAttribute('data-rc-slim-native');
+    const st = rcRecommendState(rc.data)[slimInput ? 'slim' : 'deep'];
+    const on = Boolean(input.checked && st && !st.disabled);
+    sel[slimInput ? 'slimNative' : 'deepVacuum'] = on;
+    if (on) sel.areas.add('conversations');
+  } else {
+    return;
+  }
+  rcSelectionChanged();
+}
+
+export function onRuntimeCacheListClick(btn) {
+  const rc = state.runtimeCache;
+  if (!btn) return;
+  const sel = rcSelection();
+  if (btn.hasAttribute('data-rc-wt-toggle')) {
+    sel.wtOpen = !rcWorktreeListOpen(sel, rcWorktreePick(sel, rc.data).list.length);
+    renderRuntimeCacheSection();
+    return;
+  }
+  if (rc.cleaning) return;
+  if (btn.hasAttribute('data-rc-select-safe')) sel.areas = new Set(RC_AREA_KEYS);
+  else if (btn.hasAttribute('data-rc-select-none')) sel.areas = new Set();
+  else return;
+  sel.wtPicked = null;
+  Object.assign(sel, { purge: false, slimNative: false, deepVacuum: false });
+  rcSelectionChanged();
+}
+
+// 1～4 个工作树默认展开，0 个或 ≥ 5 个默认折叠；用户手动切换后以手动为准
+function rcWorktreeListOpen(sel, count) {
+  return count > 0 && (sel.wtOpen ?? count <= 4);
+}
+
 export async function handleCleanRuntimeCache() {
   const rc = state.runtimeCache;
-  if (rc.cleaning) return;
+  if (rc.cleaning || rc.loading) return;
   const key = runtimeCacheScopeKey();
+  const sel = rcSelection();
+  const params = runtimeCacheCleanParams(sel, rc.data);
+  if (params.areas && (!params.areas.length || !rc.data?.areas)) {
+    renderRuntimeCacheSection();
+    return;
+  }
+  if (params.purgeArchivedThreads && !armOrConfirm(`rc-purge:${rcSelectionSig(params)}`,
+    '再次点击确认：将清除本项目全部会话中已归档线程的重型明细与旧运行记录（保留看板历史发言与工区做过的活），不可撤销')) {
+    renderRuntimeCacheSection();
+    return;
+  }
   rc.cleaning = true;
   renderRuntimeCacheSection();
   let cleaned = false;
   try {
-    const res = await rpcCall('cleanRuntimeCache', {});
+    const res = await rpcCall('cleanRuntimeCache', params);
     if (runtimeCacheScopeKey() === key) {
       rc.lastResult = res || null;
       if (res?.status) {
         rc.data = res.status;
         rc.loadedForWorkspace = key;
       }
-      const removed = Array.isArray(res?.removedWorktrees) ? res.removedWorktrees.length : 0;
-      const kept = protectedCacheWorktrees().length;
-      const parts = [`已释放 ${formatCacheBytes(res?.freedBytes)}`];
-      if (removed) parts.push(`清理 ${removed} 个闲置工作树`);
-      if (kept) parts.push(`${kept} 个受保护工作树已保留`);
-      const sqlite = res?.sqliteCompaction;
-      if (sqlite?.vacuumed && Number(sqlite.freedBytes) > 0) parts.push(`数据库温和压实回收 ${formatCacheBytes(sqlite.freedBytes)}`);
-      else if (sqlite?.vacuumSkippedReason === 'active_tasks') parts.push('有运行中任务，数据库物理压实已跳过（仅裁剪事件并折叠 WAL）');
-      showToast(`运行缓存清理完成：${parts.join('，')}`, 'success');
+      const partial = res?.errors?.length || res?.sqliteCompaction?.ok === false;
+      showToast(`运行缓存清理${partial ? '遇到错误' : '完成'}：${describeRuntimeCacheCleanResult(res).join('，')}`, partial ? 'error' : 'success');
       cleaned = true;
     }
   } catch (err) {
@@ -1887,6 +2050,10 @@ export async function handleCleanRuntimeCache() {
   } finally {
     const stale = runtimeCacheScopeKey() !== key;
     rc.cleaning = false;
+    // 高危项与推荐项只对本次执行生效：无论成败都自动取消勾选，防止下次误触
+    if (params.purgeArchivedThreads) sel.purge = false;
+    if (params.slimNativeMirrors) sel.slimNative = false;
+    if (params.deepVacuum) sel.deepVacuum = false;
     if (stale) {
       rc.loadedForWorkspace = '';
       rc.data = null;
@@ -1897,6 +2064,69 @@ export async function handleCleanRuntimeCache() {
   }
   await refreshRuntimeCacheStatus({ silent: true });
   if (cleaned) void refreshWorktreesList({ silent: true });
+}
+
+function describeRuntimeCacheCleanResult(res) {
+  const removed = Array.isArray(res?.removedWorktrees) ? res.removedWorktrees.length : 0;
+  const kept = protectedCacheWorktrees().length;
+  const gone = Array.isArray(res?.notFoundWorktreePaths) ? res.notFoundWorktreePaths.length : 0;
+  const parts = [`已释放 ${formatCacheBytes(res?.freedBytes)}`];
+  if (removed) parts.push(`清理 ${removed} 个闲置工作树`);
+  if (gone) parts.push(`${gone} 个所选工作树已不存在`);
+  if (kept) parts.push(`${kept} 个受保护工作树已保留`);
+  const sqlite = res?.sqliteCompaction;
+  // physicalFreedBytes 为磁盘实测缩减量（区别于上方逻辑清删量 freedBytes）
+  const file = sqlite?.vacuumMode === 'full_vacuum' ? '深度重建后数据库文件' : '数据库文件';
+  if (Number(sqlite?.physicalFreedBytes) > 0) parts.push(`${file}实际缩小 ${formatCacheBytes(sqlite.physicalFreedBytes)}`);
+  else if (Number(sqlite?.physicalFreedBytes) < 0) parts.push(`${file}增加 ${formatCacheBytes(-sqlite.physicalFreedBytes)}`);
+  else if (sqlite?.physicalFreedBytes === 0 && (sqlite.vacuumed || res?.nativeMirrorsSlimmed?.committed || res?.archivedThreadsPurged?.committed)) parts.push(`${file}大小未变`);
+  else if (sqlite?.vacuumed && Number(sqlite.freedBytes) > 0) parts.push(`数据库温和压实回收 ${formatCacheBytes(sqlite.freedBytes)}`);
+  if (sqlite?.vacuumed && sqlite.checkpointedAfterVacuum === false) parts.push('压实后的 WAL 尚未写回');
+  if (sqlite?.ok === false) parts.push(`数据库压实失败（${sqlite.error || sqlite.reason || sqlite.vacuumSkippedReason}）`);
+  else if (sqlite?.vacuumSkippedReason) parts.push(rcVacuumSkipText(sqlite.vacuumSkippedReason));
+  const slimmed = res?.nativeMirrorsSlimmed;
+  if (slimmed && typeof slimmed === 'object') parts.push(...describeNativeMirrorsSlimmed(slimmed));
+  const purged = res?.archivedThreadsPurged;
+  if (purged && typeof purged === 'object') {
+    const n = (v) => Number(v) || 0;
+    if (n(purged.affectedThreads) > 0) {
+      parts.push(`清除 ${n(purged.affectedThreads)} 个已归档会话的明细（${n(purged.deletedRuns)} 条运行记录、${n(purged.deletedTurnItems)} 条过程明细；看板历史发言与工区做过的活已保留）`);
+    }
+    if (purged.skippedReason === 'active_tasks') {
+      parts.push('项目有运行中任务，其余归档明细已跳过');
+    } else if (purged.skippedReason && purged.skippedReason !== 'missing') {
+      parts.push('归档明细清理未完成');
+    } else if (!n(purged.affectedThreads)) {
+      parts.push('没有可清除的已归档会话明细');
+    }
+  }
+  if (res?.errors?.length) parts.push(res.errors.join('；'));
+  return parts;
+}
+
+// 压实跳过原因不再静默：逐一给出中文说明（active_tasks 文案与 v0.2.7 保持一致）
+const RC_VACUUM_SKIP_TEXT = {
+  active_tasks: '有运行中任务，数据库物理压实已跳过',
+  below_watermark: '数据库空白页未达到回收阈值，本次无需物理压实',
+  low_disk_space: '磁盘剩余空间不足，数据库物理压实已跳过',
+  integrity_check_failed: '数据库完整性检查未通过，已跳过物理压实以保护数据',
+  no_new_free_pages: '本次没有新释放的数据库页，物理压实已跳过',
+};
+function rcVacuumSkipText(reason) {
+  return RC_VACUUM_SKIP_TEXT[reason] || `数据库物理压实已跳过（${reason}）`;
+}
+
+function describeNativeMirrorsSlimmed(s) {
+  const n = (v) => Number(v) || 0;
+  const parts = [];
+  if (n(s.slimmedItems) > 0) parts.push(`精简 ${n(s.affectedThreads)} 个会话的 ${n(s.slimmedItems)} 条宿主原生镜像明细（原件仍在宿主本地，可按需回读）`);
+  if (n(s.skippedMissingSource) > 0) parts.push(`${n(s.skippedMissingSource)} 个会话原件缺失或无法核对，已保留库内副本`);
+  if (n(s.skippedActive) > 0) parts.push(`${n(s.skippedActive)} 个活跃会话已跳过`);
+  if (s.skippedReason === 'active_tasks') parts.push('项目有运行中任务，原生镜像精简已跳过');
+  else if (s.skippedReason && s.skippedReason !== 'missing') parts.push('原生镜像精简未完成');
+  else if (s.committed === false) parts.push('原生镜像精简未提交');
+  else if (!n(s.slimmedItems) && !n(s.skippedMissingSource) && !n(s.skippedActive)) parts.push('没有可精简的宿主原生镜像');
+  return parts;
 }
 
 // 受保护工作树 = 当前统计中不可清理项 ∪ 刚执行完清理的跳过项（按路径去重）
@@ -1911,6 +2141,225 @@ function protectedCacheWorktrees() {
   for (const w of rc.data?.worktrees || []) add(w);
   for (const w of rc.lastResult?.skippedWorktrees || []) add({ ...w, cleanable: false });
   return [...seen.values()];
+}
+
+// 单区明细：优先读新版 areas，旧响应缺 areas 时回退 bytesByArea（可回收量未知则只显示占用）
+function rcAreaInfo(data, key, pick) {
+  const a = data?.areas?.[key];
+  if (a && typeof a === 'object') return { ...a, bytes: Number(a.bytes) || 0, reclaimableBytes: Number(a.reclaimableBytes) || 0, known: true };
+  const bytes = Number(data?.bytesByArea?.[key]) || 0;
+  if (key === 'worktrees') return { bytes, reclaimableBytes: pick.cleanable.reduce((s, w) => s + (Number(w.bytes) || 0), 0), known: true };
+  return { bytes, reclaimableBytes: 0, known: false };
+}
+
+function rcAreaMetaText(key, info) {
+  const n = (v) => Number(v) || 0;
+  const bits = [`占用 ${formatCacheBytes(info.bytes)}`];
+  if (info.known && info.reclaimableBytes > 0) bits.push(`可回收 ${formatCacheBytes(info.reclaimableBytes)}`);
+  if (key === 'tmp' && info.busy) bits.push('合并进行中，本次跳过');
+  if (key === 'testRuns' && n(info.protectedCount)) bits.push(`${n(info.protectedCount)} 个运行中沙盒保护`);
+  if (key === 'logs' && n(info.preservedCount)) bits.push(`保留 ${n(info.preservedCount)} 项`);
+  if (key === 'conversations' && n(info.walBytes)) bits.push(`WAL ${formatCacheBytes(info.walBytes)}`);
+  return bits.join(' · ');
+}
+
+function rcWorktreeItemHtml(w) {
+  const reasons = (Array.isArray(w.reasons) ? w.reasons : []).map((r) => r?.label).filter(Boolean);
+  const locked = !w.cleanable || !w.worktreePath;
+  const title = w.branch || w.name || '工作树';
+  const meta = [w.memberLabel ? `成员 ${w.memberLabel}` : '', w.name && w.name !== title ? w.name : ''].filter(Boolean).join(' · ');
+  const stateText = locked ? `🔒 ${reasons[0] || '受保护'}` : '干净闲置';
+  const fullWhy = locked ? `受保护保留：${reasons.join('；') || '受保护'}` : '干净闲置，可安全清理';
+  return `<li class="rc-wt${locked ? ' is-protected' : ''}">`
+    + `<label class="rc-check"><input type="checkbox" data-rc-wt-path="${escapeHtml(w.worktreePath || '')}"${locked ? ' data-rc-locked' : ''} />`
+    + `<span class="rc-item-text"><span class="rc-item-name">${escapeHtml(title)}</span>${meta ? `<span class="rc-item-desc">${escapeHtml(meta)}</span>` : ''}</span></label>`
+    + `<span class="rc-wt-side"><span class="rc-item-size">${escapeHtml(formatCacheBytes(w.bytes))}</span>`
+    + `<span class="rc-wt-state" title="${escapeHtml(fullWhy)}">${escapeHtml(stateText)}</span></span></li>`;
+}
+
+// 会话数据库构成条：旧 / mock 响应缺全部新字段时隐藏（返回 ''）；各段按占比伸缩，独有历史缺省取剩余量
+const RC_DB_SEGMENTS = [
+  { key: 'free', label: '可无损回收（WAL+空白页）' },
+  { key: 'native', label: '可安全去重（宿主原生镜像）' },
+  { key: 'archived', label: '已归档明细' },
+  { key: 'fragment', label: '页内碎片' },
+  { key: 'unique', label: '独有历史' },
+];
+function rcDbBreakdownHtml(data) {
+  const conv = data?.areas?.conversations;
+  if (!conv || typeof conv !== 'object') return '';
+  const has = (v) => v !== undefined && v !== null && Number.isFinite(Number(v));
+  const nm = data.nativeMirrors && typeof data.nativeMirrors === 'object' ? data.nativeMirrors : null;
+  if (!nm && !['freeBytes', 'manualReclaimableBytes', 'fragmentBytes', 'uniqueHistoryBytes'].some((k) => has(conv[k]))) return '';
+  const n = (v) => Math.max(0, Number(v) || 0);
+  const at = data.archivedThreads;
+  const denom = n(conv.bytes);
+  if (!(denom > 0)) return '';
+  // A WAL can still contain database pages not reflected in the main file's size.
+  // Bound the estimated slices by the bytes actually present in this area.
+  let remaining = denom;
+  const take = (amount) => {
+    const size = Math.min(remaining, n(amount));
+    remaining -= size;
+    return size;
+  };
+  const bytes = {
+    free: take(conv.reclaimableBytes ?? (n(conv.walBytes) + n(conv.manualReclaimableBytes))),
+    native: take(nm?.inspected ? nm.estimatedBytes : 0),
+    archived: take(conv.archivedHistoryBytes ?? (at?.inspected ? at.estimatedBytes : 0)),
+    fragment: take(conv.fragmentBytes),
+    unique: take(conv.uniqueHistoryBytes ?? remaining),
+  };
+  const bar = RC_DB_SEGMENTS.filter((s) => bytes[s.key] > 0).map((s) => {
+    const pct = Math.round((bytes[s.key] / denom) * 10000) / 100;
+    return `<span class="rc-db-seg" data-seg="${s.key}" style="flex-grow:${pct}" title="${escapeHtml(`${s.label} ${formatCacheBytes(bytes[s.key])}`)}"></span>`;
+  }).join('');
+  const legend = RC_DB_SEGMENTS.map((s) => `<li class="rc-db-key${bytes[s.key] > 0 ? '' : ' is-zero'}" data-seg="${s.key}">`
+    + `<span class="rc-db-dot" aria-hidden="true"></span><span class="rc-db-label">${escapeHtml(s.label)}</span>`
+    + `<span class="rc-db-val">${escapeHtml(formatCacheBytes(bytes[s.key]))}</span></li>`).join('');
+  return `<div class="rc-db-breakdown" role="group" aria-label="会话数据库构成">`
+    + `<div class="rc-db-bar" aria-hidden="true">${bar}</div><ul class="rc-db-legend">${legend}</ul></div>`;
+}
+
+function rcRecommendItemHtml(attr, st, name, descs) {
+  return `<div class="rc-rec-item${st.disabled ? ' is-disabled' : ''}">`
+    + `<label class="rc-check"><input type="checkbox" ${attr}${st.disabled ? ' data-rc-locked' : ''} />`
+    + `<span class="rc-item-text"><span class="rc-item-name">${name}</span>`
+    + descs.filter(Boolean).map((d) => `<span class="rc-item-desc">${escapeHtml(d)}</span>`).join('') + '</span></label>'
+    + (st.disabled ? `<p class="rc-lock-reason">${escapeHtml(st.reason)}</p>` : '')
+    + '</div>';
+}
+
+function rcRecommendHtml(data, recState) {
+  if (!recState.slim && !recState.deep) return '';
+  const n = (v) => Number(v) || 0;
+  let items = '';
+  if (recState.slim) {
+    const nm = data.nativeMirrors;
+    const stat = nm.inspected
+      ? `约 ${n(nm.threadCount)} 个已完结会话 · ${n(nm.itemCount)} 条工具 / 推理明细 · ${formatCacheBytes(nm.estimatedBytes)}`
+      : '会话数据库未打开，执行时实时判定';
+    const skipped = [n(nm.skippedMissingSource) ? `${n(nm.skippedMissingSource)} 个会话原件缺失或不可读，将保留库内副本` : '',
+      n(nm.skippedActive) ? `${n(nm.skippedActive)} 个活跃会话自动跳过` : ''].filter(Boolean).join('；');
+    items += rcRecommendItemHtml('data-rc-slim-native', recState.slim, '精简宿主原生镜像', [
+      '原件仍在宿主本地，点开详情按需回读；只精简已完结原生会话的工具输出 / 入参与长推理，对话原话与工具标题完整保留。', stat, skipped]);
+  }
+  if (recState.deep) {
+    const frag = n(data.areas?.conversations?.fragmentBytes);
+    items += rcRecommendItemHtml('data-rc-deep-vacuum', recState.deep, '深度重建数据库（回收页内碎片）', [
+      '项目空闲时完整重组并压缩数据库文件，需预留 2 倍库大小加 64 MiB 的磁盘空间；耗时略长，历史零损失。',
+      frag > 0 ? `页内碎片约 ${formatCacheBytes(frag)}` : '暂未检测到明显页内碎片']);
+  }
+  return '<div class="rc-recommend" role="group" aria-label="推荐瘦身项">'
+    + '<p class="rc-tier-title">推荐 · 进一步瘦身<span class="rc-tag is-recommend">默认不勾选 · 执行后自动复位</span></p>'
+    + `${items}</div>`;
+}
+
+function rcListHtml(sel, data, pick, purgeState, recState) {
+  const items = RC_AREAS.map(({ key, label, desc }) => {
+    const info = rcAreaInfo(data, key, pick);
+    const empty = RC_FILE_AREAS.has(key) && info.known && info.reclaimableBytes <= 0;
+    let extra = '';
+    if (key === 'conversations') extra = rcDbBreakdownHtml(data);
+    if (key === 'worktrees') {
+      const total = pick.list.length;
+      const open = rcWorktreeListOpen(sel, total);
+      extra = `<button type="button" class="rc-wt-toggle" data-rc-wt-toggle aria-expanded="${open}" aria-controls="runtime-cache-wt-list"${total ? '' : ' disabled'}>`
+        + `${pick.cleanable.length} 可清 / ${total - pick.cleanable.length} 受保护<span class="rc-caret" aria-hidden="true">▾</span></button>`
+        + `<ul class="rc-wt-list" id="runtime-cache-wt-list"${open && total ? '' : ' hidden'}>${pick.list.map(rcWorktreeItemHtml).join('')}</ul>`;
+    }
+    return `<li class="rc-area${empty ? ' is-empty' : ''}" data-area="${key}">`
+      + `<label class="rc-check"><input type="checkbox" data-rc-area="${key}" />`
+      + `<span class="rc-item-text"><span class="rc-item-name">${label}${empty ? '<span class="rc-tag">无可清理</span>' : ''}</span>`
+      + `<span class="rc-item-desc">${escapeHtml(desc)}</span></span></label>`
+      + `<span class="rc-item-size">${escapeHtml(rcAreaMetaText(key, info))}</span>${extra}</li>`;
+  }).join('');
+  let danger = '';
+  if (purgeState) {
+    const at = data.archivedThreads;
+    const stat = at.inspected
+      ? `约 ${Number(at.threadCount) || 0} 个已归档线程 · ${formatCacheBytes(at.estimatedBytes)}（不计入上方可回收）`
+      : '会话数据库未打开，执行时实时判定';
+    danger = `<div class="rc-danger${purgeState.disabled ? ' is-disabled' : ''}">`
+      + `<label class="rc-check"><input type="checkbox" data-rc-purge-archived${purgeState.disabled ? ' data-rc-locked' : ''} />`
+      + `<span class="rc-item-text"><span class="rc-item-name">清除已归档历史成员记录<span class="rc-tag is-danger">高危 · 不可撤销</span></span>`
+      + `<span class="rc-item-desc">作用于本项目全部会话的已归档线程：删除重型过程明细与普通旧运行记录；默认保留看板历史发言与工区做过的活。</span>`
+      + `<span class="rc-item-desc">${escapeHtml(stat)}</span></span></label>`
+      + (purgeState.disabled ? `<p class="rc-danger-reason">${escapeHtml(purgeState.reason)}</p>` : '')
+      + '</div>';
+  }
+  return '<div class="rc-quickbar">'
+    + '<button type="button" class="set-text-btn" data-rc-select-safe>全选安全项</button>'
+    + '<button type="button" class="set-text-btn" data-rc-select-none>清空</button>'
+    + '<span id="runtime-cache-selected-summary" class="rc-selected-summary" role="status" aria-live="polite"></span></div>'
+    + '<p class="rc-tier-title">安全 · 零历史损失<span class="rc-tag">默认勾选</span></p>'
+    + `<ul class="rc-areas">${items}</ul>${rcRecommendHtml(data, recState)}${danger}`;
+}
+
+function rcSelectedSummaryText(sel, data, pick, params) {
+  const areas = params.areas || RC_AREA_KEYS;
+  if (!areas.length) return '未选择任何清理项';
+  let bytes = 0;
+  if (!params.areas && !data?.areas) {
+    bytes = Number(data?.reclaimableBytes) || 0;
+  } else {
+    for (const key of areas) {
+      bytes += key === 'worktrees'
+        ? pick.picked.reduce((s, w) => s + (Number(w.bytes) || 0), 0)
+        : rcAreaInfo(data, key, pick).reclaimableBytes;
+    }
+  }
+  if (params.areas && !data?.areas) return '当前守护进程仅支持一键安全清理';
+  const purge = params.purgeArchivedThreads ? (data?.archivedThreads?.inspected
+    ? ` · 另清已归档明细约 ${formatCacheBytes(data.archivedThreads.estimatedBytes)}` : ' · 归档明细大小待检查') : '';
+  const nm = data?.nativeMirrors;
+  const slim = params.slimNativeMirrors ? (nm?.inspected ? ` · 另精简原生镜像约 ${formatCacheBytes(nm.estimatedBytes)}` : ' · 原生镜像待检查') : '';
+  const frag = Number(data?.areas?.conversations?.fragmentBytes) || 0;
+  const deep = params.deepVacuum ? (frag > 0 ? ` · 深度重建回收碎片约 ${formatCacheBytes(frag)}` : ' · 深度重建数据库') : '';
+  return `已选 ${areas.length}/${RC_AREA_KEYS.length} 类 · 预计可回收 ${formatCacheBytes(bytes)}${slim}${deep}${purge}`;
+}
+
+function renderRuntimeCacheList(sel, data, params, busy) {
+  const list = document.getElementById('runtime-cache-list');
+  if (!list) return;
+  const pick = rcWorktreePick(sel, data);
+  const purgeState = data ? rcPurgeState(data) : null;
+  const html = data ? rcListHtml(sel, data, pick, purgeState, rcRecommendState(data)) : '';
+  // 渲染签名不含勾选态：勾选只同步属性，数据 / 展开态变化才重建 DOM
+  if (list._rcSig !== html) {
+    const refocusToggle = Boolean(list.contains?.(document.activeElement) && document.activeElement.hasAttribute?.('data-rc-wt-toggle'));
+    list._rcSig = html;
+    list.innerHTML = html;
+    if (refocusToggle) list.querySelector('[data-rc-wt-toggle]')?.focus();
+  }
+  list.hidden = !data;
+  if (data) setText('runtime-cache-selected-summary', rcSelectedSummaryText(sel, data, pick, params));
+  if (typeof list.querySelectorAll !== 'function') return;
+  const pickedKeys = new Set(pick.picked.map(rcWorktreeKey));
+  for (const input of list.querySelectorAll('input[type="checkbox"]')) {
+    input.disabled = busy || input.hasAttribute('data-rc-locked');
+    const area = input.getAttribute('data-rc-area');
+    const wtPath = input.getAttribute('data-rc-wt-path');
+    let checked = false;
+    let mixed = false;
+    if (area === 'worktrees') {
+      checked = pick.on && pick.picked.length === pick.cleanable.length;
+      mixed = pick.partial;
+    } else if (area) {
+      checked = sel.areas.has(area);
+    } else if (wtPath !== null) {
+      checked = !input.hasAttribute('data-rc-locked') && pickedKeys.has(projectPathKey(wtPath));
+    } else if (input.hasAttribute('data-rc-purge-archived')) {
+      checked = sel.purge;
+    } else if (input.hasAttribute('data-rc-slim-native')) {
+      checked = sel.slimNative;
+    } else if (input.hasAttribute('data-rc-deep-vacuum')) {
+      checked = sel.deepVacuum;
+    }
+    if (input.checked !== checked) input.checked = checked;
+    if (input.indeterminate !== mixed) input.indeterminate = mixed;
+  }
+  for (const btn of list.querySelectorAll('[data-rc-select-safe], [data-rc-select-none]')) btn.disabled = busy;
 }
 
 export function renderRuntimeCacheSection() {
@@ -1931,16 +2380,32 @@ export function renderRuntimeCacheSection() {
   }
   if (summary.innerHTML !== html) summary.innerHTML = html;
 
+  const sel = rcSelection();
+  const purgeState = data ? rcPurgeState(data) : null;
+  if (sel.purge && (!purgeState || purgeState.disabled)) sel.purge = false;
+  const recState = rcRecommendState(data);
+  if (sel.slimNative && (!recState.slim || recState.slim.disabled)) sel.slimNative = false;
+  if (sel.deepVacuum && (!recState.deep || recState.deep.disabled)) sel.deepVacuum = false;
+  const params = runtimeCacheCleanParams(sel, data);
   const busy = rc.cleaning || rc.loading;
+  const nothing = Boolean(params.areas && !params.areas.length);
+  const armed = Boolean(params.purgeArchivedThreads) && (state.pendingConfirms.get(`rc-purge:${rcSelectionSig(params)}`) || 0) > Date.now();
   const cleanBtn = document.getElementById('btn-clean-runtime-cache');
   if (cleanBtn) {
-    cleanBtn.disabled = busy;
+    cleanBtn.disabled = busy || nothing || Boolean(params.areas && !data?.areas);
+    cleanBtn.title = params.purgeArchivedThreads ? '清理选中项及已归档会话明细，此操作不可撤销'
+      : params.slimNativeMirrors || params.deepVacuum ? '清理选中的安全项并执行推荐瘦身，保留会话历史' : '清理选中的安全项，保留会话历史';
     cleanBtn.setAttribute('aria-busy', String(rc.cleaning));
-    const label = rc.cleaning ? '清理中…' : '一键安全清理';
+    const label = rc.cleaning ? '清理中…'
+      : nothing ? '请选择清理项'
+        : armed ? '确认清理并删除？'
+          : params.areas ? '清理选中项' : '一键安全清理';
     if (cleanBtn.textContent !== label) cleanBtn.textContent = label;
+    cleanBtn.classList.toggle('is-danger-armed', armed);
   }
   const refreshBtn = document.getElementById('btn-refresh-runtime-cache');
   if (refreshBtn) refreshBtn.disabled = busy;
+  renderRuntimeCacheList(sel, data, params, rc.cleaning);
 
   const hint = document.getElementById('runtime-cache-protected-hint');
   if (!hint) return;

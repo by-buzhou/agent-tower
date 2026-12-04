@@ -1127,7 +1127,7 @@ function applySingleEvent(evt) {
     const curRunId = String(data.runId || thread.activeRunId || '');
     const itemId = String(data.itemId || `rs_${curRunId || 'live'}`);
     let rsItem = thread.items.find((it) => it.id === itemId && it.type === 'reasoning');
-    if (!rsItem) {
+    if (!rsItem && !data.meta?.nativeMirror) {
       rsItem = [...thread.items].reverse().find((it) => it.type === 'reasoning' && it.status === 'running' && (!it.runId || !curRunId || it.runId === curRunId));
     }
     if (!rsItem) {
@@ -1137,12 +1137,14 @@ function applySingleEvent(evt) {
         status: 'running',
         runId: curRunId,
         text: delta,
+        meta: data.meta,
         createdAt: Date.now(),
       });
       thread.items.push(rsItem);
     } else {
       rsItem.runId ||= curRunId;
-      rsItem.text = (rsItem.text || '') + delta;
+      rsItem.text = data.meta?.nativeMirror ? delta : (rsItem.text || '') + delta;
+      if (data.meta?.nativeMirror) rsItem.meta = data.meta;
       rsItem.status = 'running';
     }
   } else if (type === 'message_delta' || type === 'message.delta') {
@@ -1377,7 +1379,7 @@ export async function resetForConversation(nextConvId) {
   state.conversationTitle = '';
   state.workspace = '';
   state.projectConfig = null;
-  Object.assign(state.runtimeCache, { loadedForWorkspace: '', data: null, lastResult: null, error: '' });
+  Object.assign(state.runtimeCache, { loadedForWorkspace: '', data: null, lastResult: null, error: '', selection: null });
   Object.assign(state.projectSpecs, { loadedForWorkspace: '', data: null, error: '', openKey: '', bodies: {}, bodyLoading: '', bodyError: '' });
   resetSpecCurationClientState();
   if (!isEmbeddedHost()) {
@@ -1448,6 +1450,30 @@ export async function resetForConversation(nextConvId) {
   } catch { /* Reconnect below to recover from a transient bootstrap failure. */ }
   finally {
     if (resetEpoch === state.conversationEpoch && getEffectiveConversationId() === nextConvId) connectRealtimeStream();
+  }
+}
+
+const nativeDetailReads = new WeakSet();
+
+export async function hydrateNativeDetails(threadId, items) {
+  const epoch = state.conversationEpoch;
+  for (const item of items) {
+    if (epoch !== state.conversationEpoch) return;
+    const mirror = item.meta?.nativeMirror;
+    if (!mirror?.slimmed || nativeDetailReads.has(item) ||
+        !(item.type === 'reasoning' || mirror.outputTruncated || mirror.inputTruncated)) continue;
+    nativeDetailReads.add(item);
+    try {
+      const { item: full } = await rpcCall('readThread', { threadId, itemId: item.id, maxCharsPerItem: Number.MAX_SAFE_INTEGER });
+      if (epoch !== state.conversationEpoch) return;
+      if (full?.id === item.id && state.threadsMap.get(threadId)?.items.includes(item)) {
+        if (item.type === 'reasoning') item.text = full.text;
+        else Object.assign(item, { output: full.output, rawInput: full.rawInput });
+        scheduleRender();
+      }
+    } catch {
+      nativeDetailReads.delete(item); // Keep the preview, allow another attempt when reopened.
+    }
   }
 }
 

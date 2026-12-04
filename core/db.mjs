@@ -25,27 +25,47 @@ function getDatabaseSyncClass() {
 export const DEFAULT_COMPACT_MIN_FREE_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_COMPACT_MIN_FREE_RATIO = 0.5;
 export const DEFAULT_COMPACT_RESERVE_FREE_BYTES = 28 * 1024 * 1024;
+export const MANUAL_COMPACT_MIN_FREE_BYTES = 8 * 1024 * 1024;
+export const MANUAL_COMPACT_MIN_FREE_RATIO = 0;
+export const manualCompactReserveBytes = totalBytes => Math.min(MANUAL_COMPACT_MIN_FREE_BYTES, Math.floor(totalBytes * 0.1));
 const EVENT_WINDOW = 1500;
 const SQLITE_MAGIC = "SQLite format 3\0";
+const BUSY_STATUSES = "('running','starting','preparing','queued','waiting_approval','waiting_input')";
+// A waiting thread may be idle. A waiting run is still in flight.
+const BUSY_RUN_STATUS = `(lower(status) IN ${BUSY_STATUSES} OR lower(status) = 'waiting')`;
+const NATIVE_HOST = `(COALESCE(json_extract(t.meta_json, '$.isNativeHost'), 0) OR substr(t.id, 1, 11) = 'thr_native_'
+  OR (t.provider = 'antigravity' AND t.host_conversation_id <> ''))`;
+const PASSIVE_HOST = `${NATIVE_HOST}
+  AND (COALESCE(t.parent_thread_id, '') = '' OR t.role = 'commander'
+    OR lower(COALESCE(json_extract(t.meta_json, '$.memberName'), '')) = 'coordinator')`;
+const WORKTREE_RUN = "json_type(r.meta_json, '$.worktree') = 'object'";
+const PRESERVED_RUN = `(COALESCE(json_extract(t.meta_json, '$.keepBoardHistory'), 0) = 1
+  OR COALESCE(${WORKTREE_RUN}, 0) OR EXISTS (SELECT 1 FROM spec_proposals p WHERE p.run_id = r.id))`;
+const BUSY_RUN = `EXISTS (SELECT 1 FROM runs WHERE thread_id = t.id AND ${BUSY_RUN_STATUS})`;
+const PENDING_REQUEST = "EXISTS (SELECT 1 FROM runtime_requests q WHERE q.thread_id = t.id AND q.status = 'pending')";
+const OLD_EVENT = "seq < (SELECT COALESCE(MAX(seq), 0) FROM events)";
+const BOUND_WORKTREE = `(worktree_id = NULLIF($worktreeId, '')
+  OR workspace_path_key(worktree_path) = $path OR instr(workspace_path_key(worktree_path), $prefix) = 1
+  OR workspace_path_key(cwd) = $path OR instr(workspace_path_key(cwd), $prefix) = 1)`;
 
-function compactThresholds(opts = {}) {
+function compactThresholds(opts, totalBytes) {
   const num = (v, d) => (v !== undefined && v !== null && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : d);
   return {
-    minFreeBytes: num(opts.minFreeBytes, DEFAULT_COMPACT_MIN_FREE_BYTES),
-    minFreeRatio: num(opts.minFreeRatio, DEFAULT_COMPACT_MIN_FREE_RATIO),
-    reserveFreeBytes: num(opts.reserveFreeBytes, DEFAULT_COMPACT_RESERVE_FREE_BYTES),
+    minFreeBytes: num(opts.minFreeBytes, opts.manual ? MANUAL_COMPACT_MIN_FREE_BYTES : DEFAULT_COMPACT_MIN_FREE_BYTES),
+    minFreeRatio: num(opts.minFreeRatio, opts.manual ? MANUAL_COMPACT_MIN_FREE_RATIO : DEFAULT_COMPACT_MIN_FREE_RATIO),
+    reserveFreeBytes: num(opts.reserveFreeBytes, opts.manual ? manualCompactReserveBytes(totalBytes) : DEFAULT_COMPACT_RESERVE_FREE_BYTES),
   };
 }
 
 // Shared result shape of the header probe and the live-connection probe.
 function summarizeStorage({ pageSize = 0, pageCount = 0, freelistCount = 0, autoVacuum = 0 } = {}, opts = {}, extra = {}) {
-  const { minFreeBytes, minFreeRatio, reserveFreeBytes } = compactThresholds(opts);
   const freePages = Math.min(freelistCount, pageCount);
   const totalBytes = pageSize * pageCount;
+  const { minFreeBytes, minFreeRatio, reserveFreeBytes } = compactThresholds(opts, totalBytes);
   const freeBytes = pageSize * freePages;
   const freeRatio = pageCount > 0 ? freePages / pageCount : 0;
-  const overWatermark = freeBytes > minFreeBytes && freeRatio > minFreeRatio;
-  const reclaimableBytes = overWatermark ? (autoVacuum === 2 ? Math.max(0, freeBytes - reserveFreeBytes) : freeBytes) : 0;
+  const overWatermark = (opts.manual ? freeBytes >= minFreeBytes : freeBytes > minFreeBytes) && freeRatio > minFreeRatio;
+  const reclaimableBytes = overWatermark ? (opts.manual || autoVacuum === 2 ? Math.max(0, freeBytes - reserveFreeBytes) : freeBytes) : 0;
   return { exists: true, ...extra, pageSize, pageCount, freelistCount, autoVacuum, totalBytes, freeBytes, freeRatio, overWatermark, reclaimableBytes };
 }
 
@@ -54,10 +74,11 @@ function summarizeStorage({ pageSize = 0, pageCount = 0, freelistCount = 0, auto
  * connection, never creates `-wal` / `-shm`, never writes logs. Pages still in an un-checkpointed WAL are not seen.
  */
 export function inspectSqliteHeaderFile(filePath, opts = {}) {
-  const empty = reason => ({ ...summarizeStorage({}, opts), exists: reason !== "missing", valid: false, reason });
+  const empty = reason => ({ ...summarizeStorage({}, opts), exists: reason !== "missing", valid: false, reason, source: "header" });
   let fd;
   try {
-    fd = fs.openSync(filePath, "r");
+    if (fs.lstatSync(filePath).isSymbolicLink()) return empty("linked");
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   } catch {
     return empty("missing");
   }
@@ -183,6 +204,15 @@ export function openOrchestratorDb(dbPath) {
   const DatabaseSync = getDatabaseSyncClass();
   const db = new DatabaseSync(dbPath || ":memory:");
   db.function("workspace_path_key", normalizeWorkspaceKey);
+  db.function("runtime_live_directory", dir => {
+    if (!dir || !path.isAbsolute(dir)) return 0;
+    try {
+      const root = path.parse(dir).root;
+      return Number(fs.lstatSync(child(root, path.relative(root, dir)), { throwIfNoEntry: false })?.isDirectory() === true);
+    } catch {
+      return 1; // An unsafe or unverifiable binding is protected.
+    }
+  });
 
   db.exec("PRAGMA busy_timeout = 5000;");
   // Fresh databases start in INCREMENTAL auto-vacuum mode (only possible before the first table exists).
@@ -941,6 +971,7 @@ export function openOrchestratorDb(dbPath) {
     const mergedMeta = {
       ...(prev?.meta || {}),
       ...(patch.meta || {}),
+      ...(prev?.meta?.historyPurgedAt ? { historyPurgedAt: prev.meta.historyPurgedAt } : {}),
       ...(patch.workspace ? { workspace: patch.workspace } : {}),
       ...(rootConversationId ? { rootConversationId } : {}),
     };
@@ -1032,6 +1063,8 @@ export function openOrchestratorDb(dbPath) {
     includeSubagents = true,
     worktreeBindings = false,
     boundPath,
+    boundWorktreeId = "",
+    busyOnly = false,
     includeArchived = false,
     includeItems = false,
     includeQueue = true,
@@ -1049,10 +1082,11 @@ export function openOrchestratorDb(dbPath) {
       params.push(String(handoffId));
     }
     if (worktreeBindings) clauses.push("(worktree_path <> '' OR worktree_id <> '')");
+    if (busyOnly) clauses.push(`lower(status) IN ${BUSY_STATUSES}`);
     if (boundPath) {
       const key = normalizeWorkspaceKey(boundPath);
-      clauses.push("(workspace_path_key(worktree_path) = ? OR instr(workspace_path_key(worktree_path), ?) = 1 OR workspace_path_key(cwd) = ? OR instr(workspace_path_key(cwd), ?) = 1)");
-      params.push(key, key + "/", key, key + "/");
+      clauses.push(BOUND_WORKTREE.replace(/\$\w+/g, "?"));
+      params.push(boundWorktreeId, key, key + "/", key, key + "/");
     }
     if (rootConversationId) {
       clauses.push(`root_conversation_id = ? COLLATE NOCASE`);
@@ -1083,7 +1117,7 @@ export function openOrchestratorDb(dbPath) {
 
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const sql = `SELECT * FROM threads ${whereSql} ORDER BY updated_at DESC LIMIT ? OFFSET ?`;
-    params.push(Math.max(1, Math.min(1000, Number(limit) || 200)), Math.max(0, Number(offset) || 0));
+    params.push(limit === Infinity ? -1 : Math.max(1, Math.min(1000, Number(limit) || 200)), Math.max(0, Number(offset) || 0));
 
     const rows = db.prepare(sql).all(...params);
     return rows.map((r) => rowToThread(r, { includeQueue, includeItems }));
@@ -1509,6 +1543,7 @@ export function openOrchestratorDb(dbPath) {
     runId,
     view = "activity",
     afterOrdinal = 0,
+    beforeOrdinal,
     limit = 500,
     maxCharsPerItem = 0,
     tail = false,
@@ -1529,10 +1564,14 @@ export function openOrchestratorDb(dbPath) {
       clauses.push(`ordinal > ?`);
       params.push(Number(afterOrdinal));
     }
+    if (beforeOrdinal !== undefined) {
+      clauses.push("ordinal < ?");
+      params.push(beforeOrdinal);
+    }
     if (view === "last_assistant") clauses.push("type = 'assistant_message' AND length(trim(text, char(9,10,11,12,13,32,160,12288))) > 0");
     if (view === "worktree_step") clauses.push("type IN ('tool_call', 'dynamic_tool', 'command_execution', 'file_change') AND (title <> '' OR command <> '' OR file_path <> '')");
     if (view === "messages") {
-      clauses.push(`type IN ('user_message', 'assistant_message', 'proposed_plan', 'error', 'subagent')`);
+      clauses.push(`type IN ('user_message', 'user', 'assistant_message', 'proposed_plan', 'error', 'subagent')`);
     }
 
     // tail: the newest `limit` matches, still returned oldest-first.
@@ -1949,16 +1988,234 @@ export function openOrchestratorDb(dbPath) {
   };
 
   const threadAccess = { specLedger, summarizeThreadRunRollups };
+  const LOCKED_THREAD = "t.id IN (SELECT value FROM json_each($locks))";
+
+  function isStoreBusy({ boundPath, boundWorktreeId = "", lockedThreadIds = [] } = {}) {
+    const $locks = JSON.stringify(lockedThreadIds);
+    if (boundPath) {
+      const key = normalizeWorkspaceKey(boundPath);
+      return Boolean(db.prepare(`SELECT EXISTS (SELECT 1 FROM threads t WHERE ${BOUND_WORKTREE}
+        AND (${LOCKED_THREAD} OR lower(t.status) IN ${BUSY_STATUSES} OR ${BUSY_RUN} OR ${PENDING_REQUEST})) AS busy
+      `).get({ $path: key, $prefix: key + "/", $worktreeId: boundWorktreeId, $locks }).busy);
+    }
+    return Boolean(db.prepare(`
+      SELECT (EXISTS (SELECT 1 FROM threads t WHERE (${LOCKED_THREAD}) OR (t.archived_at IS NULL
+        AND NOT (${PASSIVE_HOST}) AND lower(t.status) IN ${BUSY_STATUSES}))
+        OR EXISTS (SELECT 1 FROM runs WHERE ${BUSY_RUN_STATUS})
+        OR EXISTS (SELECT 1 FROM runtime_requests WHERE status = 'pending')) AS busy`).get({ $locks }).busy);
+  }
+
+  const archivedCandidates = `
+    SELECT t.id, NOT ((${PASSIVE_HOST}) OR lower(t.status) IN ${BUSY_STATUSES} OR t.active_run_id <> ''
+      OR ${LOCKED_THREAD} OR ${BUSY_RUN} OR ${PENDING_REQUEST} OR runtime_live_directory(t.worktree_path)
+      OR EXISTS (SELECT 1 FROM json_each($worktrees) w
+        WHERE (json_extract(w.value, '$.id') = t.worktree_id
+          OR workspace_path_key(t.cwd) = json_extract(w.value, '$.key')
+          OR instr(workspace_path_key(t.cwd), json_extract(w.value, '$.key') || '/') = 1)
+          AND runtime_live_directory(json_extract(w.value, '$.path')))) AS eligible
+    FROM threads t WHERE t.archived_at <= $before
+      AND (EXISTS (SELECT 1 FROM turn_items i WHERE i.thread_id = t.id)
+        OR EXISTS (SELECT 1 FROM runs r WHERE r.thread_id = t.id AND NOT ${PRESERVED_RUN})
+        OR EXISTS (SELECT 1 FROM runtime_requests q WHERE q.thread_id = t.id AND q.status <> 'pending')
+        OR EXISTS (SELECT 1 FROM health_incidents h WHERE h.thread_id = t.id)
+        OR EXISTS (SELECT 1 FROM events e WHERE e.thread_id = t.id AND ${OLD_EVENT}))`;
+  const archiveParams = ({ archivedBefore = Date.now(), lockedThreadIds = [], liveWorktrees = [] } = {}) => ({
+    $before: archivedBefore, $locks: JSON.stringify(lockedThreadIds), $worktrees: JSON.stringify(liveWorktrees),
+  });
+
+  function planArchivedHistory(opts) {
+    const rows = db.prepare(archivedCandidates).all(archiveParams(opts));
+    const threadIds = rows.filter(row => row.eligible).map(row => row.id);
+    return { threadIds, skippedThreads: rows.length - threadIds.length };
+  }
+
+  function inspectArchivedHistory(opts) {
+    const bytes = columns => columns.split(" ").map(column => `COALESCE(octet_length(${column}), 0)`).join(" + ");
+    const row = db.prepare(`
+      WITH candidates AS MATERIALIZED (${archivedCandidates}),
+        eligible AS MATERIALIZED (SELECT t.id, t.meta_json FROM candidates c JOIN threads t ON t.id = c.id WHERE c.eligible),
+        run_stats AS (
+          SELECT COUNT(*) AS runCount, COUNT(CASE WHEN ${WORKTREE_RUN} THEN 1 END) AS preservedWorktreeRuns,
+            COALESCE(SUM(CASE WHEN NOT ${PRESERVED_RUN}
+              THEN ${bytes("r.prompt r.assistant_text r.reasoning_text r.error r.usage_json r.meta_json")} ELSE 0 END), 0) AS bytes
+          FROM eligible t JOIN runs r ON r.thread_id = t.id
+        ), item_stats AS (
+          SELECT COUNT(*) AS turnItemCount,
+            COALESCE(SUM(${bytes("i.title i.text i.command i.output i.file_path i.diff i.entries_json i.raw_input_json i.error i.meta_json")}), 0) AS bytes
+          FROM eligible t JOIN turn_items i ON i.thread_id = t.id
+        )
+      SELECT (SELECT COUNT(*) FROM eligible) AS threadCount,
+        (SELECT COUNT(*) FROM candidates WHERE NOT eligible) AS skippedCount,
+        (SELECT COUNT(*) FROM eligible WHERE json_extract(meta_json, '$.keepBoardHistory') = 1) AS preservedBoardThreads,
+        runCount, turnItemCount, preservedWorktreeRuns, run_stats.bytes + item_stats.bytes
+          + (SELECT COALESCE(SUM(${bytes("q.title q.description q.preview q.options_json q.questions_json q.resolution_json")}), 0)
+            FROM eligible t JOIN runtime_requests q ON q.thread_id = t.id WHERE q.status <> 'pending')
+          + (SELECT COALESCE(SUM(${bytes("h.title h.detail h.action_taken")}), 0) FROM eligible t JOIN health_incidents h ON h.thread_id = t.id)
+          + (SELECT COALESCE(SUM(octet_length(e.payload_json)), 0) FROM eligible t JOIN events e ON e.thread_id = t.id WHERE ${OLD_EVENT})
+          AS estimatedBytes
+      FROM run_stats, item_stats
+    `).get(archiveParams(opts));
+    return { inspected: true, ...row };
+  }
+
+  function purgeArchivedHistory(opts) {
+    const threadIds = opts.threadIds.slice(0, 20);
+    const deleted = { runs: [], items: [], requests: [], incidents: [] };
+    const result = { affectedThreads: 0, deletedRuns: 0, deletedTurnItems: 0, deletedRequests: 0, deletedIncidents: 0,
+      deletedEvents: 0, skippedThreads: 0, preservedBoardThreads: 0, preservedWorktreeRuns: 0, deltaFreePages: 0 };
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      // Another connection may have admitted work while BEGIN waited for the writer.
+      if (isStoreBusy()) {
+        db.exec("ROLLBACK");
+        return { result: { ...result, skippedReason: "active_tasks" }, deleted };
+      }
+      const before = pragmaNumber("freelist_count");
+      const candidates = db.prepare(`${archivedCandidates} AND t.id IN (SELECT value FROM json_each($ids))`)
+        .all({ ...archiveParams(opts), $ids: JSON.stringify(threadIds) }).filter(row => row.eligible);
+      const retained = db.prepare(`SELECT r.id, r.assistant_text, ${WORKTREE_RUN} AS worktree
+        FROM runs r JOIN threads t ON t.id = r.thread_id WHERE t.id = ? AND ${PRESERVED_RUN}`);
+      const assistantItems = db.prepare(`SELECT text FROM turn_items
+        WHERE thread_id = ? AND run_id = ? AND type = 'assistant_message' AND length(text) > 0
+        ORDER BY ordinal, created_at, id`);
+      const fillAssistant = db.prepare("UPDATE runs SET assistant_text = ? WHERE id = ?");
+      const deleteRuns = db.prepare(`DELETE FROM runs AS r WHERE r.thread_id = ?
+        AND EXISTS (SELECT 1 FROM threads t WHERE t.id = r.thread_id AND NOT ${PRESERVED_RUN})
+        RETURNING id, json_extract(meta_json, '$.taskId') AS taskId`);
+      const deleteItems = db.prepare("DELETE FROM turn_items WHERE thread_id = ? RETURNING id");
+      const deleteRequests = db.prepare("DELETE FROM runtime_requests WHERE thread_id = ? AND status <> 'pending' RETURNING id");
+      const deleteIncidents = db.prepare("DELETE FROM health_incidents WHERE thread_id = ? RETURNING id");
+      const deleteEvents = db.prepare(`DELETE FROM events WHERE thread_id = ? AND ${OLD_EVENT}`);
+      const tombstone = db.prepare(`UPDATE threads SET meta_json = json_set(meta_json, '$.historyPurgedAt', ?)
+        WHERE id = ? RETURNING json_extract(meta_json, '$.keepBoardHistory') AS keepBoardHistory`);
+      result.affectedThreads = candidates.length;
+      for (const { id } of candidates) {
+        for (const run of retained.all(id)) {
+          if (run.worktree) result.preservedWorktreeRuns++;
+          if (run.assistant_text.trim()) continue;
+          const text = assistantItems.all(id, run.id).map(item => item.text).join("\n\n").trim();
+          if (text) fillAssistant.run(text, run.id);
+        }
+        for (const row of deleteItems.iterate(id)) deleted.items.push(row);
+        for (const row of deleteRequests.iterate(id)) deleted.requests.push(row);
+        for (const row of deleteIncidents.iterate(id)) deleted.incidents.push(row);
+        for (const row of deleteRuns.iterate(id)) deleted.runs.push(row);
+        result.deletedEvents += deleteEvents.run(id).changes;
+        if (tombstone.get(Date.now(), id).keepBoardHistory === 1) result.preservedBoardThreads++;
+      }
+      // Measure inside the transaction so activity between batches cannot inflate the reclaim budget.
+      result.deltaFreePages = pragmaNumber("freelist_count") - before;
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    result.skippedThreads = threadIds.length - result.affectedThreads;
+    result.deletedRuns = deleted.runs.length;
+    result.deletedTurnItems = deleted.items.length;
+    result.deletedRequests = deleted.requests.length;
+    result.deletedIncidents = deleted.incidents.length;
+    return { result, deleted };
+  }
+
+  const nativeMirrorItems = `i.thread_id = t.id AND NOT COALESCE(json_extract(i.meta_json, '$.nativeMirror.slimmed'), 0)
+    AND ((i.type = 'reasoning' AND octet_length(i.text) > 1024)
+      OR (i.type IN ('tool_call','command_execution','file_change','dynamic_tool')
+        AND (octet_length(i.output) > 1024 OR i.raw_input_json IS NOT NULL)))
+    AND (lower(t.status) <> 'running' OR lower(COALESCE(i.status, '')) NOT IN ('running', 'streaming', 'in_progress', 'pending'))
+    AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = i.run_id AND r.provider NOT IN ('', 'antigravity'))`;
+  // Passive hosts can keep reporting "running" after individual steps settle.
+  // Approval/input waits and active native members still protect the entire thread.
+  const busyNativeMirror = `((lower(t.status) IN ${BUSY_STATUSES} AND NOT (lower(t.status) = 'running' AND ${PASSIVE_HOST}))
+    OR t.active_run_id <> ''
+    OR ${LOCKED_THREAD} OR ${BUSY_RUN} OR ${PENDING_REQUEST})`;
+
+  function listNativeMirrorThreads(lockedThreadIds) {
+    return db.prepare(`SELECT t.id, COALESCE(NULLIF(t.host_conversation_id, ''), json_extract(t.meta_json, '$.hostConversationId'), '') AS conversationId,
+      t.archived_at AS archivedAt, ${busyNativeMirror} AS busy
+      FROM threads t WHERE ${NATIVE_HOST} AND EXISTS (SELECT 1 FROM turn_items i WHERE ${nativeMirrorItems})`)
+      .all({ $locks: JSON.stringify(lockedThreadIds) });
+  }
+
+  function listNativeMirrorItems(threadId) {
+    return db.prepare(`SELECT i.id, i.run_id AS runId, i.type, i.text, i.output, i.raw_input_json AS rawInputJson,
+      i.meta_json AS metaJson, i.updated_at AS updatedAt
+      FROM threads t JOIN turn_items i ON ${nativeMirrorItems} WHERE t.id = ? AND ${NATIVE_HOST}`).all(threadId);
+  }
+
+  function slimNativeMirrorBatch(threads, { lockedThreadIds, validateSource }) {
+    const result = { affectedThreads: 0, slimmedItems: 0, skippedActive: 0, skippedMissingSource: 0, deltaFreePages: 0 };
+    const locks = JSON.stringify(lockedThreadIds);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (isStoreBusy({ lockedThreadIds })) {
+        db.exec("ROLLBACK");
+        return { ...result, skippedReason: "active_tasks" };
+      }
+      const before = pragmaNumber("freelist_count");
+      const status = db.prepare(`SELECT ${busyNativeMirror} AS busy,
+        COALESCE(NULLIF(t.host_conversation_id, ''), json_extract(t.meta_json, '$.hostConversationId'), '') AS conversationId
+        FROM threads t WHERE t.id = $id AND ${NATIVE_HOST}`);
+      const update = db.prepare(`UPDATE turn_items AS i
+        SET text = $text, output = $output, raw_input_json = $input,
+          meta_json = json_set(i.meta_json, '$.nativeMirror', json($mirror))
+        FROM threads AS t WHERE t.id = $thread AND i.id = $id AND ${nativeMirrorItems}
+          AND i.run_id = $run AND i.type = $type AND i.updated_at = $updatedAt
+          AND i.text = $oldText AND i.output = $oldOutput AND i.raw_input_json IS $oldInput AND i.meta_json = $oldMeta`);
+      const batch = threads.slice(0, 20);
+      const modified = [];
+      for (const thread of batch) {
+        const current = status.get({ $id: thread.id, $locks: locks });
+        if (!current || current.conversationId !== thread.conversationId) continue;
+        if (current.busy) { result.skippedActive++; continue; }
+        if (!validateSource(thread)) { result.skippedMissingSource++; continue; }
+        if (thread.partial) result.skippedMissingSource++;
+        let changed = 0;
+        for (const { item, preview } of thread.items) {
+          changed += update.run({ $id: item.id, $thread: thread.id, $run: item.runId, $type: item.type, $updatedAt: item.updatedAt,
+            $oldText: item.text, $oldOutput: item.output, $oldInput: item.rawInputJson, $oldMeta: item.metaJson,
+            $text: preview.text ?? item.text, $output: preview.output ?? item.output,
+            $input: preview.rawInput === undefined ? item.rawInputJson : preview.rawInput === null ? null : JSON.stringify(preview.rawInput),
+            $mirror: JSON.stringify(preview.nativeMirror) }).changes;
+        }
+        if (changed) modified.push(thread);
+        result.slimmedItems += changed;
+      }
+      // Originals can move while a batch writes large rows. Retain those copies and
+      // retry the unaffected threads after releasing the write lock.
+      const missing = modified.filter(thread => !validateSource(thread));
+      if (missing.length) {
+        db.exec("ROLLBACK");
+        const retry = slimNativeMirrorBatch(batch.filter(thread => !missing.includes(thread)), { lockedThreadIds, validateSource });
+        retry.skippedMissingSource += missing.length;
+        return retry;
+      }
+      result.affectedThreads = modified.length;
+      result.deltaFreePages = pragmaNumber("freelist_count") - before;
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   const checkpointTruncate = () => db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
   const pragmaNumber = name => Number(Object.values(db.prepare(`PRAGMA ${name}`).get() || {})[0]) || 0;
 
   function inspectStorage(opts = {}) {
+    let fragmentBytes = 0;
+    if (opts.includeFragments) {
+      try {
+        fragmentBytes = db.prepare("SELECT COALESCE(SUM(unused), 0) AS bytes FROM dbstat").get().bytes;
+      } catch { /* dbstat is optional in SQLite builds */ }
+    }
     return summarizeStorage({
       pageSize: pragmaNumber("page_size"),
       pageCount: pragmaNumber("page_count"),
       freelistCount: pragmaNumber("freelist_count"),
       autoVacuum: pragmaNumber("auto_vacuum"),
-    }, opts, { valid: true, source: "connection" });
+    }, opts, { valid: true, source: "connection", ...(opts.includeFragments ? { fragmentBytes } : {}) });
   }
 
   function availableDiskBytes(opts) {
@@ -1971,16 +2228,34 @@ export function openOrchestratorDb(dbPath) {
     }
   }
 
+  function storageFileBytes() {
+    if (!dbPath || dbPath === ":memory:") return 0;
+    const stat = fs.lstatSync(dbPath, { throwIfNoEntry: false });
+    return stat?.isFile() ? stat.size : 0;
+  }
+
   // Gentle physical compaction. Never touches threads / runs / turn_items content; the caller owns the idle gate.
   function compactStorage(opts = {}) {
-    const { reserveFreeBytes } = compactThresholds(opts);
-    trimEvents();
-    specLedger.prune();
+    const deepVacuum = opts.deepVacuum === true;
+    const deltaOnly = !deepVacuum && opts.reclaimDeltaPages !== undefined;
+    const fileBytesBefore = storageFileBytes();
+    const trimmed = !deltaOnly;
+    if (trimmed) {
+      trimEvents();
+      specLedger.prune();
+    }
     const checkpointed = !checkpointTruncate()?.busy;
     const before = inspectStorage(opts);
-    const base = { ok: true, compacted: true, trimmed: true, checkpointed, vacuumed: false };
-    const skip = (reason, more = {}) => ({ ...base, ...more, vacuumSkippedReason: reason, before, after: before, freedBytes: 0 });
-    if (!before.overWatermark) return skip("below_watermark");
+    const fileResult = (checkpointedAfterVacuum = false) => {
+      const fileBytesAfter = storageFileBytes();
+      return { fileBytesBefore, fileBytesAfter, physicalFreedBytes: fileBytesBefore - fileBytesAfter, checkpointedAfterVacuum };
+    };
+    const base = { ok: true, compacted: trimmed || checkpointed, trimmed, checkpointed, vacuumed: false };
+    const skip = (reason, more = {}) => ({ ...base, ...more, ...fileResult(), vacuumSkippedReason: reason, before, after: before, freedBytes: 0 });
+    if (deltaOnly && !(opts.reclaimDeltaPages > 0)) return skip("no_new_free_pages");
+    if (!deltaOnly && !deepVacuum && !before.overWatermark) return skip("below_watermark");
+    if (deltaOnly && before.autoVacuum !== 2) return skip("incremental_unavailable");
+    if ((deepVacuum || deltaOnly) && (opts.isIdle === false || isStoreBusy())) return skip("active_tasks");
     if (dbPath && dbPath !== ":memory:") {
       const available = availableDiskBytes(opts);
       const required = before.totalBytes * 2 + 64 * 1024 * 1024;
@@ -1998,27 +2273,38 @@ export function openOrchestratorDb(dbPath) {
     db.exec("PRAGMA temp_store = MEMORY;");
     let vacuumMode = "";
     let reclaimedPages = 0;
-    if (before.autoVacuum === 2) {
+    let checkpointedAfterVacuum = false;
+    if (deepVacuum && before.autoVacuum !== 0) {
+      if (before.autoVacuum !== 2) db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+      db.exec("VACUUM;");
+      checkpointedAfterVacuum = !checkpointTruncate()?.busy;
+      vacuumMode = "full_vacuum";
+    } else if (before.autoVacuum === 2) {
+      const { reserveFreeBytes } = compactThresholds(opts, before.totalBytes);
       const targetFreePages = Math.ceil(reserveFreeBytes / before.pageSize);
-      reclaimedPages = Math.max(0, before.freelistCount - targetFreePages);
+      reclaimedPages = deltaOnly ? Math.min(before.freelistCount, Math.floor(opts.reclaimDeltaPages))
+        : Math.max(0, before.freelistCount - targetFreePages);
       if (reclaimedPages > 0) {
         db.exec(`PRAGMA incremental_vacuum(${reclaimedPages});`);
-        checkpointTruncate();
+        checkpointedAfterVacuum = !checkpointTruncate()?.busy;
         vacuumMode = "incremental";
       }
     } else if (before.autoVacuum === 0) {
       // One-off lossless upgrade of a legacy NONE database to INCREMENTAL, rebuilt without its dead pages.
       try {
         db.exec("PRAGMA journal_mode = DELETE; PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
-        vacuumMode = "upgrade_incremental";
+        vacuumMode = deepVacuum ? "full_vacuum" : "upgrade_incremental";
       } finally {
         try { db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"); } catch {}
       }
+      checkpointedAfterVacuum = !checkpointTruncate()?.busy;
     }
     if (!vacuumMode) return skip(before.autoVacuum === 1 ? "auto_vacuum_full" : "reserve_buffer_only");
     const after = inspectStorage(opts);
-    if (vacuumMode !== "incremental") reclaimedPages = Math.max(0, before.pageCount - after.pageCount);
-    return { ...base, vacuumed: true, vacuumMode, reclaimedPages, vacuumSkippedReason: "", before, after,
+    reclaimedPages = vacuumMode === "incremental"
+      ? Math.max(0, before.freelistCount - after.freelistCount)
+      : Math.max(0, before.pageCount - after.pageCount);
+    return { ...base, ...fileResult(checkpointedAfterVacuum), compacted: true, vacuumed: true, vacuumMode, reclaimedPages, vacuumSkippedReason: "", before, after,
       freedBytes: Math.max(0, before.totalBytes - after.totalBytes) };
   }
 
@@ -2114,6 +2400,15 @@ export function openOrchestratorDb(dbPath) {
     },
     inspectStorage,
     compactStorage,
+    storageFileBytes,
+    checkpointStorage: checkpointTruncate,
+    isStoreBusy,
+    inspectArchivedHistory,
+    planArchivedHistory,
+    purgeArchivedHistory,
+    listNativeMirrorThreads,
+    listNativeMirrorItems,
+    slimNativeMirrorBatch,
     getLatestRun: threadId => rowToRun(db.prepare("SELECT * FROM runs WHERE thread_id=? ORDER BY ordinal DESC LIMIT 1").get(threadId)),
     getConversationPolicyRecord, listConversationPolicyRecords, setConversationPolicyRecord,
     listWorkCountsByThread: () => db.prepare(`SELECT thread_id AS threadId,

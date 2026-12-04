@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { summarizeThreadRunRollups } from "../db.mjs";
 import { frontendAssetHash } from "../frontend-assets.mjs";
 import { listExtensionTemplates } from "../catalog.mjs";
 import {
   readNativeConversationTitle,
+  nativeMirrorPreview,
   readNativeSwarmSnapshot,
+  readNativeTranscriptItemDetail,
   readNativeTranscriptSnapshot,
   resolveDefaultAppDataDir,
   resolveNativeConversationTitleAsync,
@@ -816,7 +819,24 @@ export function createQueriesModule(ctx) {
         limit: 2000,
       }).find((i) => i.id === params.itemId || i.toolCallId === params.itemId);
       if (!found) throw new Error(`找不到指定的 TurnItem: ${params.itemId}`);
-      const fullText = found.text || (typeof found.rawOutput === "string" ? found.rawOutput : JSON.stringify(found.rawOutput || ""));
+      const mirror = found.meta?.nativeMirror;
+      const nativeConversationId = thread.hostConversationId || thread.meta?.hostConversationId;
+      // A replayed step_index repeats in the source: only the line whose preview equals the stored copy is ours.
+      const matchesStored = ({ text, rawInput, output }) => {
+        const preview = nativeMirrorPreview({ text, rawInput, output });
+        return found.type === "reasoning" ? preview.text === found.text
+          : (found.rawInput === null || isDeepStrictEqual(preview.rawInput, found.rawInput)) &&
+            (!found.output || preview.output === found.output);
+      };
+      const detail = mirror?.slimmed && thread.isNativeHost && mirror.convId === nativeConversationId
+        ? await readNativeTranscriptItemDetail({
+          conversationId: mirror.convId, toolCallId: found.toolCallId || found.id, itemType: found.type,
+          stepIndex: mirror.stepIndex, toolIndex: mirror.toolIndex, sourceOffset: mirror.sourceOffset, match: matchesStored,
+          sourceHash: mirror.sourceHash,
+          appDataDir: resolveDefaultAppDataDir(ctx.hostContext.appDataDir, ctx.hostSync.buildHostEnvForDriver()),
+        }) : null;
+      const fullText = detail?.text ?? (mirror?.slimmed ? detail?.output ?? (found.output || found.text)
+        : found.text || (typeof found.rawOutput === "string" ? found.rawOutput : JSON.stringify(found.rawOutput || "")));
       const start = Math.max(0, Number(params.textOffset) || 0);
       const maxChars = Number(params.maxCharsPerItem) > 0 ? Number(params.maxCharsPerItem) : 32000;
       const slice = fullText.slice(start, start + maxChars);
@@ -829,6 +849,9 @@ export function createQueriesModule(ctx) {
         item: {
           ...found,
           text: slice,
+          ...(mirror?.slimmed && found.type !== "reasoning" ? {
+            output: slice, rawInput: detail?.found ? detail.rawInput : found.rawInput,
+          } : {}),
           totalLength: fullText.length,
           nextTextOffset: start + maxChars < fullText.length ? start + maxChars : null,
         },

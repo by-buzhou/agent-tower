@@ -5238,6 +5238,357 @@ button.mode-flow-stage:hover {
   .rc-row {
     flex-wrap: nowrap;
   }
+  /* v0.3.11 明细面板内容较多：宽屏跨两列全宽舒展 */
+  #settings-pane-cache > .runtime-cache-section {
+    grid-column: 1 / -1;
+  }
+}
+
+/* ========================================================================
+   v0.3.11 运行缓存明细：五大安全区逐选 / 工作树逐条勾选（成员名 + 锁标首因）/ 底部独立高危区
+   ======================================================================== */
+.rc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 12px 10px;
+}
+.rc-list[hidden] {
+  display: none;
+}
+.rc-quickbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--sw-line);
+}
+.rc-selected-summary {
+  flex: 1 1 160px;
+  min-width: 0;
+  text-align: right;
+  font-size: var(--text-2xs);
+  color: var(--sw-fg-muted);
+  overflow-wrap: anywhere;
+}
+.rc-areas,
+.rc-wt-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+.rc-areas {
+  border: 1px solid var(--sw-line);
+  border-radius: var(--r-md);
+}
+.rc-area {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+  padding: 8px 10px;
+}
+.rc-area + .rc-area {
+  border-top: 1px solid var(--sw-line);
+}
+.rc-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 220px;
+  min-width: 0;
+  cursor: pointer;
+}
+.rc-check input[type="checkbox"] {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  accent-color: var(--sw-primary);
+  cursor: pointer;
+}
+.rc-check input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+}
+.rc-check:has(input:disabled) {
+  cursor: default;
+}
+.rc-item-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.rc-item-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--sw-fg);
+  overflow-wrap: anywhere;
+}
+.rc-item-desc {
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+  color: var(--sw-fg-muted);
+  overflow-wrap: anywhere;
+}
+.rc-item-size {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  font-size: var(--text-2xs);
+  color: var(--sw-fg-2);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.rc-tag {
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--sw-fill);
+  color: var(--sw-fg-muted);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.rc-tag.is-danger {
+  background: color-mix(in srgb, var(--sw-error) 14%, transparent);
+  color: var(--sw-error);
+}
+.rc-area.is-empty .rc-check,
+.rc-area.is-empty > .rc-item-size {
+  opacity: 0.6;
+}
+.rc-wt-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--sw-border);
+  border-radius: var(--r-pill);
+  background: var(--sw-fill);
+  color: var(--sw-fg-2);
+  font-size: var(--text-2xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.rc-wt-toggle:hover:not(:disabled) {
+  background: var(--sw-hover);
+  color: var(--sw-fg);
+}
+.rc-wt-toggle:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.rc-caret {
+  display: inline-block;
+  transition: transform var(--set-dur, 0.15s) ease;
+}
+.rc-wt-toggle[aria-expanded="false"] .rc-caret {
+  transform: rotate(-90deg);
+}
+.rc-wt-list {
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 22px;
+  padding-left: 10px;
+  border-left: 2px solid var(--sw-line);
+}
+.rc-wt-list[hidden] {
+  display: none;
+}
+.rc-wt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+  min-width: 0;
+  padding: 4px 0;
+}
+.rc-wt-side {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px 8px;
+  min-width: 0;
+  margin-left: auto;
+}
+.rc-wt-side .rc-item-size {
+  margin-left: 0;
+}
+.rc-wt-state {
+  min-width: 0;
+  font-size: var(--text-2xs);
+  color: var(--sw-success);
+  overflow-wrap: anywhere;
+  cursor: help;
+}
+.rc-wt.is-protected .rc-wt-state {
+  color: var(--sw-warning);
+}
+.rc-wt.is-protected .rc-item-name {
+  color: var(--sw-fg-2);
+}
+.rc-danger {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px dashed color-mix(in srgb, var(--sw-error) 55%, var(--sw-border));
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--sw-error) 7%, transparent);
+}
+.rc-danger.is-disabled {
+  border-color: var(--sw-border);
+  background: var(--sw-fill);
+}
+.rc-danger.is-disabled .rc-check {
+  opacity: 0.65;
+}
+.rc-danger-reason,
+.rc-lock-reason {
+  margin: 0 0 0 22px;
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+  color: var(--sw-fg-muted);
+  overflow-wrap: anywhere;
+}
+/* v0.3.11 档位 2：三档分层标题 / 会话数据库构成条 / 推荐档（柔和主色边框，介于安全区与高危区之间） */
+.rc-tier-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  margin: 2px 0 -2px;
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--sw-fg-2);
+  overflow-wrap: anywhere;
+}
+.rc-tag.is-recommend {
+  background: color-mix(in srgb, var(--sw-primary) 14%, transparent);
+  color: var(--sw-fg-2);
+}
+.rc-db-breakdown {
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin-left: 22px;
+}
+.rc-db-bar {
+  display: flex;
+  gap: 1px;
+  height: 8px;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--r-pill);
+  background: var(--sw-fill);
+}
+.rc-db-seg {
+  flex: 0 1 0;
+  min-width: 3px;
+  background: var(--rc-seg);
+}
+.rc-db-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.rc-db-key {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 4px;
+  min-width: 0;
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+  color: var(--sw-fg-2);
+  overflow-wrap: anywhere;
+}
+.rc-db-key.is-zero {
+  color: var(--sw-fg-muted);
+}
+.rc-db-val {
+  color: var(--sw-fg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.rc-db-key.is-zero .rc-db-val {
+  color: var(--sw-fg-muted);
+  font-weight: 500;
+}
+.rc-db-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--rc-seg);
+}
+.rc-db-key.is-zero .rc-db-dot {
+  opacity: 0.45;
+}
+.rc-db-breakdown [data-seg="free"] { --rc-seg: var(--sw-success); }
+.rc-db-breakdown [data-seg="native"] { --rc-seg: var(--sw-primary); }
+.rc-db-breakdown [data-seg="archived"] { --rc-seg: var(--sw-warning); }
+.rc-db-breakdown [data-seg="fragment"] { --rc-seg: var(--sw-think); }
+.rc-db-breakdown [data-seg="unique"] { --rc-seg: color-mix(in srgb, var(--sw-fg-muted) 55%, var(--sw-fill)); }
+.rc-recommend {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--sw-primary) 40%, var(--sw-border));
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--sw-primary) 5%, transparent);
+}
+.rc-recommend > .rc-tier-title {
+  margin: 0;
+}
+.rc-rec-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.rc-rec-item + .rc-rec-item {
+  padding-top: 6px;
+  border-top: 1px solid var(--sw-line);
+}
+.rc-rec-item.is-disabled .rc-check {
+  opacity: 0.65;
+}
+.rc-actions .ghost-xs-btn.is-danger-armed {
+  border-color: var(--sw-error);
+  background: color-mix(in srgb, var(--sw-error) 16%, transparent);
+  color: var(--sw-error);
+  font-weight: 600;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rc-caret {
+    transition: none;
+  }
 }
 
 /* ========================================================================

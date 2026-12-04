@@ -45,11 +45,11 @@ export function createContext({ dataDir, defaultStudioRoot, catalogLoader, studi
 
 export function createContextModule(ctx) {
   function notifyStateWaiters() {
-    for (const fn of ctx.stateWaiters) {
-      try {
-        fn();
-      } catch {}
-    }
+    if (ctx.stateWaiters.size) ctx.db.withProjectStoreReads(null, () => {
+      for (const fn of ctx.stateWaiters) {
+        try { fn(); } catch {}
+      }
+    });
   }
 
   function waitForCondition(predicate, timeoutMs = 600000, pollMs = 0) {
@@ -126,7 +126,8 @@ export function createContextModule(ctx) {
       enrichedEvent.workCounts = ctx.scopePolicy.conversationWorkCounts(rootConvId);
     }
     const stored = ctx.db.appendEvent(enrichedEvent);
-    ctx.bus.emit("event", stored);
+    // Independent clients and waiters own their query scope, including during a project-local cleanup.
+    ctx.db.withProjectStoreReads(null, () => ctx.bus.emit("event", stored));
     notifyStateWaiters();
     return stored;
   }
