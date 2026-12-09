@@ -391,7 +391,7 @@ export function runCodexTurn({
       if (settled) return;
       // Account notification payloads can contain PII.
       if (!method || method.startsWith("account/")) return;
-      if (turnStartNotifications && belongsToActiveThread(params)) {
+      if (turnStartNotifications) {
         turnStartNotifications.push([method, params]);
         return;
       }

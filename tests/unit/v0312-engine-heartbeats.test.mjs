@@ -47,6 +47,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         notify("turn/completed", { threadId: main, turn: { id: "old", status: "failed" } });
         notify("turn/started", { threadId: main, turn: { id: "current" } });
         notify("item/agentMessage/delta", { threadId: main, turnId: "current", delta: "early" });
+        notify("thread/compacted", { threadId: child });
         reply({ turn: { id: "current" } });
         notify("turn/completed", { threadId: main, turn: { id: "current", status: "completed" } });
         break;
@@ -273,10 +274,17 @@ test("Codex isolates collab child events and stale same-thread completion", () =
 }));
 
 test("Codex uses the turn/start response to correlate notifications delivered during startup", () => withProjectSandbox("codex-start-race", async dir => {
-  const result = await complete(runCodexTurn({ cwd: dir, prompt: "test",
-    resolveBinary: binary(fixture(dir, rpcFixture), "codex-start-race") }));
+  const events = [];
+  const result = await complete(runCodexTurn({ cwd: dir, prompt: "test", heartbeatIntervalMs: 0,
+    resolveBinary: binary(fixture(dir, rpcFixture), "codex-start-race"),
+    onEvent: event => events.push(event) }));
   assert.equal(result.status, "completed", result.error);
   assert.equal(result.assistantText, "early");
+  const heartbeats = events.filter(event => event.type === "heartbeat").map(event => [event.subtype, event.transportOnly]);
+  assert.deepEqual(heartbeats, [
+    ["turn/started", true], ["turn/completed", true], ["turn/started", undefined],
+    ["item/agentMessage/delta", undefined], ["thread/compacted", true], ["turn/completed", undefined],
+  ]);
 }));
 
 test("Claude keep_alive and control_response are transport-only heartbeats", t => withProjectSandbox("claude-heartbeat", async dir => {
