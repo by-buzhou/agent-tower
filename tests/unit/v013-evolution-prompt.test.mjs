@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { createOrchestrator } from "../../core/orchestrator.mjs";
 import { buildEffectivePrompt, hasEvolutionIndex, hasRoadmapDoc, resolveEvolutionPromptHint } from "../../core/orchestrator/helpers.mjs";
+import { assembleSpecPrompt, readProjectSpecs } from "../../core/spec-context.mjs";
 import { project, offlineCatalog } from "../helpers/fixtures.mjs";
 import { runsRoot, withProjectSandbox } from "../helpers/sandbox.mjs";
 
@@ -148,3 +149,61 @@ test("v0.1.3 仓库演进档案包含两节必需标题、最多 60 行且相对
     }
   }
 });
+
+test("演进超预算时保留新旧档案指针，显式旧版与 diff/readPaths 可独立召回", () =>
+  withProjectSandbox("v013-recall", dir => {
+    createIndex(dir);
+    const old = `| \`v0.2.11\` | 维护官旧案 | specCuration, core/specs.mjs, ${"审计".repeat(85)} | [前案](./v0.2.11.md) |`;
+    const revision = `| v0.3.3.2 | 维护官修订${"安全".repeat(88)} | specCuration, native-curator.mjs | [修订](./native-and-host-curator.md) |`;
+    const history = [
+      "| v0.1.9 | 初始化 | specCuration | [初始化](./initial.md) |",
+      "| v0.3.0.1 | 中间修订 | specCuration | [修订](./interim.md) |",
+    ];
+    fs.writeFileSync(path.join(dir, ".agent-tower/docs/evolution/INDEX.md"), [
+      "| Version | Core Topic | Keywords | Archive Link |",
+      "| --- | --- | --- | --- |",
+      revision,
+      ...history,
+      old,
+    ].join("\n"));
+    const rows = ({ rawPrompt = "核对行为", ...opts } = {}) => assembleSpecPrompt({
+      cwd: dir, inventory: readProjectSpecs(dir), role: "executor", rawPrompt, dynamicPrompt: rawPrompt, ...opts,
+    }).full.prompt.split("\n").filter(line => line.startsWith("|"));
+    const both = rows({ rawPrompt: "核对 specCuration" });
+    assert.deepEqual(both.map(line => line.split("|")[1].trim()), ["v0.3.3.2", "v0.3.0.1", "`v0.2.11`"]);
+    assert.ok(both.reduce((total, line) => total + Buffer.byteLength(line) + 1, 0) <= 500);
+    assert.ok(both.every(line => line.split("|").length === 5));
+    assert.match(both[0], /维护官修订.*… \| \[修订\]\(\.\/native-and-host-curator\.md\)/);
+    assert.match(both[2], /维护官旧案 \| \[前案\]\(\.\/v0\.2\.11\.md\)/);
+    assert.match(rows({ rawPrompt: "对照 v0.1.9 与 specCuration 的最新修订" }).join("\n"), /v0\.1\.9/);
+    assert.deepEqual(rows({ rawPrompt: "核对 v0.2.11" }), ["| `v0.2.11` | 维护官旧案 | [前案](./v0.2.11.md) |"]);
+    assert.deepEqual(rows({ role: "review", review: { changedPaths: ["core/specs.mjs"] } }), rows({ rawPrompt: "v0.2.11" }));
+    const reference = rows({ selection: { readPaths: ["docs/native-curator.md"] } });
+    assert.equal(reference.length, 1);
+    assert.match(reference[0], /^\| v0\.3\.3\.2 \| 维护官修订.*… \| \[修订\]\(\.\/native-and-host-curator\.md\) \|$/);
+    assert.ok(Buffer.byteLength(reference[0]) + 1 <= 500);
+    const index = path.join(dir, ".agent-tower/docs/evolution/INDEX.md");
+    const largeLabel = "档案".repeat(90);
+    fs.writeFileSync(index, [
+      "| Version | Topic | Keywords | Archive |", "| --- | --- | --- | --- |",
+      "| v1.0 | 旧案 | widget | [旧案](./old.md) |",
+      `| v1.1 | 修订\\|新案🧰 | widget | [${largeLabel}](./new.md) |`,
+    ].join("\n"));
+    const pointers = rows({ rawPrompt: "widget" });
+    assert.equal(pointers.length, 2);
+    assert.match(pointers[1], /修订\\\|新案🧰.*\(\.\/new\.md\)/u);
+    const relay = () => rows({ orchestrationMode: "relay", selection: { targetPaths: ["src/widget.js"] } });
+    assert.equal(relay().length, 1);
+    assert.match(relay()[0], /v1\.1.*\(\.\/new\.md\)/);
+    assert.ok(Buffer.byteLength(relay()[0]) + 1 <= 120);
+    fs.writeFileSync(index, `| Version | Keywords |\n| --- | --- |\n| v1.2 | widget ${"历史🧰".repeat(80)} |`);
+    const [noArchive] = relay();
+    assert.match(noArchive, /v1\.2.*widget.*…/);
+    assert.doesNotMatch(noArchive, /�/u);
+    fs.appendFileSync(index, "\n| v1.3 | widget |\n| v1.4 | widget |\n| v1.5 | widget |\n| v1.6 | widget " + "新🧰".repeat(80) + " |");
+    const legacy = rows({ rawPrompt: "widget v1.2" });
+    assert.equal(legacy.length, 3);
+    assert.match(legacy.join("\n"), /v1\.2/);
+    assert.match(legacy.join("\n"), /v1\.6/);
+    assert.ok(Buffer.byteLength(legacy.join("\n")) + 1 <= 500);
+  }));

@@ -3,6 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { atomicJson, canonicalFsPath, ensureStorageIgnoreRules, inside, inspectProjectRoot } from "../storage-paths.mjs";
 import { specLedgerForThread } from "../db.mjs";
+import { readRootSwarmMemberStates, resolveDefaultAppDataDir } from "../engines/agy-native.mjs";
 import {
   assembleSpecPrompt, collectWorkspaceFiles, hasActiveProjectSpecs, inspectSpecPath, materializeProjectSpecs, projectSpecStatus, readPlanDocument,
   normalizeSpecQuotaLimits, normalizeSpecRole, parseFrontmatter, readSpecFile, resolveSpecTestExists, ROLE_SYSTEM_PREFIXES,
@@ -256,7 +257,167 @@ function readGitHead(workspace) {
   } catch { return ""; }
 }
 
-function validateChange(workspace, raw, seen, repoFiles, limits = normalizeSpecQuotaLimits()) {
+const proposalHeadings = new Set([
+  "proposal", "plan", "migration plan", "acceptance criteria", "提议", "提案", "方案", "计划", "规划",
+  "迁移计划", "验收标准", "验收条件", "接受标准",
+]);
+
+function* markdownProse(body) {
+  let fence = "", comment = false;
+  let listIndent = 0;
+  const lines = body.split(/\r?\n/);
+  const blockStart = /^(?:\s*$| {0,3}(?:>|#{1,6}(?:[ \t]|$)|`{3,}|~{3,}|<!--|(?:[-+*]|\d{1,9}[.)])[ \t]+))/;
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    const indent = /^( *)/.exec(line)[1].length;
+    if (line.trim() && indent < listIndent) {
+      listIndent = 0;
+      fence = "";
+    }
+    const topLevel = !listIndent;
+    const item = /^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+/.exec(line);
+    if (topLevel && !comment && !fence && item) listIndent = item[0].length;
+    const content = line.slice(listIndent);
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && /^[ \t]*$/.test(marker[2])) fence = "";
+      continue;
+    }
+    if (!comment && /^(?: {4}| {0,3}\t)/.test(content)) continue;
+    if (!comment && /^ {0,3}>/.test(content)) {
+      const quoted = content.replace(/^ {0,3}>[ \t]?/, "");
+      if (!blockStart.test(quoted)) {
+        while (i + 1 < lines.length && !blockStart.test(lines[i + 1])) i++;
+      }
+      continue;
+    }
+    if (!comment && marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+      fence = marker[1];
+      continue;
+    }
+    // Backtick spans may cross soft line breaks but cannot consume the next block.
+    if (!comment && line.trim() && !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(content)) {
+      while (i + 1 < lines.length && lines[i + 1].startsWith(" ".repeat(listIndent)) &&
+        !blockStart.test(lines[i + 1].slice(listIndent))) {
+        line += "\n" + lines[++i];
+      }
+    }
+    let prose = "", linkText = "", start = 0;
+    const tokens = /\\[\\`<]|<!--|`+/g;
+    while (start < line.length) {
+      if (comment) {
+        const end = line.indexOf("-->", start);
+        if (end < 0) break;
+        comment = false;
+        start = end + 3;
+      }
+      tokens.lastIndex = start;
+      const token = tokens.exec(line);
+      const text = line.slice(start, token?.index);
+      prose += text;
+      linkText += text;
+      if (!token) break;
+      start = tokens.lastIndex;
+      if (token[0] === "<!--") {
+        comment = true;
+      } else if (token[0].startsWith("\\")) {
+        prose += token[0];
+        linkText += token[0];
+      } else {
+        const closer = new RegExp("(?<!`)" + token[0] + "(?!`)", "g");
+        closer.lastIndex = start;
+        if (closer.test(line)) {
+          prose += line.slice(token.index, closer.lastIndex);
+          linkText += "\0";
+          start = closer.lastIndex;
+        } else {
+          prose += token[0];
+          linkText += token[0];
+        }
+      }
+    }
+    yield { prose: /^ {0,3}(?:##[ \t]|[-+*][ \t])/.test(line) ? prose.split("\n", 1)[0] : "", linkText, topLevel };
+  }
+}
+
+function* markdownLinkTargets(text) {
+  const brackets = /\\[\\\[\]]|\[|\]/g;
+  const anglePath = /<((?:\\[<>]|[^<>\n])*)>/y;
+  const end = /(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?\s*\)/y;
+  let labelDepth = 0;
+  let match;
+  while ((match = brackets.exec(text))) {
+    if (match[0] === "[") { labelDepth++; continue; }
+    if (match[0] !== "]" || !labelDepth) continue;
+    labelDepth--;
+    if (text[brackets.lastIndex] !== "(") continue;
+    let pos = brackets.lastIndex + 1;
+    while (pos < text.length && /\s/.test(text[pos])) pos++;
+    let target;
+    if (text[pos] === "<") {
+      anglePath.lastIndex = pos;
+      const angle = anglePath.exec(text);
+      if (!angle) continue;
+      target = angle[1];
+      pos = anglePath.lastIndex;
+    } else {
+      const start = pos;
+      let depth = 0;
+      for (; pos < text.length && !/\s/.test(text[pos]); pos++) {
+        if (text[pos] === "\\" && /[()\\]/.test(text[pos + 1] || "")) pos++;
+        else if (text[pos] === "(") depth++;
+        else if (text[pos] === ")") {
+          if (!depth) break;
+          depth--;
+        }
+      }
+      if (depth) continue;
+      target = text.slice(start, pos);
+    }
+    end.lastIndex = pos;
+    if (!end.test(text)) continue;
+    brackets.lastIndex = end.lastIndex;
+    labelDepth = 0;
+    if (target) yield target;
+  }
+}
+
+const batchPathKey = file => process.platform === "win32" ? file.toLowerCase() : file;
+
+function validateSpecBody(body, file, workspace, batchActions, issues) {
+  for (const { prose, linkText, topLevel } of markdownProse(body)) {
+    const heading = /^ {0,3}##[ \t]+(.+)$/.exec(prose)?.[1]
+      .replace(/[ \t]+#+[ \t]*$/, "").replace(/(?:\([^()]*\)|（[^（）]*）)[ \t]*$/, "").trim().toLowerCase();
+    if (proposalHeadings.has(heading)) issues.push(`规范包含提案态 H2 标题: ${prose.trim()}`);
+    if (topLevel && /^ {0,3}[-+*][ \t]+\[[ \t]\](?:[ \t]|$)/.test(prose)) issues.push(`规范包含未勾选的任务项: ${prose.trim()}`);
+    for (const target of markdownLinkTargets(linkText)) {
+      if (target.includes("\0") || /^[?#]/.test(target) ||
+          (/^[a-z][a-z\d+.-]*:/i.test(target) && !/^[a-z]:[\\/]/i.test(target))) continue;
+      try {
+        const destination = decodeURIComponent(target.split(/[?#]/, 1)[0].replace(/\\([()])/g, "$1"));
+        const link = path.resolve(path.dirname(file), destination);
+        if (path.relative(workspace, link) && !inside(workspace, link)) {
+          issues.push(`规范相对链接越界: ${target}`);
+          continue;
+        }
+        const action = batchActions.get(batchPathKey(link));
+        if (action === "delete") {
+          issues.push(`规范相对链接指向同批删除目标: ${target}`);
+          continue;
+        }
+        const stat = inspectSpecPath(link, workspace);
+        const directory = destination.endsWith("/") || destination.endsWith(path.sep);
+        if (stat && (!directory || stat.isDirectory())) continue;
+        if (!stat && (action === "directory" || (!directory && (action === "create" || action === "update")))) continue;
+      } catch {
+        // Invalid encodings, symlinks and unreadable path components are invalid destinations.
+      }
+      issues.push(`规范包含失效的相对链接: ${target}`);
+    }
+  }
+}
+
+function validateChange(workspace, raw, seen, repoFiles, limits, batchActions) {
   const draftText = key => typeof raw?.[key] === "string" ? raw[key] : "";
   const action = draftText("action"), rel = draftText("path");
   const content = action === "delete" ? null : draftText("content");
@@ -303,6 +464,7 @@ function validateChange(workspace, raw, seen, repoFiles, limits = normalizeSpecQ
       for (const entry of fields.tests || []) {
         if (!resolveSpecTestExists(workspace, entry, repoFiles)) issues.push(`不存在的 tests: ${entry}`);
       }
+      validateSpecBody(body, file, workspace, batchActions, issues);
     } else {
       title = oldContent ? parseFrontmatter(oldContent).fields.title || "" : "";
       if (!draftText("mergedOrRemoved").trim()) issues.push("删除规范必须填写 mergedOrRemoved 说明替代或退役依据");
@@ -315,11 +477,25 @@ function validateChange(workspace, raw, seen, repoFiles, limits = normalizeSpecQ
     preflightOk: issues.length === 0, preflightIssues: issues };
 }
 
-function preflight(workspace, changes, rawLimits) {
+export function preflight(workspace, changes, rawLimits) {
   const limits = normalizeSpecQuotaLimits(rawLimits);
   const seen = new Set();
   const repoFiles = collectWorkspaceFiles(workspace).files;
-  const rawChecked = changes.map(change => validateChange(workspace, change, seen, repoFiles, limits));
+  const batchActions = new Map();
+  for (const change of changes) {
+    if (typeof change?.path !== "string") continue;
+    const file = path.resolve(workspace, change.path);
+    if (!inside(workspace, file)) continue;
+    batchActions.set(batchPathKey(file), change.action);
+    if (change.action !== "create" && change.action !== "update") continue;
+    // writeProposal creates parent directories and refreshes the derived index.
+    batchActions.set(batchPathKey(path.join(workspace, SPEC_ROOT, "INDEX.md")), "create");
+    for (let dir = path.dirname(file); inside(workspace, dir); dir = path.dirname(dir)) {
+      const key = batchPathKey(dir);
+      if (!batchActions.has(key)) batchActions.set(key, "directory");
+    }
+  }
+  const rawChecked = changes.map(change => validateChange(workspace, change, seen, repoFiles, limits, batchActions));
   for (let i = 0; i < rawChecked.length; i++) {
     const change = rawChecked[i];
     if (change.preflightOk && rawChecked.some((other, j) => i !== j &&
@@ -1051,7 +1227,7 @@ export function createSpecsModule(ctx) {
   }
 
   function nativeDispatchResponse(workspace, root, result, params) {
-    if (params._standalone === true && root && (hostSettlement.get(root.toLowerCase()) ??
+    if (params._standalone === true && root && (hostSettlement.get(root.toLowerCase())?.settled ??
         ctx.hostSync.findThreadByHostConversationId(root)?.status === "completed")) {
       void Promise.resolve().then(() => ctx.hostWakeSender({ conversationId: root, message: result.hostAction.hostPrompt,
         agentApiExe: ctx.hostContext.agentApiExe, projectId: ctx.hostContext.projectId,
@@ -1119,7 +1295,7 @@ export function createSpecsModule(ctx) {
     };
     const rootKey = String(root || "").toLowerCase();
     const threads = rootKey
-      ? ctx.db.listThreads({ rootConversationId: root, includeSubagents: true, includeQueue: false, limit: 1000 })
+      ? ctx.db.listThreads({ rootConversationId: root, includeSubagents: true, includeQueue: false, limit: Infinity })
           .filter(thread => ctx.scopePolicy.threadPolicyRoot(thread).toLowerCase() === rootKey)
       : [];
     for (const thread of threads) {
@@ -1138,28 +1314,35 @@ export function createSpecsModule(ctx) {
     const key = conversationKey(root, workspace);
     const hostKey = root.toLowerCase();
     if (!autoCurationReady(root, workspace, nativeStop)) return;
-    const threads = ctx.db.listThreads({ workspace, includeSubagents: true, includeQueue: false, limit: 1000 })
-      .filter(thread => projectPathKey(threadWorkspace(thread)) === projectPathKey(workspace) &&
-        ctx.scopePolicy.threadPolicyRoot(thread).toLowerCase() === hostKey);
-    const snapshot = ctx.latestSwarmSnapshots.get(root) || ctx.latestSwarmSnapshots.get(hostKey);
+    const threads = ctx.db.listThreads({ rootConversationId: root, includeArchived: true, includeQueue: false, limit: Infinity });
+    const live = readRootSwarmMemberStates(root,
+      resolveDefaultAppDataDir(ctx.hostContext.appDataDir, ctx.hostSync.buildHostEnvForDriver()));
+    const members = live ?? (ctx.latestSwarmSnapshots.get(root) || ctx.latestSwarmSnapshots.get(hostKey))?.members;
     const hostThread = ctx.hostSync.findThreadByHostConversationId(root);
     const nativeRoot = hostThread?.isNativeHost ? hostThread : null;
-    if (!nativeStop && (nativeRoot || snapshot || hostSettlement.has(hostKey) || ctx.hostSync.nativeTranscriptAvailable(root)) &&
-        hostSettlement.get(hostKey) !== true) return;
+    const hostSettled = hostSettlement.get(hostKey)?.settled === true;
+    if (!nativeStop && (nativeRoot || members || hostSettlement.has(hostKey) || ctx.hostSync.nativeTranscriptAvailable(root)) &&
+        !hostSettled) return;
     if (ctx.dispatch.findNativeHandoff({ rootConversationId: root }) ||
-        snapshot?.members?.some(member => !member.killed && ["working", "running"].includes(String(member.state).toLowerCase()) &&
-          (!nativeStop || member.role !== "coordinator" && String(member.conversation_id || "").toLowerCase() !== hostKey))) return;
+        members?.some(member => !member.killed && ["working", "running"].includes(String(member.state).toLowerCase()) &&
+          String(member.conversation_id || "").toLowerCase() !== hostKey)) return;
     const counts = ctx.scopePolicy.conversationWorkCounts(root);
-    if (counts.runningCount || counts.queuedCount || threads.some(thread =>
-        thread.id !== nativeRoot?.id && (isThreadBusyStatus(thread.status) || ctx.pendingTurnStartLocks.has(thread.id)))) return;
+    if (counts.runningCount || counts.queuedCount || threads.some(thread => {
+      if (ctx.pendingTurnStartLocks.has(thread.id)) return true;
+      if (thread.archived || thread.id === nativeRoot?.id || !isThreadBusyStatus(thread.status)) return false;
+      // A Swarm thread's running status mirrors the roster sampled by the last Studio refresh.
+      return !(thread.isNativeHost && thread.meta?.isSwarmMember && thread.status === "running" && thread.hostConversationId &&
+        live?.some(member => member.conversation_id.toLowerCase() === thread.hostConversationId.toLowerCase()));
+    })) return;
     const scopedIds = new Set(threads.map(thread => thread.id));
-    if (ctx.db.listPendingRequests({ workspace }).some(request => scopedIds.has(request.threadId))) return;
+    if (ctx.db.listPendingRequests().some(request => scopedIds.has(request.threadId))) return;
     const last = ctx.db.readSpecCuration(workspace).autoWaterlines?.[hostKey] || {};
     const waterline = ctx.db.latestCurationWork(workspace, root);
     if (!waterline || waterline.completedAt < (last.completedAt || 0) ||
         (waterline.completedAt === last.completedAt && waterline.id <= last.id) ||
         failedAutoWaterlines.get(key) === `${waterline.completedAt}:${waterline.id}`) return;
-    return { threads, waterline };
+    const workspaceKey = projectPathKey(workspace);
+    return { threads: threads.filter(thread => thread.worktreePath && projectPathKey(threadWorkspace(thread)) === workspaceKey), waterline };
   }
 
   async function triggerAuto(root, workspace, nativeStop, current = () => true, params = {}) {
@@ -1178,7 +1361,7 @@ export function createSpecsModule(ctx) {
         const work = current() && eligibleAutoWork(root, workspace, nativeStop);
         if (!work || await ctx.worktrees.hasUnintegratedWorktree(work.threads, workspace)) return false;
         const checked = current() && eligibleAutoWork(root, workspace, nativeStop);
-        if (!checked || checked.waterline.id !== work.waterline.id ||
+        if (!checked || !current() || checked.waterline.id !== work.waterline.id ||
             checked.waterline.completedAt !== work.waterline.completedAt) return false;
         reserved = checked.waterline;
         inFlightAutoWaterlines.set(key, reserved);
@@ -1193,8 +1376,13 @@ export function createSpecsModule(ctx) {
   }
 
   async function stopHookCheck(workspace, root, params) {
+    const reported = [workspace];
+    for (const candidate of new Set(Array.isArray(params.workspacePaths) ? params.workspacePaths : [])) {
+      if (typeof candidate !== "string" || !candidate || projectPathKey(candidate) === projectPathKey(workspace)) continue;
+      try { reported.push(checkoutRoots({ cwd: candidate }).repoRoot); } catch { /* An unavailable workspace has no Stop scope. */ }
+    }
     const scoped = conversationWorkspaces(root, workspace)
-      .filter(cand => !workspace || projectPathKey(cand) === projectPathKey(workspace) || inside(workspace, cand));
+      .filter(cand => !workspace || reported.some(dir => projectPathKey(dir) === projectPathKey(cand) || inside(dir, cand)));
     const checkRoots = scoped.length ? scoped : (workspace ? [workspace] : []);
     if (!checkRoots.some(cand => ctx.scopePolicy.readConversationPolicy(root, undefined, cand).projectEnabled)) {
       return { decision: "allow" };
@@ -1203,14 +1391,23 @@ export function createSpecsModule(ctx) {
     if (!root || caller !== root.toLowerCase() || ctx.db.isManagedChildSession(caller) || params.continuationActive === true) return {};
     const ordered = [...scoped]
       .sort((a, b) => (ctx.db.latestCurationWork(b, root)?.completedAt || 0) - (ctx.db.latestCurationWork(a, root)?.completedAt || 0));
+    const turn = hostSettlement.get(caller) || { hookAt: 0 };
+    const stopAt = Number.isFinite(params.hookStartedAt) ? params.hookStartedAt : Date.now();
+    const withinDeadline = () => !params.deadline || Date.now() < params.deadline;
+    if (stopAt < turn.hookAt || !withinDeadline()) return {};
+    if (!ordered.some(target => autoCurationReady(root, target, usesNativeCurator(target)))) return {};
+    // Keep the identity across transcript refreshes. A new PreInvocation replaces the turn.
+    turn.hookAt = stopAt;
+    turn.settled = true;
+    hostSettlement.set(caller, turn);
+    const current = () => hostSettlement.get(caller) === turn && turn.settled && withinDeadline();
     for (const target of ordered) {
       if (!autoCurationReady(root, target, false)) continue;
-      hostSettlement.set(caller, true);
       scheduleAuto(root, target);
     }
     for (const target of ordered) {
       if (!autoCurationReady(root, target, true)) continue;
-      const resolved = await triggerAuto(root, target, true, undefined, { ticketTtlMs: params.ticketTtlMs });
+      const resolved = await triggerAuto(root, target, true, current, { ticketTtlMs: params.ticketTtlMs });
       if (resolved?.hostAction) return { decision: "continue", reason: `[AgentTower Auto-Curation] ${resolved.hostAction.hostPrompt}` };
     }
     return {};
@@ -1256,11 +1453,21 @@ export function createSpecsModule(ctx) {
     }
   }
 
-  function onHostSettlement(root, workspace, settled) {
+  function onHostInvocation(root, hookStartedAt) {
+    const key = root.toLowerCase();
+    const hookAt = Number.isFinite(hookStartedAt) ? hookStartedAt : Date.now();
+    if (hookAt < (hostSettlement.get(key)?.hookAt || 0)) return;
+    hostSettlement.set(key, { hookAt, settled: false });
+  }
+
+  function onHostSettlement(root, workspace, settled, transcriptAt) {
     if (!root || typeof settled !== "boolean") return;
     const hostKey = root.toLowerCase();
-    const previous = hostSettlement.get(hostKey);
-    hostSettlement.set(hostKey, settled);
+    const turn = hostSettlement.get(hostKey) || { hookAt: 0 };
+    if ((transcriptAt || 0) < turn.hookAt) return;
+    const previous = turn.settled;
+    turn.settled = settled;
+    hostSettlement.set(hostKey, turn);
     if (previous !== true && settled) {
       for (const target of conversationWorkspaces(root, workspace)) scheduleAuto(root, target);
     }
@@ -1473,6 +1680,6 @@ export function createSpecsModule(ctx) {
   }
 
   return { listProjectSpecs, initProjectSpecs, projectSpecsSummary, prepareTurn, specCuration, curationStatus,
-    assertSpecEnabled, assertCuratorAvailable, isCuratorThread, startCurator, onWorkStarted, onWorkSettled, onHostSettlement, stopAutoCuration,
+    assertSpecEnabled, assertCuratorAvailable, isCuratorThread, startCurator, onWorkStarted, onWorkSettled, onHostInvocation, onHostSettlement, stopAutoCuration,
     projectSpecLimits, curatorPromptContext, issueNativeCuration, admitNativeCuration, claimNativeCuration, observeNativeCuration, scheduleAuto };
 }

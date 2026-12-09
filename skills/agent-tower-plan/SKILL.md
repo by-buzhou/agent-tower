@@ -1,7 +1,7 @@
 ---
 name: agent-tower-plan
 description: >-
-  多独立低耦合模块协同改动时编写 .agent-tower/plans/ 施工图、划分 Worktree 互斥矩阵并通过 planPath 投递与 Checklist 核验。仅在已收 <agent_tower_mode> 派发态拆单时激活；未接管、passthrough 或 direct 免读。
+  低耦合模块并改时写 .agent-tower/plans/ 施工图及 Worktree 互斥矩阵，经 planPath 投递、Checklist 核验。仅 <agent_tower_mode> 派发态拆单启用。未接管、passthrough 或 direct 免读。
 ---
 
 # AgentTower · 多路拆单与定稿施工图 SOP
@@ -31,4 +31,4 @@ description: >-
 ## 4. 轻量核验、合入与终审
 
 - **核 Diff 合入**：先调 `worktree_diff`（默认轻量摘要即查文件清单、`touchesSpec` 与 `outsideTargetPaths` 越界，细看补丁再传 `filePath` 或 `includePatch: true`），无越界后调 `worktree_integrate` 合入并清理。
-- **快测与终审**：合入后仅跑快检与关联单测（全量留发版前）。开启 `reviewer` 时调 `review_code` 传同 `planPath` 与 `targetPaths`（默认异步返回 `taskId`，经 `task_status` 查结算）；通过后更新 `plans/INDEX.md` 并自然融合白话汇报。
+- **快测与终审**：合入跑快检与关联单测（全量留发版前）。启用 `reviewer` 时用 `review_code` 传同 `planPath` 与 `targetPaths`，默认异步返回 `taskId`，经 `task_status` 查结算。通过后勾选同篇 Checklist 并补实测命令与未覆盖项。在 `plans/INDEX.md` 标终态（已落地/已放弃），自然融合白话汇报。

@@ -577,7 +577,7 @@ export function createHostSyncModule(ctx) {
               ctx.db.upsertThread({ id: t.id, ...offsetPatch });
             }
             if (!initialCatchup && targetConvId.toLowerCase() === rootConvId.toLowerCase()) {
-              ctx.specs.onHostSettlement(rootConvId, ws, ev.settled);
+              ctx.specs.onHostSettlement(rootConvId, ws, ev.settled, ev.settled ? ev.turnCompletedAt : ev.turnStartedAt);
             } else if (!initialCatchup && ev.settled) {
               ctx.specs.scheduleAuto(rootConvId, ws);
             }
@@ -810,7 +810,7 @@ export function createHostSyncModule(ctx) {
           swarmSnap.members.some(m => (m.role === "coordinator" || String(m.conversation_id || "").toLowerCase() === convId.toLowerCase()) &&
             !m.killed && String(m.state || "").toLowerCase() === "working");
         ctx.specs.onHostSettlement(root, savedHost?.meta?.projectRoot || savedHost?.workspace || savedHost?.cwd,
-          coordWorking ? false : snap.isSettled);
+          coordWorking ? false : snap.isSettled, snap.turnCompletedAt ?? snap.turnStartedAt);
       }
     }
 

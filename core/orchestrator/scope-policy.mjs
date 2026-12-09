@@ -746,6 +746,9 @@ export function createScopePolicyModule(ctx) {
       return childPlaybook();
     }
 
+    if (caller === root.toLowerCase() && policy.orchestrationMode === "complex") {
+      ctx.specs?.onHostInvocation?.(root, params.hookStartedAt);
+    }
     recordActiveHost(root, params, workspace || null);
     const key = root.toLowerCase();
     const previous = ctx.playbookFingerprints.get(key);

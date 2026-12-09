@@ -53,7 +53,14 @@ try {
     body: JSON.stringify({ method, params }),
   });
   if (stop) {
-    const response = await call({ action: 'stopHookCheck', conversationId, cwd: input.cwd || workspacePaths[0] }, 1400, 'specCuration');
+    // The host's 3s clock includes stdin, startup and lease verification.
+    const timeoutMs = Math.min(2400, Math.floor(2800 - process.uptime() * 1000));
+    if (timeoutMs <= 0) {
+      empty();
+      process.exit(0);
+    }
+    const response = await call({ action: 'stopHookCheck', conversationId, cwd: input.cwd || workspacePaths[0],
+      workspacePaths, hookStartedAt: performance.timeOrigin, deadline: Date.now() + timeoutMs }, timeoutMs, 'specCuration');
     const result = response.ok ? (await response.json())?.result : null;
     if (result?.decision === 'continue' && typeof result.reason === 'string') {
       process.stdout.write(JSON.stringify({ decision: 'continue', reason: result.reason }) + '\n');
@@ -64,6 +71,7 @@ try {
       workspacePaths,
       workspace: workspacePaths[0] || input.cwd || '',
       cwd: input.cwd,
+      hookStartedAt: performance.timeOrigin,
       syncHostPlaybook: true,
       initialNumSteps: input.initialNumSteps,
     };

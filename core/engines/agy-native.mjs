@@ -188,6 +188,23 @@ function readSwarmRosterCached(membersFile, fingerprint) {
   }
 }
 
+// Stop already knows the root. Sample live members without indexing other conversations or reading the board.
+export function readRootSwarmMemberStates(root, appDataDir) {
+  const brain = path.join(resolveDefaultAppDataDir(appDataDir), "brain");
+  const swarm = path.resolve(brain, root);
+  if (path.dirname(swarm) !== brain) return null;
+  const file = path.join(swarm, ".system_generated", "swarm", "members.json");
+  const fingerprint = swarmFileFingerprint(file);
+  if (!fingerprint) return null;
+  const members = readSwarmRosterCached(file, fingerprint);
+  if (!members) throw new Error("无法读取原生成员状态");
+  return Object.values(members).filter(member => member && typeof member === "object").map(member => {
+    const id = String(member.conversation_id || "").trim();
+    return { conversation_id: id, role: member.role, killed: Boolean(member.killed),
+      state: mapSwarmMemberState(member, id && readNativeTranscriptPulse(id, appDataDir)) };
+  });
+}
+
 function readSwarmBrainIndex(brainDir) {
   let entries;
   try {

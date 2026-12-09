@@ -13,6 +13,7 @@ import {
 import {
   cleanupWorktree as gitCleanupWorktree,
   getRepoRoot,
+  getRepoStatus,
   getWorktreeDiff as gitGetWorktreeDiff,
   inspectWorktreeSafety,
   integrateWorktree as gitIntegrateWorktree,
@@ -455,12 +456,46 @@ export function createWorktreesModule(ctx) {
   }
 
   async function hasUnintegratedWorktree(threads, workspace) {
-    for (const worktreePath of new Set(threads.map(thread => thread.worktreePath).filter(Boolean))) {
-      if ([...ctx.worktreeOperations.keys()].some(root => projectPathKey(root) === projectPathKey(worktreePath))) return true;
-      const safety = await inspectWorktreeSafety({ worktreePath, repoRoot: workspace });
-      if (safety.unverified || safety.stagedCount || safety.unstagedCount || safety.untrackedCount || safety.aheadCount) return true;
+    const candidates = new Map(threads.filter(thread => thread.worktreePath)
+      .map(({ worktreePath }) => [projectPathKey(worktreePath), worktreePath]));
+    if (!candidates.size) return false;
+    const operationInFlight = () => [...ctx.worktreeOperations.keys()].some(root => candidates.has(projectPathKey(root)));
+    if (operationInFlight()) return true;
+
+    let registered;
+    let mainPath;
+    try {
+      // The UI listing drops prunable entries and hides Git errors.
+      const { stdout } = await runGit(["--no-optional-locks", "worktree", "list", "--porcelain", "-z"], { cwd: workspace });
+      registered = new Map();
+      for (const record of stdout.split("\0\0")) {
+        const [location, ...fields] = record.split("\0");
+        if (!location.startsWith("worktree ")) continue;
+        mainPath ??= location.slice(9);
+        registered.set(projectPathKey(location.slice(9)), fields);
+      }
+    } catch {}
+
+    for (const [key, worktreePath] of candidates) {
+      const fields = registered?.get(key);
+      if (sameKey(mainPath, worktreePath) || fields?.some(field => /^(bare|locked)( |$)/.test(field))) return true;
+      try {
+        if (!fields || fields.some(field => /^prunable(?: |$)/.test(field))) {
+          const stat = await fsp.lstat(worktreePath).catch(error => {
+            if (error.code !== "ENOENT") throw error;
+          });
+          if (!stat) continue;
+          if (!mainPath || !stat.isDirectory()) return true;
+          const files = await fsp.readdir(worktreePath, { withFileTypes: true });
+          if (files.some(file => file.name !== ".agent-tower" || !file.isDirectory())) return true;
+          continue;
+        }
+        const status = await getRepoStatus(worktreePath);
+        if (!sameKey(status.worktreeRoot, worktreePath) || !status.headSha || status.dirty) return true;
+        await runGit(["--no-optional-locks", "merge-base", "--is-ancestor", status.headSha, "HEAD"], { cwd: mainPath });
+      } catch { return true; }
     }
-    return false;
+    return operationInFlight();
   }
 
   async function integrateWorktree(params = {}, { allowSpecChanges = false } = {}) {

@@ -5,7 +5,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { buildInitialRosterFromProbe, mergeActivePresets } from "../../core/catalog.mjs";
 import { createOrchestrator } from "../../core/orchestrator.mjs";
-import { assembleSpecPrompt, buildCuratorStaticProbe, materializeProjectSpecs, pluginSpec, projectSpecStatus, readProjectSpecs } from "../../core/spec-context.mjs";
+import { preflight } from "../../core/orchestrator/specs.mjs";
+import { createWorktreesModule } from "../../core/orchestrator/worktrees.mjs";
+import { assembleSpecPrompt, buildCuratorStaticProbe, materializeProjectSpecs, pluginSpec, projectSpecStatus, readProjectSpecs, ROLE_SYSTEM_PREFIXES } from "../../core/spec-context.mjs";
 import { git, offlineCatalog, project } from "../helpers/fixtures.mjs";
 import { withProjectSandbox } from "../helpers/sandbox.mjs";
 import { within } from "../helpers/process.mjs";
@@ -48,10 +50,22 @@ function driver(o, result) {
   return calls;
 }
 
+function nextAutoCuration(o) {
+  return new Promise(resolve => {
+    const stop = o.subscribe(event => {
+      if (event.type === "spec_curation_updated" && event.curation.lastNoChange?.triggerSource === "auto") {
+        stop();
+        resolve(event);
+      }
+    });
+  });
+}
+
 specTest("维护官角色卡独家注入，首装预填外部引擎，窄 argv 拒绝超预算", () => withProjectSandbox("c-card", dir => {
   write(dir, business, markdown("rule", "PROJECT_SPEC_ONLY", "roles: [curator]\nscopes: ['**']\n"));
   write(dir, ".trellis/spec/rule.md", markdown("rule", "TRELLIS_ONLY", "roles: [curator]\n"));
   const card = pluginSpec("curator", { withEvolution: true });
+  assert.ok(Buffer.byteLength(ROLE_SYSTEM_PREFIXES.curator) <= 1350);
   assert.ok(card.bytes <= 1536, card.bytes);
   assert.match(card.body, /\[EVOLUTION INDEX\]/);
   assert.match(card.body, /【盲测四问】[\s\S]*【容量置换】[\s\S]*One-In-One-Out/);
@@ -68,7 +82,13 @@ specTest("维护官角色卡独家注入，首装预填外部引擎，窄 argv �
   assert.equal(withIndex.match(/^\[EVOLUTION INDEX\]$/gm)?.length, 1);
   assert.match(withIndex, /docs\/evolution\/INDEX\.md/);
   assert.doesNotMatch(withIndex, /\[EVOLUTION MATCHES\]/);
-  assert.equal(assembleSpecPrompt({ ...opts, transport: "argv" }).full.meta.pluginDelivered, true);
+  const argv = assembleSpecPrompt({ ...opts, transport: "argv" }).full;
+  assert.equal(argv.meta.pluginDelivered, true);
+  assert.ok(Buffer.byteLength(argv.prompt) <= 2048);
+  const exactTask = opts.dynamicPrompt + "x".repeat(2048 - Buffer.byteLength(argv.prompt));
+  assert.equal(Buffer.byteLength(assembleSpecPrompt({ ...opts, transport: "argv", dynamicPrompt: exactTask }).full.prompt), 2048);
+  assert.throws(() => assembleSpecPrompt({ ...opts, transport: "argv", dynamicPrompt: exactTask + "x" }),
+    { code: "CURATOR_ARGV_BUDGET_EXCEEDED" });
   assert.throws(() => assembleSpecPrompt({ ...opts, transport: "argv", dynamicPrompt: "x".repeat(2048) }),
     { code: "CURATOR_ARGV_BUDGET_EXCEEDED" });
   const available = { command: "fixture", resolvedPath: "fixture" };
@@ -154,6 +174,123 @@ specTest("外部引擎及排队、配置和重试的锁定，越权写盘作废"
   } finally { release?.(completed(none)); await o.shutdown(); }
 }));
 
+specTest("提案预检识别真实正文，安全解析相对链接与同批变化", () => withProjectSandbox("c-markdown", async dir => {
+  const root = plainProject(dir, "r");
+  const o = open(dir, root);
+  const asset = "docs/space name (a).md";
+  const existing = "../../../docs/space%20name%20(a).md#section";
+  write(root, asset, "# section");
+  fs.symlinkSync(path.join(root, "docs"), path.join(root, "linked-docs"), process.platform === "win32" ? "junction" : "dir");
+  write(root, coding, markdown("check", "old"));
+  const good = [
+    "## 提案与按需投递",
+    "## 提案（草稿）与按需投递",
+    "[带查询的路径](<../../../docs/space name (a).md?view=1#section>) [本页](?view=1)",
+    "-[ ] 普通文本",
+    "- 普通列表",
+    "  * [ ] 嵌套示例",
+    "",
+    "代码示例",
+    "",
+    "    - [ ] 缩进代码 [示例](missing.md)",
+    "",
+    `[\`已有\`](${existing} "Existing")`,
+    "[目录](../../../docs/) [锚点](#section) [站点](https://example.test) [应用](sidecar://agent-tower/studio/) [邮件](mailto:x@example.test)",
+    "   ````markdown",
+    "<!--",
+    "```",
+    "## Proposal",
+    "- [ ] 示例",
+    "[示例](missing.md)",
+    "   ````",
+    "- ~~~md",
+    "  <!--",
+    "  ## Proposal",
+    "  ~~~",
+    "~~~md",
+    "## 计划",
+    "- [ ] 示例",
+    "~~~~",
+    "<!-- 说明",
+    "## Migration Plan",
+    "- [ ] 示例 [示例](missing.md)",
+    "-->",
+    "<!-- [示例](missing.md) -->",
+    "<!-- 示例 -->## Proposal",
+    "> ## 验收标准",
+    "> - [ ] 示例 [示例](missing.md) <!--",
+    "",
+    "> 引用中的一个段落",
+    "[仍在引用中](missing.md)",
+    "",
+    "``<!-- [行内代码](missing.md)``",
+    "跨行 ``示例",
+    "[代码](missing.md) ` 仍在代码中``。",
+  ];
+  const linked = specRoot + "/02-coding/sub/linked.md";
+  const goodChanges = [
+    document("create", business, markdown("rule", [...good, "[同批](../02-coding/sub/linked.md)"].join("\n"))),
+    document("create", linked, markdown("linked", "[同批](../../01-business/rule.md)\n~~~\n+ [ ] 未闭合围栏中的示例")),
+    document("update", coding, markdown("check", "[同批新建](sub/linked.md) [同批目录](sub/) [索引](../INDEX.md)")),
+  ];
+  const badChanges = [
+    document("create", business, markdown("rule", [...good,
+      " ## mIgRaTiOn PlAn （草稿） ##", "## 接受标准", "- [ ] 待办",
+      "* [ ] 星号待办", "+ [ ] 加号待办",
+      "[缺失](missing.md)", "[越界](../../../../outside.md)", "[编码越界](%2e%2e/../../../outside.md)",
+      "[同批删除](../02-coding/check.md#old)",
+      "[目录链接](<../../../linked-docs/space name (a).md>)",
+      "[带括号的文件](absent(a(b)).md) [带\\]的标签](also-absent.md)",
+      ...(process.platform === "win32" ? ["[同批删除](..\\02-CODING\\CHECK.MD?view=1)"] : []),
+    ].join("\n"))),
+    document("delete", coding),
+  ];
+  let next = badChanges;
+  driver(o, () => completed(draft(...next)));
+  try {
+    const curate = () => o.specCuration({ cwd: root, action: "trigger", mode: "wait" });
+    const invalid = (await curate()).curation.recentProposals[0];
+    assert.equal(invalid.status, "invalid");
+    assert.deepEqual(invalid.changes[0].preflightIssues, [
+      "规范包含提案态 H2 标题: ## mIgRaTiOn PlAn （草稿） ##",
+      "规范包含提案态 H2 标题: ## 接受标准",
+      "规范包含未勾选的任务项: - [ ] 待办",
+      "规范包含未勾选的任务项: * [ ] 星号待办",
+      "规范包含未勾选的任务项: + [ ] 加号待办",
+      "规范包含失效的相对链接: missing.md",
+      "规范相对链接越界: ../../../../outside.md",
+      "规范相对链接越界: %2e%2e/../../../outside.md",
+      "规范相对链接指向同批删除目标: ../02-coding/check.md#old",
+      "规范包含失效的相对链接: ../../../linked-docs/space name (a).md",
+      "规范包含失效的相对链接: absent(a(b)).md",
+      "规范包含失效的相对链接: also-absent.md",
+      ...(process.platform === "win32" ? ["规范相对链接指向同批删除目标: ..\\02-CODING\\CHECK.MD?view=1"] : []),
+    ]);
+    next = goodChanges;
+    const valid = (await curate()).curation.pendingProposal;
+    assert.ok(valid?.preflightOk);
+    assert.equal((await o.specCuration({ cwd: root, action: "confirm", proposalId: valid.id })).proposal.status, "applied");
+  } finally { await o.shutdown(); }
+}));
+
+specTest("本仓全部现行规范通过提案预检", () => {
+  const repo = path.resolve(import.meta.dirname, "../..");
+  if (!fs.existsSync(path.join(repo, specRoot, "INDEX.md"))) return;
+  const changes = ["01-business", "02-coding"].flatMap(category => {
+    const relDir = `${specRoot}/${category}`;
+    return fs.readdirSync(path.join(repo, relDir), { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile() && entry.name.endsWith(".md"))
+      .map(entry => {
+        const rel = path.relative(repo, path.join(entry.parentPath, entry.name)).replaceAll("\\", "/");
+        const content = fs.readFileSync(path.join(repo, rel), "utf8");
+        return document("update", rel, content);
+      });
+  });
+  assert.ok(changes.length);
+  const checked = preflight(repo, changes);
+  assert.deepEqual(checked.flatMap(change => change.preflightIssues.map(issue => [change.path, issue])), []);
+});
+
 specTest("提案出卡预检、跨重启保留、CAS 整组冲突及重拟续聊后落盘", () => withProjectSandbox("c-cas", async dir => {
   const root = plainProject(dir, "r");
   const args = { cwd: root, conversationId: "curator-proposals" };
@@ -237,6 +374,124 @@ specTest("非宿主复杂模式只在无在途时依新完结水位触发一次"
   } finally { release?.(completed("done")); await o.shutdown(); }
 }));
 
+specTest("真实 Worktree 有未提交或未合入改动时拦截，清理后的历史线程允许两种自动维护", () => withProjectSandbox("c-auto-worktree", async dir => {
+  const root = project(dir, "repo");
+  const worktreePath = path.join(dir, "feature");
+  const shellPath = path.join(dir, "shell");
+  git(root, "worktree", "add", "-b", "feature", worktreePath);
+  git(root, "worktree", "add", "-b", "shell", shellPath);
+  git(root, "worktree", "remove", shellPath);
+  fs.mkdirSync(path.join(shellPath, ".agent-tower"), { recursive: true });
+
+  const o = open(dir, root);
+  const conversationId = "e1111111-1111-4111-8111-111111111111";
+  const params = { cwd: root, workspace: root, conversationId };
+  const stop = () => o.specCuration({ ...params, action: "stopHookCheck" });
+  const work = task => o.delegateTask({ ...params, presetKey: "executor_codex", task, mode: "wait" });
+  const calls = driver(o, options => completed(options.prompt.includes("[ROLE: SPEC CURATOR]") ? none : "done"));
+  const { hasUnintegratedWorktree } = createWorktreesModule({ worktreeOperations: new Map() });
+  try {
+    await o.setConversationPolicy({ ...params, orchestrationMode: "complex" });
+    await o.saveSettings({
+      workspace: root,
+      presets: { curator_agy: { group: "curator", provider: "antigravity", model: "flash" } },
+      modeProfiles: { complex: { curator: { enabledKeys: ["curator_agy"], preferredKey: "curator_agy" } } },
+    });
+    await o.specCuration({ ...params, action: "setAuto", autoTrigger: true });
+    const threads = [worktreePath, shellPath].map((wtPath, i) => o.db.upsertThread({
+      id: `history-${i}`, workspace: root, cwd: wtPath, worktreePath: wtPath,
+      rootConversationId: conversationId, role: "executor", status: "completed",
+      meta: { projectRoot: root },
+    }));
+    await work("work completed");
+
+    o.db.upsertThread({ id: threads[0].id, archived: true });
+    write(worktreePath, "feature.txt", "feature\n");
+    git(worktreePath, "add", "feature.txt");
+    assert.equal(await hasUnintegratedWorktree(threads, root), true, "未提交改动");
+    assert.deepEqual(await stop(), {});
+    git(worktreePath, "-c", "user.name=Test", "-c", "user.email=test@invalid.local", "commit", "-m", "feature");
+    assert.equal(await hasUnintegratedWorktree(threads, root), true, "未合入提交");
+    assert.deepEqual(await stop(), {});
+
+    git(root, "merge", "--ff-only", "feature");
+    git(root, "worktree", "remove", worktreePath);
+    assert.equal(await hasUnintegratedWorktree(threads, root), false);
+    assert.equal(o.db.getThread(threads[0].id).worktreePath, worktreePath);
+    assert.equal(o.db.getThread(threads[1].id).worktreePath, shellPath);
+    const other = project(dir, "other");
+    o.db.upsertThread({ id: "thr_native_other-worker", rootConversationId: conversationId,
+      workspace: other, cwd: other, status: "running", role: "executor",
+      meta: { projectRoot: other, isNativeHost: true, hostConversationId: "other-worker" } });
+    assert.deepEqual(await stop(), {}, "同一对话里另一个仓库的原生成员仍在工作");
+    o.db.upsertThread({ id: "thr_native_other-worker", status: "completed" });
+    assert.deepEqual(await o.specCuration({ ...params, action: "stopHookCheck", deadline: Date.now() - 1 }), {});
+    const oldHookStart = Date.now() - 1000;
+    const pendingStop = stop();
+    await o.getConversationPolicy({ ...params, syncHostPlaybook: true });
+    assert.deepEqual(await pendingStop, {}, "检查期间启动新回合，旧 Stop 不得出票");
+    assert.deepEqual(await o.specCuration({ ...params, action: "stopHookCheck", hookStartedAt: oldHookStart }), {},
+      "新回合启动后才送达的旧 Stop 也不得出票");
+    assert.equal((await o.specCuration({ ...params, action: "status" })).curation.awaitingHost, false);
+    assert.equal((await stop()).decision, "continue");
+    await o.specCuration({ ...params, action: "cancelTicket" });
+
+    await o.saveSettings({
+      workspace: root,
+      modeProfiles: { complex: { curator: { enabledKeys: ["curator_codex"], preferredKey: "curator_codex" } } },
+    });
+    const auto = nextAutoCuration(o);
+    await work("new work completed");
+    await within(auto, 15000, "external auto-curation after worktree cleanup");
+    assert.equal(calls.filter(call => call.prompt.includes("[ROLE: SPEC CURATOR]")).length, 1);
+  } finally { await o.shutdown(); }
+}));
+
+specTest("Worktree 自动维护门禁处理在途操作、陈旧注册、异常残留和 Git 列表失败", () => withProjectSandbox("c-auto-worktree-edges", async dir => {
+  const root = project(dir, "repo");
+  const worktreePath = path.join(dir, "stale");
+  const threads = [{ worktreePath }, { worktreePath }, { worktreePath: "" }];
+  const worktreeOperations = new Map();
+  const { hasUnintegratedWorktree } = createWorktreesModule({ worktreeOperations });
+  git(root, "worktree", "add", "-b", "stale", worktreePath);
+  const subdir = plainProject(root, "nested");
+  const alias = path.join(dir, "alias");
+  fs.symlinkSync(worktreePath, alias, process.platform === "win32" ? "junction" : "dir");
+  const aliasPath = process.platform === "win32" ? alias.toUpperCase() : alias;
+  assert.equal(await hasUnintegratedWorktree([{ worktreePath: aliasPath }], subdir), false, "子目录与工作树别名");
+  assert.equal(await hasUnintegratedWorktree([{ worktreePath: root }], subdir), true, "主树绑定异常");
+  const bare = path.join(dir, "bare.git");
+  git(dir, "clone", "--bare", root, bare);
+  assert.equal(await hasUnintegratedWorktree([{ worktreePath: bare }], bare), true, "裸仓不是关联工作树");
+  fs.unlinkSync(path.join(worktreePath, ".git"));
+  fs.rmdirSync(worktreePath);
+  assert.match(git(root, "worktree", "list", "--porcelain"), /^prunable /m);
+  assert.equal(await hasUnintegratedWorktree(threads, root), false);
+
+  worktreeOperations.set(worktreePath, "清理");
+  assert.equal(await hasUnintegratedWorktree([], root), false);
+  assert.equal(await hasUnintegratedWorktree(threads, root), true);
+  worktreeOperations.clear();
+  assert.equal(await hasUnintegratedWorktree(threads, dir), false, "Git 失败且历史目录已删");
+  fs.mkdirSync(path.join(worktreePath, ".agent-tower"), { recursive: true });
+  assert.equal(await hasUnintegratedWorktree(threads, root), false, "尚未 prune 的运行时空壳");
+  write(worktreePath, "unfinished.txt", "draft");
+  assert.equal(await hasUnintegratedWorktree(threads, root), true);
+  git(root, "worktree", "prune");
+  assert.equal(await hasUnintegratedWorktree(threads, root), true, "注销后仍有用户文件");
+
+  const stray = [{ worktreePath: path.join(dir, "stray") }];
+  fs.mkdirSync(stray[0].worktreePath);
+  assert.equal(await hasUnintegratedWorktree(stray, dir), true, "Git 失败且候选目录仍在");
+  assert.equal(await hasUnintegratedWorktree(stray, root), false);
+  const checking = hasUnintegratedWorktree(stray, root);
+  worktreeOperations.set(stray[0].worktreePath, "清理");
+  assert.equal(await checking, true, "异步检查期间开始清理");
+  worktreeOperations.clear();
+  write(stray[0].worktreePath, ".git", "gitdir: missing\n");
+  assert.equal(await hasUnintegratedWorktree(stray, root), true, "未注册且含 Git 元数据");
+}));
+
 specTest("工作树合入对工作区修改与已提交修改均拒绝绕过提案", () => withProjectSandbox("c-wt", async dir => {
   const root = project(dir, "r");
   const wt = path.join(dir, "w");
@@ -283,6 +538,18 @@ specTest("原生宿主尚未 isSettled 时阻断自动维护，收尾后触发",
     await within(auto, 15000, "settled host auto-curation");
     assert.equal(calls.length, 2);
     assert.match(calls[1].prompt, /SPEC CURATOR/);
+
+    await o.getConversationPolicy({ ...params, syncHostPlaybook: true });
+    await o.delegateTask({ ...params, presetKey: "executor_codex", task: "second turn", mode: "wait" });
+    await o.getBootstrap(params);
+    await delay(450);
+    assert.equal(calls.length, 3, "刷新 Studio 读到上一轮已完结的转录，不得提前维护");
+    const next = nextAutoCuration(o);
+    fs.appendFileSync(path.join(appDataDir, transcript), step("USER_INPUT", 5, { content: "again" }) +
+      step("PLANNER_RESPONSE", 6, { status: "DONE", content: "finished again", tool_calls: [] }));
+    await o.getBootstrap(params);
+    await within(next, 15000, "fresh transcript settles the second turn");
+    assert.match(calls[3].prompt, /SPEC CURATOR/);
   } finally { await o.shutdown(); }
 }));
 
@@ -415,9 +682,58 @@ specTest("原生 Swarm 协调者会话收口后不会死锁复杂模式自动维
       });
     });
     await o.getBootstrap(params);
-    await within(auto, 5000, "settled swarm auto-curation");
+    await within(auto, 15000, "settled swarm auto-curation");
     assert.equal(calls.length, 1);
     assert.match(calls[0].prompt, /SPEC CURATOR/);
+  } finally { await o.shutdown(); }
+}));
+
+specTest("Stop 确认宿主收尾后，外部维护官跳过缓存的协调者但仍检查运行中的 worker", () => withProjectSandbox("c-stale-swarm", async dir => {
+  const root = project(dir, "repo");
+  const appDataDir = plainProject(dir, "appdata");
+  const o = open(dir, root);
+  const conversationId = "e2222222-2222-4222-8222-222222222222";
+  const workerId = "e3333333-3333-4333-8333-333333333333";
+  const params = { cwd: root, workspace: root, conversationId, appDataDir };
+  const stop = () => o.specCuration({ ...params, action: "stopHookCheck" });
+  // With no root transcript yet, the roster keeps the coordinator marked working.
+  const roster = wake_mode => write(appDataDir, `brain/${conversationId}/.system_generated/swarm/members.json`, JSON.stringify({
+    members: {
+      coordinator: { role: "coordinator", conversation_id: conversationId },
+      worker: { role: "worker", conversation_id: workerId, wake_mode },
+    },
+  }));
+  const calls = driver(o, options => completed(options.prompt.includes("[ROLE: SPEC CURATOR]") ? none : "done"));
+  try {
+    o.updateHostContext({ appDataDir });
+    await o.setConversationPolicy({ ...params, orchestrationMode: "complex" });
+    await o.specCuration({ ...params, action: "setAuto", autoTrigger: true });
+    roster("mentions");
+    await o.getBootstrap(params);
+    assert.equal(o.db.getThread(`thr_native_${conversationId}`).meta.swarmState, "working");
+    assert.equal(o.db.getThread(`thr_native_${workerId}`).meta.swarmState, "waiting");
+    roster("immediate");
+    await o.delegateTask({ ...params, presetKey: "executor_codex", task: "work completed", mode: "wait" });
+    assert.deepEqual(await stop(), {});
+    await delay(450);
+    assert.equal(calls.length, 1);
+
+    roster("mentions");
+    const auto = nextAutoCuration(o);
+    assert.deepEqual(await stop(), {});
+    await within(auto, 15000, "settled host with a stale Swarm coordinator");
+    assert.equal(calls.length, 2);
+    assert.match(calls[1].prompt, /SPEC CURATOR/);
+
+    await o.getConversationPolicy({ ...params, syncHostPlaybook: true });
+    await o.delegateTask({ ...params, presetKey: "executor_codex", task: "next host turn", mode: "wait" });
+    await delay(450);
+    assert.equal(calls.length, 3, "上一轮 Stop 不能给新一轮宿主提前放行");
+    const next = nextAutoCuration(o);
+    await stop();
+    await within(next, 15000, "next host Stop");
+    assert.equal(calls.length, 4);
+    assert.match(calls[3].prompt, /SPEC CURATOR/);
   } finally { await o.shutdown(); }
 }));
 

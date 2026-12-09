@@ -269,15 +269,16 @@ test("v0.3.4 Worktree 异步化（.worktreeinclude + 懒 prune 恢复）与纯 F
   }
 }));
 
-test("v0.3.4 relay 模式 4KB 轻量规范预算：保留 00-plugin 与强命中、降级模糊命中、跳过演化记录", () => withProjectSandbox("v034-relay-budget", async dir => {
+test("v0.3.4 relay 保留强命中与 4KB 规范预算，仅显式目标路径召回紧凑演进指针", () => withProjectSandbox("v034-relay-budget", async dir => {
   const repo = project(dir, "relay-spec");
   write(repo, "src/core/engine.mjs", "export const engine = true;\n");
   write(repo, "src/fuzzy/helper.mjs", "export const helper = true;\n");
   write(repo, ".agent-tower/docs/evolution/INDEX.md", [
     "# Evolution Index",
-    "| Version | Keywords | Notes |",
-    "| --- | --- | --- |",
-    "| v0.3.4 | engine, src/core/engine.mjs | keep latency low |",
+    "| Version | Keywords | Notes | Archive |",
+    "| --- | --- | --- | --- |",
+    "| v0.3.4 | engine, src/core/engine.mjs | keep latency low | [old](./v0.3.4.md) |",
+    `| v0.3.4.1 | engine | ${"降低延迟".repeat(20)} | [ADR](./v0.3.4.1.md) |`,
   ].join("\n"));
 
   const bigBody = (label, len) => `## ${label}\n\n${"规则内容".repeat(Math.ceil(len / 12))}\n`;
@@ -338,7 +339,7 @@ test("v0.3.4 relay 模式 4KB 轻量规范预算：保留 00-plugin 与强命中
   const rawPrompt = "请优化 src/core/engine.mjs，同时参考 telemetry-keyword 与 src/fuzzy/helper.mjs";
   const selection = { targetPaths: ["src/core/engine.mjs"] };
 
-  const relayRes = assembleSpecPrompt({
+  const relayOptions = {
     inventory,
     cwd: repo,
     repoRoot: repo,
@@ -348,10 +349,21 @@ test("v0.3.4 relay 模式 4KB 轻量规范预算：保留 00-plugin 与强命中
     selection,
     transport: "stdin",
     orchestrationMode: "relay",
-  });
+  };
+  const relayRes = assembleSpecPrompt(relayOptions);
   assert.equal(relayRes.full.meta.budgetMode, "relay_slim");
   assert.equal(relayRes.full.meta.pluginDelivered, true, "relay 模式必须保留 00-plugin 角色卡");
-  assert.doesNotMatch(relayRes.full.prompt, /\[EVOLUTION MATCHES\]/, "relay 模式跳过 evolutionRows 扫描");
+  assert.match(relayRes.full.prompt, /\[EVOLUTION MATCHES\]/);
+  const pointers = relayRes.full.prompt.split("\n").filter(line => line.startsWith("|"));
+  assert.equal(pointers.length, 1);
+  assert.match(pointers[0], /^\| v0\.3\.4\.1 \| 降低延迟.*… \| \[ADR\]\(\.\/v0\.3\.4\.1\.md\) \|$/);
+  assert.ok(Buffer.byteLength(pointers[0]) + 1 <= 120);
+  for (const targetPaths of [undefined, ["src/fuzzy/helper.mjs"]]) {
+    const result = assembleSpecPrompt({ ...relayOptions, role: "review",
+      selection: { targetPaths, readPaths: ["src/core/engine.mjs"] },
+      review: { changedPaths: ["src/core/engine.mjs"] } });
+    assert.doesNotMatch(result.full.prompt, /\[EVOLUTION MATCHES\]/);
+  }
 
   const relayItems = new Map(relayRes.full.meta.items.map(it => [it.id, it]));
   assert.equal(relayItems.get("req-core")?.tier, "inline", "4KB 预算内必读强命中应全文内联");

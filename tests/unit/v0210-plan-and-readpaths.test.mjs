@@ -97,7 +97,8 @@ test("演进按指定检索列筛选，快测仅精确匹配执行和评审的�
   const matchesHeading = `[EVOLUTION MATCHES] ${evolutionIndex}`;
   assert.ok(result.prompt.split("\n").includes(matchesHeading));
   const selected = result.prompt.split("\n").filter(line => line.startsWith("|"));
-  assert.deepEqual(selected, [rows[1], rows[3], rows[4]]);
+  // Keep the named version and the two newest other matches, in index order.
+  assert.deepEqual(selected, [rows[1], rows[4], rows[5]]);
   assert.ok(Buffer.byteLength(selected.join("\n")) <= 500);
   assert.match(result.prompt, /关联快测：node scripts\/test\.mjs router\r?\n/);
   assert.doesNotMatch(assemble(cwd, { ...options, role: "advisor" }).prompt, /关联快测/);

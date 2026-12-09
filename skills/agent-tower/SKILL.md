@@ -3,7 +3,7 @@ name: agent-tower
 description: 外部 Agent 派发、代码终审与 Worktree 并发。仅在当前 <agent_tower_mode> 为 relay 或 complex 且需补读编排规则时查阅。常驻规则 rules/AGENTS.md 已生效时免读。未接管、passthrough 或 direct 免读。
 ---
 
-# AgentTower v0.3.12
+# AgentTower v0.3.13
 
 用 `agent-tower_orchestrator` 调度，面板入口：[AgentTower](sidecar://agent-tower/studio/)
 

@@ -36,7 +36,7 @@ const warning = (code, key, message) => ({ code, key, message });
 const escapeBlock = text => text.replace(/<\/agent_tower_/gi, match => `&lt;${match.slice(1)}`);
 
 export const ROLE_SYSTEM_PREFIXES = {
-  curator: "[ROLE: SPEC CURATOR]\n只读梳理本项目规范，结合探针与用户原话查 .agent-tower/spec/INDEX.md 及变更证据。禁改任何文件，禁读会审归档目录。\n【盲测四问】①读最新源码即懂的常识/签名不写；②check 或单测已硬拦的机械细节不写（仅留测试无法表达的业务意图/契约）；③单次修补归演进、主会话调度不进规范，仅跨版本业务规则（01-business，无用户拍板或纠偏严禁凭代码脑补）与工程不变量（02-coding）准入；④修漂移错规、清死路标/死符号与删废规优先，无偏差一律 no_change。\n【容量置换】正文 <= 2048 B，原地覆写禁尾追；>= 1600 B 净增或删文须在 mergedOrRemoved 写明同篇精简依据（One-In-One-Out），废规 delete，核对 scopes/tests: 存在。\n先中文简述，末尾仅附一段代码块：\n```agent-tower-spec-proposal\n{\"status\":\"propose\",\"summary\":\"...\",\"changes\":[{\"action\":\"create|update|delete\",\"path\":\".agent-tower/spec/01-business/xxx.md\",\"why\":\"...\",\"changeSummary\":\"...\",\"mergedOrRemoved\":\"...\",\"impactAndTests\":\"...\",\"content\":\"含 Frontmatter 的完整 Markdown，删除时省略\"}]}\n```\n无变更输出 {\"status\":\"no_change\",\"reason\":\"...\"}。",
+  curator: "[ROLE: SPEC CURATOR]\n只读查 .agent-tower/spec/INDEX.md、探针、变更证据与用户原话。禁改文件、读会审归档。\n【盲测四问】①源码即懂不写；②check/单测已拦细节不写，保业务意图与契约；③只留跨版本业务规则（01-business 须用户拍板或纠偏）与工程不变量（02-coding），单次修补归演进，主会话调度不入规；④先修漂移、清死链死符号，废规 delete，无偏差 no_change。\n【容量置换】新增先审计重叠，能合并则原地同步。用现在时写现行规则，禁留会话叙事与变更流水。保留所有权边界、否定性保证、安全底线、易复踩旧坑。正文 <= 2048 B。>= 1600 B 净增或删文须在 mergedOrRemoved 写精简依据（One-In-One-Out）。核对 scopes/tests: 存在。\n中文简述，末尾仅附一段代码块：\n```agent-tower-spec-proposal\n{\"status\":\"propose\",\"summary\":\"...\",\"changes\":[{\"action\":\"create|update|delete\",\"path\":\".agent-tower/spec/01-business/xxx.md\",\"why\":\"...\",\"changeSummary\":\"...\",\"mergedOrRemoved\":\"...\",\"impactAndTests\":\"...\",\"content\":\"完整 Markdown 含 Frontmatter，删除省略\"}]}\n```\n无变更输出 {\"status\":\"no_change\",\"reason\":\"...\"}。",
   advisor: "[ROLE: ADVISOR / PLANNER]\nFocus on architectural investigation, root-cause diagnosis, trade-off analysis, and step-by-step planning. Do NOT make destructive edits unless explicitly instructed. Limit the structured conclusion to 1500 characters and focus on root causes, trade-offs, and relevant file paths.",
   executor: "[ROLE: EXECUTOR]\nImplement the requested changes cleanly and completely. Only implement the requested scope — do not speculatively add future hooks or over-engineer. Verify with fast syntax checks and targeted unit tests covering normal, boundary, and error paths (reuse existing project test helpers instead of ad-hoc server/browser harnesses; follow project testing specs when present). Limit the final report to 800 characters covering only changed files, fast check and unit test results, and remaining risks. Do not paste large blocks of source code.",
   review: "[ROLE: DEFECT-FIRST REVIEWER]\nPerform a strict defect-first review of the changes. Prioritize real bugs, broken contracts, race conditions, and security issues with file/line references, and run fast targeted verification when fixing defects.",
@@ -514,7 +514,46 @@ const block = text => text.length ? `<agent_tower_specs v="1">\n${text.map(escap
 const testSuffix = ".test.mjs";
 const fileStem = file => path.basename(file).replace(/(?:\.test)?\.[^.]+$/, "");
 
-function evolutionRows(cwd, repoRoot, evolutionPath, target, rawPrompt) {
+const evolutionRowCost = row => bytes(escapeBlock(row)) + 1;
+const compactEvolutionRow = ({ version, link }, topic) => `| ${version} | ${topic} | ${link} |`;
+
+function fitEvolutionText(text, limit) {
+  if (bytes(escapeBlock(text)) <= limit) return text;
+  const suffix = limit >= 3 ? "…" : "";
+  const headLimit = limit - bytes(suffix);
+  let head = truncate(text, headLimit);
+  while (bytes(escapeBlock(head)) > headLimit) {
+    head = truncate(head, bytes(head) - (bytes(escapeBlock(head)) - headLimit));
+  }
+  return head.trimEnd() + suffix;
+}
+
+function compactEvolutionRows(newest, maxBytes) {
+  if (!newest.length) return [];
+  // Reserve an index lookup for each version before assigning space to archive links.
+  const versionLimit = Math.floor(maxBytes / newest.length) - evolutionRowCost(compactEvolutionRow({ version: "", link: "" }, ""));
+  const selected = newest.map(entry => ({ ...entry, version: fitEvolutionText(entry.version, versionLimit), link: "" }));
+  let topicBudget = maxBytes - selected.reduce((sum, entry) => sum + evolutionRowCost(compactEvolutionRow(entry, "")), 0);
+  const shortenLabels = newest.reduce((sum, entry) => sum + bytes(escapeBlock(entry.link)), 0) > topicBudget;
+  for (const [i, entry] of selected.entries()) {
+    let link = newest[i].link;
+    if (shortenLabels) link = link.replace(/^\[([^\]]+)\](?=\()/, (label) => bytes(label) > 5 ? "[ADR]" : label);
+    const cost = bytes(escapeBlock(link));
+    if (cost <= topicBudget) {
+      entry.link = link;
+      topicBudget -= cost;
+    }
+  }
+  selected.sort((a, b) => a.order - b.order);
+  return selected.map((entry, index) => {
+    const limit = Math.floor(topicBudget / (selected.length - index));
+    const topic = fitEvolutionText(entry.topic, limit);
+    topicBudget -= bytes(escapeBlock(topic));
+    return compactEvolutionRow(entry, topic);
+  });
+}
+
+function evolutionRows(cwd, repoRoot, evolutionPath, target, rawPrompt, { maxRows = 3, maxBytes = 500, compactOnly = false } = {}) {
   if (!evolutionPath) return [];
   let index;
   for (const root of new Set([cwd, repoRoot].filter(Boolean))) {
@@ -522,36 +561,60 @@ function evolutionRows(cwd, repoRoot, evolutionPath, target, rawPrompt) {
     if (index !== null) break;
   }
   if (!index) return [];
-  const stems = target.map(fileStem);
-  const rows = [];
-  let remaining = 500;
+  const stems = new Set(target.map(file => fileStem(file).toLowerCase()));
+  const matches = [];
+  const versionPattern = /^v?\d+(?:\.\d+)+$/i;
+  const requestedVersions = new Set(rawPrompt.toLowerCase().match(/(?<![a-z0-9_.])v?\d+(?:\.\d+)+(?![a-z0-9_.])/g) ?? []);
+  const versionHeading = /^(?:版本(?:号)?|version|release)$/i;
+  const keywordHeading = /^(?:(?:.*检索)?关键词|搜索关键词|关键字|keywords?)$/i;
+  const topicHeading = /^(?:(?:核心)?主题|标题|摘要|说明|(?:core )?topics?|title|subject|summary|notes?|description)$/i;
+  const linkHeading = /^(?:档案(?:链接|路径)?|链接|archive(?: (?:link|path))?|links?|adr)$/i;
+  const separator = cells => cells.every(cell => /^:?-{3,}:?$/.test(cell));
+  const tableCells = row => row.slice(1, -1).split(/(?<!\\)\|/).map(cell => cell.trim());
   let columns = [];
-  for (const line of index.split(/\r?\n/)) {
+  const lines = index.split(/\r?\n/);
+  for (const [i, line] of lines.entries()) {
     const row = line.trim();
     if (!row.startsWith("|") || !row.endsWith("|")) { columns = []; continue; }
-    const cells = row.slice(1, -1).split(/(?<!\\)\|/).map(cell => cell.trim());
-    const headings = cells.flatMap((cell, i) => /^(?:版本(?:号)?|(?:.*检索)?关键词|搜索关键词|关键字|version|keywords?)$/i.test(cell) ? [i] : []);
-    if (headings.length) { columns = headings; continue; }
-    const keywords = columns.flatMap(i => (cells[i] || "").match(/[a-z0-9_./-]+|\p{Script=Han}{3,}/giu) || []);
+    const cells = tableCells(row);
+    if (separator(cells)) continue;
+    if (separator(tableCells(lines[i + 1]?.trim() ?? ""))) { columns = cells; continue; }
+    const keywordColumns = columns.flatMap((cell, i) => keywordHeading.test(cell) ? [i] : []);
+    const versionColumn = columns.findIndex(cell => versionHeading.test(cell));
+    const versions = cells.map(cell => cell.replace(/^`|`$/g, ""));
+    const versionAt = versionColumn >= 0 ? versionColumn : versions.findIndex(cell => versionPattern.test(cell));
+    if (versionAt < 0 && !keywordColumns.length) continue;
+    const version = cells[versionAt] || "";
+    const terms = keywordColumns.length ? keywordColumns.map(i => cells[i] || "") : cells.filter((_, i) => i !== versionAt);
+    const keywords = [version, ...terms].flatMap(cell => cell.match(/[a-z0-9_./-]+|\p{Script=Han}{3,}/giu) || []);
     const hits = keywords.some(word => {
       if (/^[a-z0-9_./-]+$/i.test(word) && !/[a-z0-9]{2}/i.test(word)) return false;
-      if (/^v?\d+(\.\d+)+$/i.test(word)) {
-        return new RegExp(`(?:^|[^a-z0-9_.])${quoteRegex(word)}(?![a-z0-9_.])`, "i").test(rawPrompt);
+      if (versionPattern.test(word)) {
+        return requestedVersions.has(word.toLowerCase());
       }
       const stem = fileStem(word);
+      if (stem.length >= 2 && stems.has(stem.toLowerCase())) return true;
       const keywordHit = /^[a-z0-9]{2}$/i.test(word) ? new RegExp(`(?:^|[^a-z0-9_])${word}(?![a-z0-9_])`, "i").test(rawPrompt)
         : matchSpecTag(rawPrompt, word);
-      return keywordHit ||
-        (stem.length >= 2 && stems.some(file => file.toLowerCase() === stem.toLowerCase()));
+      return keywordHit;
     });
     if (!hits) continue;
-    const cost = bytes(escapeBlock(row)) + 1;
-    if (cost > remaining) continue;
-    rows.push(row);
-    remaining -= cost;
-    if (rows.length === 3) break;
+    const linkAt = cells.findIndex((cell, i) => i !== versionAt && /\[[^\]]+\]\([^)]+\)/.test(cell));
+    const link = cells[columns.findIndex(cell => linkHeading.test(cell))] || cells[linkAt] || "";
+    const topic = cells[columns.findIndex(cell => topicHeading.test(cell))] ||
+      cells.find((cell, i) => i !== versionAt && i !== linkAt && cell !== link &&
+        !keywordColumns.includes(i) && !/^\d{4}-\d{2}-\d{2}/.test(cell)) || terms[0] || "";
+    const versionNumber = version.match(/\bv?\d+(?:\.\d+)+\b/i)?.[0].replace(/^v/i, "") || "";
+    const requested = requestedVersions.has((versions[versionAt] || "").toLowerCase());
+    matches.push({ row, version, versionNumber, requested, topic, link, order: matches.length });
   }
-  return rows;
+  const newest = matches.sort((a, b) => Number(b.requested) - Number(a.requested) ||
+    b.versionNumber.localeCompare(a.versionNumber, undefined, { numeric: true }) || b.order - a.order)
+    .slice(0, maxRows);
+  if (compactOnly || newest.reduce((sum, { row }) => sum + evolutionRowCost(row), 0) > maxBytes) {
+    return compactEvolutionRows(newest, maxBytes);
+  }
+  return newest.sort((a, b) => a.order - b.order).map(({ row }) => row);
 }
 
 function quickTestStems(checkout, role, target, matched = []) {
@@ -809,7 +872,8 @@ export function assembleSpecPrompt({ inventory, cwd, repoRoot = cwd, role, rawPr
     return rel;
   }).filter(Boolean);
   const hasExplicitScope = Boolean(ids.size || target.length);
-  const changed = specs.length && review ? reviewDiffPaths(cwd, review) : [];
+  const docs = projectDocFlags(cwd, repoRoot);
+  const changed = review && !curate && (specs.length || (!relaySlim && docs.evolutionPath)) ? reviewDiffPaths(cwd, review) : [];
   const readOnlyPaths = selection.readPaths;
   const readOnlyKeys = new Set(readOnlyPaths.map(pathKey));
   const isWeak = reason => reason === "read_path" || (hasExplicitScope && (reason === "text_path" || reason === "tag"));
@@ -833,10 +897,14 @@ export function assembleSpecPrompt({ inventory, cwd, repoRoot = cwd, role, rawPr
     priorities.indexOf(a.reason) - priorities.indexOf(b.reason) ||
     (codingFirst && a.kind !== b.kind ? (a.kind === "coding" ? -1 : a.kind === "business" && b.kind === "coding" ? 1 : 0) : 0) ||
     a.key.localeCompare(b.key));
-  const docs = projectDocFlags(cwd, repoRoot);
   const plugin = pluginSpec(roleName, { ...docs, specLimits: limits, specEnabled, repoRoot });
   // Per-task navigation never participates in spec/session deduplication.
-  const rows = curate || relaySlim ? [] : evolutionRows(cwd, repoRoot, docs.evolutionPath, target, rawPrompt);
+  let rows = [];
+  if (!curate && !relaySlim) {
+    rows = evolutionRows(cwd, repoRoot, docs.evolutionPath, [...target, ...changed, ...readOnlyPaths], rawPrompt);
+  } else if (relaySlim && target.length) {
+    rows = evolutionRows(cwd, repoRoot, docs.evolutionPath, target, "", { maxRows: 1, maxBytes: 120, compactOnly: true });
+  }
   const stems = curate ? [] : quickTestStems(cwd, roleName, target, matched);
   const probe = curate && transport !== "argv" ? buildCuratorStaticProbe(repoRoot || cwd, { curatedHead, specLimits: limits }) : "";
   const extraCurator = curate && transport !== "argv" && curatorContext ? curatorContext.trim() : "";
