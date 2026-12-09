@@ -8,7 +8,7 @@ import { STATUS_LABELS, actionableSpecProposal, currentSpecCuration, getEffectiv
 import { scheduleRender } from './render.js';
 import { armOrConfirm, copyPlainText, relayToHostConversation, rpcCall, showToast } from './net.js';
 import { agentPastelColor, groupThreadWorkOrders, shortMemberName, threadCancelCapability } from './normalize.js';
-import { cancelButtonLabel, engClass, formatEffortDisplay, formatModelDisplay, formatProviderBadge, formatThreadElapsed, renderRunTimingsBarHtml, renderRuntimeRequestCard, renderSpecBadgeHtml, renderThreadHealthBadgeHtml, renderThreadModeBadgesHtml, resolveInjectedSpecs } from './widgets.js';
+import { cancelButtonLabel, engClass, formatEffortDisplay, formatModelDisplay, formatProviderBadge, formatThreadElapsed, renderCheckpointCardHtml, renderLivePulseStripHtml, renderRunTimingsBarHtml, renderRuntimeRequestCard, renderSpecBadgeHtml, renderThreadHealthBadgeHtml, renderThreadModeBadgesHtml, resolveInjectedSpecs } from './widgets.js';
 import { syncComposerSelects } from './options.js';
 import { closeMemberDrawer, hasAnyActiveRun, hydrateThreadDetails, resetForConversation, UNBOUND_CONVERSATION_HINT } from './stream.js';
 
@@ -759,6 +759,10 @@ export function renderMemberDrawer() {
   }
 
   const blocks = [];
+  const livePulseHtml = renderLivePulseStripHtml(t);
+  if (livePulseHtml) blocks.push({ key: 'live-pulse', html: livePulseHtml });
+  const checkpointHtml = renderCheckpointCardHtml(t.currentRun);
+  if (checkpointHtml) blocks.push({ key: `checkpoint:${t.currentRun?.id || 'current'}`, html: checkpointHtml });
   const reqs = Array.from(state.pendingRequests.values()).filter((r) => r.threadId === t.id && r.status === 'pending');
   for (const req of reqs) blocks.push({ key: `req:${req.id}`, html: renderRuntimeRequestCard(req) });
   if (historyOrders.length) blocks.push({ key: 'history-orders', html: renderHistoryOrdersHtml(t, historyOrders, mName, currentOrder?.startedAt || Infinity) });
@@ -800,9 +804,27 @@ export function renderMemberDrawer() {
 }
 
 export function startLiveStopwatchTicker() {
+  let nextPulseAt = 0;
+  let loadingPulse = false;
   setInterval(() => {
     if (!hasAnyActiveRun()) return;
     const now = Date.now();
+    const thread = state.threadsMap.get(state.detailDrawerThreadId);
+    if (state.connMode === 'sse' && !document.hidden && thread?.activeRunId && !thread.isNativeHost &&
+        isStatusActive(thread.status) && !loadingPulse && now >= nextPulseAt) {
+      const { id, activeRunId, livePulse } = thread;
+      const epoch = state.conversationEpoch;
+      loadingPulse = true;
+      nextPulseAt = now + 2000;
+      void rpcCall('getTaskStatus', { threadId: id, includeReport: false }).then(res => {
+        const current = state.threadsMap.get(id);
+        if (res?.pulse && epoch === state.conversationEpoch && state.detailDrawerThreadId === id &&
+            current?.activeRunId === activeRunId && current.livePulse === livePulse && isStatusActive(current.status)) {
+          current.livePulse = res.pulse;
+          renderMemberDrawer();
+        }
+      }).catch(() => {}).finally(() => { loadingPulse = false; });
+    }
     refreshLiveElapsedLabels(document);
     document.querySelectorAll('[data-live-rs-start]').forEach((el) => {
       const start = Number(el.getAttribute('data-live-rs-start'));

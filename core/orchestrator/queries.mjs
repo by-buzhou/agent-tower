@@ -32,6 +32,32 @@ import {
 const SETTLED_BOARD_STATUSES = new Set(['completed', 'failed', 'interrupted']);
 const boardRunKey = (run) => `${run.id}:${run.updatedAt}:${run.status}`;
 const BOARD_SIG_FULL_TEXT_TAIL = 8;
+const MCP_RECENT_RUNS = 5;
+const MCP_QUEUE_PREVIEW_CHARS = 160;
+
+/** MCP thread_read: newest few run summaries without prompt / assistantText / reasoningText / meta blobs. */
+function slimMcpRecentRuns(runs = []) {
+  return runs.slice(-MCP_RECENT_RUNS).map(run => ({
+    id: run.id, status: run.status, inputIntent: run.inputIntent || "", createdAt: run.createdAt ?? null,
+    startedAt: run.startedAt ?? null, completedAt: run.completedAt ?? null,
+    durationMs: run.durationMs || (run.completedAt && run.startedAt ? Math.max(0, run.completedAt - run.startedAt) : null),
+    stopReason: run.stopReason || "",
+  }));
+}
+
+function slimMcpCurrentRun(run) {
+  if (!run || typeof run !== "object") return run;
+  const { prompt, timings, ...rest } = run;
+  return { ...rest, promptChars: String(prompt || "").length };
+}
+
+function slimMcpQueue(queue = []) {
+  return (Array.isArray(queue) ? queue : []).map(entry => {
+    const text = String(entry?.text ?? entry?.message ?? "");
+    return { id: entry?.id, queuePosition: entry?.queuePosition ?? null, createdAt: entry?.createdAt ?? null,
+      preview: text.length > MCP_QUEUE_PREVIEW_CHARS ? text.slice(0, MCP_QUEUE_PREVIEW_CHARS) + "…" : text, chars: text.length };
+  });
+}
 
 /** Cheap board watermark: per-message shape for every post, full text for the newest tail, plus every edge counter. */
 function computeBoardSig(boardMessages = [], collaborationEdges = [], rootConvId = "") {
@@ -51,10 +77,25 @@ export function createQueriesModule(ctx) {
   const settledRunBoardCache = new Map();
   ctx.db.summarizeThreadRunRollups ??= summarizeThreadRunRollups;
 
+  function threadLivePulse(thread, currentRun) {
+    if (thread.archived || thread.isNativeHost || thread.meta?.isNativeHost || !thread.activeRunId) return null;
+    const run = currentRun?.id === thread.activeRunId
+      ? { ...currentRun, threadId: thread.id }
+      : ctx.db.getRun(thread.activeRunId);
+    const pulse = ctx.dispatch.runPulse(run);
+    if (!pulse) return null;
+    const { phase, idleSeconds, transportIdleSeconds, elapsedSeconds, watchdogState, budgetWarned, ceilingWarned,
+      budgetExtendedCount, autoStopInSeconds, stopRule, waitingOn, supportsNativeSteer, atHardCeiling } = pulse;
+    return { phase, idleSeconds, transportIdleSeconds: transportIdleSeconds ?? null, elapsedSeconds, watchdogState,
+      budgetWarned, ceilingWarned, budgetExtendedCount, autoStopInSeconds, stopRule, waitingOn, supportsNativeSteer, atHardCeiling };
+  }
+
   function withThreadRunRollup(thread, rollup) {
+    const currentRun = rollup?.currentRun || null;
     return {
       ...thread,
-      currentRun: rollup?.currentRun || null,
+      currentRun,
+      livePulse: threadLivePulse(thread, currentRun),
       orderCount: rollup?.orderCount || 0,
       cumulativeUsage: rollup?.cumulativeUsage || thread.usage,
       usageReported: Boolean(rollup?.currentRun
@@ -873,6 +914,20 @@ export function createQueriesModule(ctx) {
     const recentRuns = ctx.db.listRuns({ threadId: thread.id, limit: 50, tail: true })
       .map(run => ({ ...run, timings: run.meta?.timings || null, preparationStage: run.meta?.preparationStage || null }));
 
+    if (params._agentTowerSurface === "mcp") {
+      // MCP callers need a compact snapshot; Studio keeps the full run records (prompts, timings, meta) for its drawers.
+      const queue = slimMcpQueue(thread.queue);
+      return {
+        thread: { ...thread, queue: undefined, queueCount: queue.length, currentRun: slimMcpCurrentRun(thread.currentRun) },
+        activeMode: ctx.scopePolicy.getActiveModeSummary({ threadId: thread.id }),
+        items,
+        queue,
+        pendingRequests,
+        recentRuns: slimMcpRecentRuns(recentRuns),
+        workState: computeWorkState(thread),
+      };
+    }
+
     return {
       thread,
       activeMode: ctx.scopePolicy.getActiveModeSummary({ threadId: thread.id }),
@@ -1009,6 +1064,7 @@ export function createQueriesModule(ctx) {
         usageReported: Boolean(t.usageReported),
         cumulativeUsage: t.cumulativeUsage || t.usage,
         currentRun: t.currentRun || null,
+        livePulse: t.livePulse ?? null,
         orderCount: t.orderCount || 0,
         startedAt: t.startedAt || 0,
         completedAt: t.completedAt || null,
@@ -1028,5 +1084,6 @@ export function createQueriesModule(ctx) {
     listThreads,
     readThread,
     resolveRepoRootCached,
+    threadLivePulse,
   };
 }

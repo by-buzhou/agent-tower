@@ -649,6 +649,15 @@ export function openOrchestratorDb(dbPath) {
   `);
 
   const stmtGetTurnItem = db.prepare(`SELECT * FROM turn_items WHERE id = ?`);
+  // Streaming deltas only need to know the row exists (and its owners); avoid a full-row read per chunk.
+  const stmtGetTurnItemHead = db.prepare(`SELECT id, thread_id, run_id, type FROM turn_items WHERE id = ?`);
+  // Restart / cross-process pulse fallback: newest item of one run via idx_turn_items_run.
+  const stmtRunLatestActivity = db.prepare(`
+    SELECT type, status, title, length(text) AS text_chars,
+      (SELECT MAX(updated_at) FROM turn_items WHERE run_id = ?) AS updated_at,
+      (SELECT COUNT(*) FROM turn_items WHERE run_id = ?) AS item_count
+    FROM turn_items WHERE run_id = ? ORDER BY ordinal DESC LIMIT 1
+  `);
   const stmtNextItemOrdinal = db.prepare(`SELECT COALESCE(MAX(ordinal), 0) + 1 AS next_ord FROM turn_items WHERE thread_id = ?`);
   const stmtUpsertTurnItem = db.prepare(`
     INSERT INTO turn_items (
@@ -1293,7 +1302,7 @@ export function openOrchestratorDb(dbPath) {
     for (let i = 0; i < threadIds.length; i += batchSize) {
       const batch = threadIds.slice(i, i + batchSize);
       const rows = db.prepare(`
-        SELECT id, thread_id, status, input_intent, prompt, native_session_id, usage_json, meta_json,
+        SELECT id, thread_id, provider, status, input_intent, prompt, native_session_id, usage_json, meta_json,
           started_at, completed_at, created_at
         FROM runs WHERE thread_id IN (${batch.map(() => "?").join(", ")})
           AND status NOT IN ('queued', 'cancelled')
@@ -1315,6 +1324,8 @@ export function openOrchestratorDb(dbPath) {
       const currentRun = {
         id: current.id,
         status: current.status,
+        provider: current.provider,
+        ...(meta.checkpoint ? { checkpoint: meta.checkpoint } : {}),
         inputIntent: current.input_intent || meta.inputIntent || "",
         prompt: current.prompt || "",
         title: meta.title || "",
@@ -1504,7 +1515,7 @@ export function openOrchestratorDb(dbPath) {
   } = {}) {
     if (!itemId) return null;
     const id = String(itemId);
-    const existing = stmtGetTurnItem.get(id);
+    const existing = stmtGetTurnItemHead.get(id);
     const now = Date.now();
 
     if (!existing) {
@@ -1535,7 +1546,15 @@ export function openOrchestratorDb(dbPath) {
       now,
       id
     );
-    return rowToTurnItem(stmtGetTurnItem.get(id));
+    return { id, threadId: existing.thread_id, runId: existing.run_id, type: existing.type, updatedAt: now };
+  }
+
+  function getRunLatestActivity(runId) {
+    if (!runId) return null;
+    const key = String(runId);
+    const row = stmtRunLatestActivity.get(key, key, key);
+    return row ? { type: row.type, status: row.status, title: row.title || '', updatedAt: Number(row.updated_at) || 0,
+      textChars: Number(row.text_chars) || 0, itemCount: Number(row.item_count) || 0 } : null;
   }
 
   function listTurnItems({
@@ -2432,6 +2451,7 @@ export function openOrchestratorDb(dbPath) {
     reorderQueuedRuns,
     upsertTurnItem,
     appendTurnItemDelta,
+    getRunLatestActivity,
     listTurnItems,
     getLocalContinuation,
     getTurnItem,

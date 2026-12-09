@@ -4,6 +4,7 @@ import { nativePath, ensureMainRoot } from "../storage-paths.mjs";
 import { isInheritedEffort, normalizeEffortForTarget, normalizePermissionModeForProvider } from "../catalog.mjs";
 import * as crypto from "node:crypto";
 import {
+  createHeartbeatEmitter,
   settleTurnWithClose,
   flattenAcpOptions,
   normalizeTokenLimit,
@@ -427,6 +428,7 @@ export function runGenericAcpTurn({
   asyncTeardown = true,
   inheritHostMcp = false,
   mcpServers = providerConfig.mcpServers,
+  heartbeatIntervalMs = 5000,
   onEvent,
   onPermissionRequest,
   onQuestionRequest,
@@ -482,10 +484,14 @@ export function runGenericAcpTurn({
     emit({ type: "effective_model", effectiveModel });
   }
 
+  const emitHeartbeat = createHeartbeatEmitter(emit, heartbeatIntervalMs);
   let promptSent = false;
   const handlers = {
     onNotification(method, params) {
-      if (settled || (params?.sessionId && params.sessionId !== boundSessionId)) return;
+      if (settled) return;
+      const foreignSession = params?.sessionId && params.sessionId !== boundSessionId;
+      emitHeartbeat(params?.update?.sessionUpdate || method, foreignSession);
+      if (foreignSession) return;
       const u = method === "session/update" ? params?.update : params;
       if ((method === "config_option_update" || u?.sessionUpdate === "config_option_update") && Array.isArray(u?.configOptions)) {
         configOptions = flattenAcpConfigOptions(u.configOptions);

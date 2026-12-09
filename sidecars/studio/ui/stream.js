@@ -585,6 +585,10 @@ export function reconcileThreadDigest(threadDigest) {
     if (digest.usage && typeof digest.usage === 'object') thread.usage = { ...thread.usage, ...digest.usage };
     if (digest.usageReported !== undefined) thread.usageReported = Boolean(digest.usageReported);
     if (digest.cumulativeUsage && typeof digest.cumulativeUsage === 'object') thread.cumulativeUsage = { ...digest.cumulativeUsage };
+    if (Object.hasOwn(digest, 'livePulse')) {
+      thread.livePulse = isStatusActive(thread.status) && digest.livePulse && typeof digest.livePulse === 'object' ? digest.livePulse : null;
+    }
+    if (!isStatusActive(thread.status)) thread.livePulse = null;
     if (Object.hasOwn(digest, 'currentRun')) {
       thread.currentRun = normalizeThread({ id, currentRun: digest.currentRun }, thread).currentRun;
     }
@@ -987,6 +991,10 @@ function applySingleEvent(evt) {
       if (req.threadId && state.threadsMap.has(req.threadId)) {
         const t = state.threadsMap.get(req.threadId);
         if (req.status === 'pending') t.status = req.kind === 'question' ? 'waiting_input' : 'pending_approval';
+        if (data.thread?.livePulse) {
+          t.status = normalizeStatus(data.thread.status);
+          t.livePulse = data.thread.livePulse;
+        }
       }
     }
     return;
@@ -1000,6 +1008,10 @@ function applySingleEvent(evt) {
     if (tid && state.threadsMap.has(tid)) {
       const t = state.threadsMap.get(tid);
       if (t.status === 'pending_approval' || t.status === 'waiting_input') t.status = 'running';
+      if (data.thread?.livePulse) {
+        t.status = normalizeStatus(data.thread.status);
+        t.livePulse = data.thread.livePulse;
+      }
     }
     return;
   }
@@ -1312,9 +1324,12 @@ function applySingleEvent(evt) {
       thread.currentRun.status = normalizeStatus(thread.status);
       thread.currentRun.timings = data.run?.meta?.timings || thread.currentRun.timings;
       thread.currentRun.preparationStage = null;
+      thread.currentRun.checkpoint = data.run?.checkpoint || data.run?.meta?.checkpoint || thread.currentRun.checkpoint || null;
       thread.currentRun.completedAt = thread.completedAt || Date.now();
       thread.currentRun.usage = { ...thread.usage };
       thread.currentRun.usageReported = Boolean(thread.usageReported);
+    } else if (!movedOn && data.run?.meta?.checkpoint) {
+      thread.currentRun = normalizeThread({ id: threadId, currentRun: data.run }, thread).currentRun;
     }
     if (data.assistantText && !thread.items.some((i) => i.type === 'assistant_message' && i.runId === finishedRunId && String(i.text || '').trim())) {
       thread.items.push(
@@ -1338,6 +1353,7 @@ function applySingleEvent(evt) {
       else thread.items.push(norm);
     }
   }
+  if (!isStatusActive(thread.status)) thread.livePulse = null;
   if (state.connMode === 'sse' && !thread.isNativeHost && !thread.isSwarmMember && (isRunStart || isRunFinish)) {
     refreshSwarmBoardFromEvents(true);
   }

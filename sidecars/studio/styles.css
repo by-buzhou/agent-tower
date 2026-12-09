@@ -3509,6 +3509,89 @@ button.branch-tag:hover { color: var(--sw-primary); }
   font-size: var(--text-xs);
   font-weight: 600;
 }
+.md-live-pulse-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 10px;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid color-mix(in srgb, var(--sw-primary) 28%, var(--sw-line));
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--sw-primary) 7%, var(--sw-card));
+  color: var(--sw-fg-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.md-live-pulse-strip.is-warning {
+  border-color: color-mix(in srgb, var(--sw-warning) 48%, var(--sw-line));
+  background: color-mix(in srgb, var(--sw-warning) 10%, var(--sw-card));
+}
+.md-live-pulse-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.md-live-pulse-state {
+  flex: 1 1 150px;
+  color: var(--sw-fg);
+}
+.md-live-pulse-stop {
+  color: var(--sw-warning);
+  font-weight: 600;
+}
+.md-live-pulse-stop.is-paused {
+  color: var(--sw-fg-muted);
+  font-weight: 500;
+}
+.md-checkpoint-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--sw-line);
+  border-radius: var(--r-md);
+  background: var(--sw-card);
+  color: var(--sw-fg);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+.md-checkpoint-card.has-side-effects {
+  border-color: color-mix(in srgb, var(--sw-warning) 52%, var(--sw-line));
+}
+.md-checkpoint-title {
+  font-weight: 650;
+}
+.md-checkpoint-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.md-checkpoint-row > strong {
+  flex: none;
+  color: var(--sw-fg-muted);
+  font-weight: 600;
+}
+.md-checkpoint-row > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.md-checkpoint-tools {
+  flex: 1 1 180px;
+  min-width: 0;
+  margin: 0;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+.md-checkpoint-warning {
+  padding: 5px 7px;
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--sw-warning) 16%, transparent);
+  color: var(--sw-warning);
+  font-weight: 600;
+}
 .md-timings-bar {
   display: flex;
   flex-wrap: wrap;
@@ -4126,9 +4209,12 @@ code, pre, kbd, samp, .mono, .post-meta-ts, .ts, .member-ts-meta {
 }
 .watchdog-inc-actions {
   display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .health-mini-badge {

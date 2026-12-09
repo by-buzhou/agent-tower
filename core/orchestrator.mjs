@@ -136,6 +136,9 @@ export function createOrchestrator({
     log("Shutting down orchestrator active engines, native watchers, and SQLite WAL...");
     ctx.hostSync.stopNativeWatchers();
     await ctx.engineManager.shutdownAll().catch(() => {});
+    // A closed driver may still have a watchdog failure waiting to be written to SQLite.
+    const terminating = [...ctx.activeRuns.values()].filter(entry => entry.watchdogTermination);
+    await Promise.allSettled(terminating.map(entry => entry.settledPromise));
     ctx.flags.dbClosed = true;
     ctx.db.close();
   }

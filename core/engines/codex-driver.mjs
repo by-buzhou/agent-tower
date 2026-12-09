@@ -9,9 +9,11 @@ import * as readline from "node:readline";
 import { isInheritedEffort, isInheritedModel, normalizeEffortForTarget, normalizePermissionModeForProvider } from "../catalog.mjs";
 import {
   spawnNoWindow,
+  captureNoWindow,
   buildCleanChildEnv,
   classifyErrorCategory,
   binaryFingerprint,
+  createHeartbeatEmitter,
   settleTurnWithClose,
   startRpcProcess,
   forceKillProcessTree,
@@ -21,6 +23,12 @@ import {
   safeEngineError,
   isMissingSessionError,
 } from "./proc-utils.mjs";
+
+const HEARTBEAT_INTERVAL_MS = 5000;
+const compactionEvent = /(?:^|[/._-])(?:context[/._-]?)?compact(?:ion|ed|(?=[/._-]))/i;
+const subagentEvent = /(?:^|[/._-])(?:collabAgentToolCall|sub[/._-]?agent)/i;
+const backgroundStarted = /(?:start|started|begin|began)$/i;
+const backgroundFinished = /(?:end|ended|completed|finished|failed|cancelled|canceled|compacted)$/i;
 
 // Match TOML paths without splitting on dots or comments inside quoted keys.
 const tomlKey = /"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+/g;
@@ -264,6 +272,7 @@ export function runCodexTurn({
   asyncTeardown = true,
   inheritHostMcp = false,
   warmPool,
+  heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
   onEvent,
   onPermissionRequest,
   onQuestionRequest,
@@ -288,6 +297,8 @@ export function runCodexTurn({
   let cancelRequested = false;
   let activeThreadId = nativeSessionId || "";
   let activeTurnId = "";
+  // Undefined before turn/start, an ordered queue during the RPC, null after its reply.
+  let turnStartNotifications;
   let assistantText = "";
   let reasoningText = "";
   let usage = {
@@ -303,6 +314,8 @@ export function runCodexTurn({
   const streamedMessageItemIds = new Set();
   const streamedReasoningItemIds = new Set();
   const commandOutputs = new Map();
+  const backgroundWork = new Set();
+  const subagentTools = new Map();
   const pendingPermissions = new Map();
   const pendingQuestions = new Map();
 
@@ -327,26 +340,74 @@ export function runCodexTurn({
     } catch {}
   };
 
+  const emitHeartbeat = createHeartbeatEmitter(emit, heartbeatIntervalMs);
+
+  function updateBackgroundWork(key, started) {
+    if (started) backgroundWork.add(key);
+    else backgroundWork.delete(key);
+    emit({ type: "background_work", activeCount: backgroundWork.size });
+  }
+
+  function belongsToActiveThread(params) {
+    const eventThreadId = params?.threadId ?? params?.thread?.id;
+    return !eventThreadId || !activeThreadId || eventThreadId === activeThreadId;
+  }
+
+  function belongsToActiveTurn(params) {
+    const turnId = params?.turnId ?? params?.turn?.id;
+    return belongsToActiveThread(params) && (!turnId || turnId === activeTurnId || (!activeTurnId && turnStartNotifications === null));
+  }
+
+  function trackBackgroundItem(params, started) {
+    const item = params?.item;
+    if (compactionEvent.test(item?.type)) {
+      // Both item and standalone notifications can describe the same compaction.
+      updateBackgroundWork("compaction", started);
+    } else if (subagentEvent.test(item?.type)) {
+      const id = item.id;
+      if (!id) return false;
+      const previous = subagentTools.get(id);
+      const toolName = item.tool || previous?.toolName || "subagent";
+      let status = "completed";
+      if (started) status = "in_progress";
+      else if (/^(failed|error|declined|rejected)$/i.test(item.status)) status = "failed";
+      else if (/^(cancelled|canceled|interrupted)$/i.test(item.status)) status = "cancelled";
+      const event = { type: "tool_call", id, toolCallId: id, toolName, name: toolName, kind: "other", status };
+      if (started) subagentTools.set(id, event);
+      else subagentTools.delete(id);
+      emit(event);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
   const { sandbox, approvalPolicy, approvalsReviewer } = resolveCodexSandboxAndApproval(permissionMode, interactionMode);
   const autoApprove = sandbox === "danger-full-access";
   const reviewerOverride = approvalsReviewer ? { approvalsReviewer } : {};
 
-  rpc.setHandlers({
+  const handlers = {
     onNotification(method, params) {
-      // Strictly ignore account/* notifications to guarantee zero PII/email handling
+      if (settled) return;
+      // Account notification payloads can contain PII.
       if (!method || method.startsWith("account/")) return;
+      if (turnStartNotifications && belongsToActiveThread(params)) {
+        turnStartNotifications.push([method, params]);
+        return;
+      }
+      const activeTurn = belongsToActiveTurn(params);
+      emitHeartbeat(method, !activeTurn);
+      if (!activeTurn) return;
 
       switch (method) {
         case "thread/name/updated": {
-          if (params?.name) {
-            emit({ type: "title_updated", title: params.name });
-          }
+          const title = params?.threadName ?? params?.name;
+          if (title) emit({ type: "title_updated", title });
           break;
         }
         case "turn/started": {
-          if (params?.turn?.id) {
-            activeTurnId = params.turn.id;
-          }
+          const turnId = params?.turnId ?? params?.turn?.id;
+          if (!activeTurnId && turnId) activeTurnId = turnId;
           break;
         }
         case "item/reasoning/summaryTextDelta":
@@ -427,14 +488,15 @@ export function runCodexTurn({
           break;
         }
         case "item/started": {
-          const item = params?.item;
-          const toolEvt = mapCodexThreadItemToToolEvent(item, "in_progress");
+          if (trackBackgroundItem(params, true)) break;
+          const toolEvt = mapCodexThreadItemToToolEvent(params?.item, "in_progress");
           if (toolEvt) emit(toolEvt);
           break;
         }
         case "item/completed": {
           const item = params?.item;
           if (!item) break;
+          if (trackBackgroundItem(params, false)) break;
 
           if (item.type === "reasoning" && !streamedReasoningItemIds.has(item.id)) {
             const summaryStr = Array.isArray(item.summary) ? item.summary.join("\n") : "";
@@ -506,8 +568,17 @@ export function runCodexTurn({
           resolveTurnCompleted(params?.turn || { status: "completed" });
           break;
         }
-        default:
+        default: {
+          const started = backgroundStarted.test(method);
+          if (!started && !backgroundFinished.test(method)) break;
+          if (compactionEvent.test(method)) {
+            updateBackgroundWork("compaction", started);
+          } else if (subagentEvent.test(method)) {
+            const id = params?.itemId ?? params?.toolCallId ?? params?.agentId ?? params?.id;
+            updateBackgroundWork("subagent:" + (id ?? ""), started);
+          }
           break;
+        }
       }
     },
     async onServerRequest(method, params, rpcId) {
@@ -600,7 +671,8 @@ export function runCodexTurn({
 
       return undefined;
     },
-  });
+  };
+  rpc.setHandlers(handlers);
 
   proc.stdout.once("end", () => rejectTurnCompleted(new Error("Codex app-server stdout closed before turn completed")));
   proc.once("exit", (code, signal) => {
@@ -690,6 +762,7 @@ export function runCodexTurn({
           ? `[PLAN MODE: Analyze thoroughly in read-only mode and present a structured implementation plan without modifying files.]\n\n${turnPrompt}`
           : turnPrompt;
 
+      turnStartNotifications = [];
       const turnStartRes = await rpc.request("turn/start", {
         threadId: activeThreadId,
         ...modelOverride,
@@ -701,6 +774,9 @@ export function runCodexTurn({
       if (turnStartRes?.turn?.id) {
         activeTurnId = turnStartRes.turn.id;
       }
+      const earlyNotifications = turnStartNotifications;
+      turnStartNotifications = null;
+      for (const [method, params] of earlyNotifications) handlers.onNotification(method, params);
 
       const finalTurn = await turnCompletedPromise;
       settled = true;
@@ -783,6 +859,14 @@ export function runCodexTurn({
         error: errMsg,
         ...(activeWriter ? { code: "CODEX_ACTIVE_WRITER" } : {}),
       };
+    } finally {
+      turnStartNotifications = null;
+      for (const event of subagentTools.values()) emit({ ...event, status: "cancelled" });
+      subagentTools.clear();
+      if (backgroundWork.size) {
+        backgroundWork.clear();
+        emit({ type: "background_work", activeCount: 0 });
+      }
     }
   })().then(value => ({ ...value, ...(ephemeral ? { nativeSessionId: undefined } : {}), ...timing() }));
   const { result, closed } = settleTurnWithClose(rawResult, async () => {
@@ -880,6 +964,7 @@ export function runCodexReview({
   ephemeral = true,
   asyncTeardown = true,
   inheritHostMcp = false,
+  heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
   onEvent,
   resolveBinary = resolveCodexBinary,
 } = {}) {
@@ -958,6 +1043,7 @@ export function runCodexReview({
       });
     } catch {}
   };
+  const emitHeartbeat = createHeartbeatEmitter(emit, heartbeatIntervalMs);
 
   proc.stderr?.on("data", (chunk) => {
     stderrTail = (stderrTail + chunk.toString("utf-8")).slice(-2000);
@@ -975,6 +1061,8 @@ export function runCodexReview({
         } catch {
           continue;
         }
+        emitHeartbeat(evt?.type);
+        if (!evt || typeof evt !== "object") continue;
 
         if (evt.type === "thread.started" && evt.thread_id) {
           emit({ type: "session_bound", nativeSessionId: evt.thread_id, sessionId: evt.thread_id, resumed: false });
@@ -1076,10 +1164,14 @@ export function runCodexReview({
 
   return {
     async cancel() {
+      if (settled) return;
       cancelRequested = true;
-      if (!settled) {
-        await forceKillProcessTree(proc, { processGroup });
-      }
+      await gracefulCancelWithEscalation(proc, () => {
+        if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+        if (processGroup) process.kill(-proc.pid, "SIGINT");
+        // Node's SIGINT on Windows kills immediately. Try closing the tree before the forced fallback.
+        else return captureNoWindow("taskkill.exe", ["/PID", String(proc.pid), "/T"], { timeoutMs: 1000 });
+      }, () => settled, 2000, () => forceKillProcessTree(proc, { processGroup }));
     },
     async forceKill() {
       cancelRequested = true;

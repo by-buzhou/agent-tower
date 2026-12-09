@@ -4,6 +4,7 @@ import { nativePath, ensureMainRoot } from "../storage-paths.mjs";
 import * as crypto from "node:crypto";
 import { isInheritedEffort, isInheritedModel, normalizeEffortForTarget, normalizePermissionModeForProvider } from "../catalog.mjs";
 import {
+  createHeartbeatEmitter,
   binaryFingerprint,
   settleTurnWithClose,
   flattenAcpOptions,
@@ -43,6 +44,7 @@ export function runKimiTurn({
   inheritHostMcp = false,
   mcpServers,
   warmPool,
+  heartbeatIntervalMs = 5000,
   onEvent,
   onPermissionRequest,
   onQuestionRequest,
@@ -99,12 +101,16 @@ export function runKimiTurn({
     }
   };
 
+  const emitHeartbeat = createHeartbeatEmitter(emit, heartbeatIntervalMs);
   const kimiMode = resolveKimiAcpMode(permissionMode, interactionMode);
   const autoApproveAll = kimiMode === "yolo";
 
   rpc.setHandlers({
     onNotification(method, params) {
-      if (settled || (params?.sessionId && params.sessionId !== boundSessionId)) return;
+      if (settled) return;
+      const foreignSession = params?.sessionId && params.sessionId !== boundSessionId;
+      emitHeartbeat(params?.update?.sessionUpdate || method, foreignSession);
+      if (foreignSession) return;
       const update = method === "session/update" ? params?.update : params;
       if ((method === "config_option_update" || update?.sessionUpdate === "config_option_update") &&
           (!params?.sessionId || !boundSessionId || params.sessionId === boundSessionId) && Array.isArray(update?.configOptions)) {

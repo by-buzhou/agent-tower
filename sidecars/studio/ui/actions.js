@@ -8,7 +8,7 @@ import { armOrConfirm, describeRpcError, rpcCall, showToast } from './net.js';
 import { applySessionAndUpdatePayload, isSystemUpdateTransitionState, normalizeSystemUpdate, threadCancelCapability } from './normalize.js';
 import { clearInterruptTracker } from './stream.js';
 
-export async function handleTwoStageCancel(threadId) {
+export async function handleTwoStageCancel(threadId, incidentRunId) {
   if (!threadId) return;
   const thread = state.threadsMap.get(threadId);
   if (!thread) return;
@@ -27,7 +27,7 @@ export async function handleTwoStageCancel(threadId) {
   state.cancelInFlight.add(threadId);
   scheduleRender();
   try {
-    const res = await rpcCall('cancelTask', { threadId, force, expectedRunId, runId: expectedRunId });
+    const res = await rpcCall('cancelTask', { threadId, force, expectedRunId, runId: expectedRunId, ...(incidentRunId ? { incidentRunId } : {}) });
     const latest = state.threadsMap.get(threadId);
     if (res?.cancelState === 'host_only' || (res?.unsupported && !res?.cancelled)) {
       clearInterruptTracker(threadId);

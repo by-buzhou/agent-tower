@@ -778,6 +778,114 @@ export function createDispatchModule(ctx) {
     return completed.filter(hasReport).at(-1) || completed.at(-1) || runs.at(-1);
   }
 
+  // ---- External run pulse: in-memory vital signs (activeRuns + watchdog), DB tail only after a restart ----
+  const PULSE_ACTIVE_STATUSES = new Set(["starting", "running", "waiting_approval", "waiting_input"]);
+  const waitingPhase = value => value === "waiting_approval" || value === "waiting_input";
+  const secondsSince = (at, nowMs) => at ? Math.max(0, Math.round((nowMs - at) / 1000)) : null;
+  const ITEM_PHASES = { reasoning: "reasoning", assistant_message: "reporting", tool_call: "tool", command_execution: "tool", file_change: "tool" };
+  function pulseWaitingOn(phase, tool, wd) {
+    if (phase === "waiting_approval") return "等待用户审批";
+    if (phase === "waiting_input") return "等待用户回答";
+    if (phase === "retry_backoff") return "等待重试";
+    if (phase === "background") return wd?.waitingOnWakeup ? "等待定时唤醒" : "等待后台任务";
+    return phase === "tool" ? (tool ? "工具执行: " + tool : "等待工具返回") : null;
+  }
+
+  function supportsNativeSteer(run, entry) {
+    return Boolean(run && PULSE_ACTIVE_STATUSES.has(run.status) && ["codex", "claude-code"].includes(run.provider) &&
+      typeof entry?.handle?.steer === "function" && !entry.handle.passiveHost && !entry.nativeReview &&
+      !entry.retryPending && !entry.steeringRestartPending && !entry.cancelRequested && !entry.watchdogFailure);
+  }
+
+  /** Unified `pulse` for one external run; null once the run is no longer active. */
+  function runPulse(run) {
+    if (!run || !PULSE_ACTIVE_STATUSES.has(run.status)) return null;
+    const nowMs = Date.now();
+    const entry = ctx.activeRuns.get(run.id);
+    if (entry) {
+      const wd = ctx.watchdog.inspect(run.id);
+      const inFlight = wd?.inFlightTools?.length || 0;
+      const background = (Number(wd?.backgroundWorkCount) || 0) + (wd?.waitingOnWakeup ? 1 : 0);
+      let phase = entry.phase || "starting";
+      if (waitingPhase(run.status) || waitingPhase(wd?.phase)) phase = waitingPhase(wd?.phase) ? wd.phase : run.status;
+      else if (entry.retryPending) phase = "retry_backoff";
+      else if (inFlight) phase = "tool";
+      else if (background) phase = "background";
+      else if (phase === "tool" || phase === "background") phase = "reasoning";
+      const lastActivityAt = wd?.lastEventAt ?? entry.lastEventAt ?? entry.startedAt;
+      const lastTransportAt = Math.max(Number(entry.lastTransportAt) || 0, Number(wd?.lastTransportAt) || 0);
+      const toolId = wd?.inFlightTools?.[0];
+      const tool = entry.pendingTools?.get(toolId) || toolId || entry.lastTool;
+      return {
+        phase,
+        idleSeconds: secondsSince(lastActivityAt, nowMs),
+        transportIdleSeconds: secondsSince(lastTransportAt, nowMs),
+        elapsedSeconds: secondsSince(Number(entry.startedAt) || Number(run.startedAt) || 0, nowMs),
+        outputChars: entry.outputChars || 0,
+        stepCount: entry.stepCount || 0,
+        lastTool: entry.lastTool || "",
+        watchdogState: !wd ? "unmonitored" : wd.terminated ? "terminated" : wd.warned ? "suspected_stall" : "healthy",
+        budgetWarned: Boolean(wd?.budgetWarned),
+        ceilingWarned: Boolean(wd?.ceilingWarned),
+        budgetExtendedCount: wd?.budgetExtendedCount ?? 0,
+        stopRule: wd?.stopRule ?? null,
+        waitingOn: pulseWaitingOn(phase, tool, wd),
+        supportsNativeSteer: supportsNativeSteer(run, entry),
+        atHardCeiling: Boolean(wd?.atHardCeiling),
+        autoStopInSeconds: wd ? wd.autoStopInSeconds ?? null : null,
+        inFlightTools: inFlight,
+        backgroundWorkCount: background,
+        lastActivityAt,
+      };
+    }
+    // No live entry (daemon restart / another process): derive from the newest persisted item of this run.
+    let latest = typeof ctx.db.getRunLatestActivity === "function" ? ctx.db.getRunLatestActivity(run.id, run.threadId) : undefined;
+    if (latest === undefined) {
+      const items = ctx.db.listTurnItems({ threadId: run.threadId, runId: run.id, view: "activity", limit: 1, tail: true });
+      const item = items.at(-1);
+      latest = item ? { type: item.type, title: item.title || "", updatedAt: Number(item.updatedAt) || 0 } : null;
+    }
+    const lastActivityAt = Math.max(Number(latest?.updatedAt) || 0, Number(run.startedAt) || 0);
+    const phase = waitingPhase(run.status) ? run.status : ITEM_PHASES[latest?.type] || "starting";
+    return {
+      phase,
+      idleSeconds: secondsSince(lastActivityAt, nowMs),
+      elapsedSeconds: secondsSince(Number(run.startedAt) || 0, nowMs),
+      outputChars: Number(latest?.textChars) || 0,
+      stepCount: Number(latest?.itemCount) || 0,
+      lastTool: ITEM_PHASES[latest?.type] === "tool" ? String(latest?.title || "") : "",
+      watchdogState: "unmonitored",
+      budgetWarned: false,
+      ceilingWarned: false,
+      budgetExtendedCount: 0,
+      stopRule: null,
+      waitingOn: pulseWaitingOn(phase, latest?.title),
+      supportsNativeSteer: false,
+      atHardCeiling: false,
+      autoStopInSeconds: null,
+      inFlightTools: 0,
+      backgroundWorkCount: 0,
+      lastActivityAt,
+    };
+  }
+
+  /** A live external run that MCP callers must not cancel/restart blindly (fresh output, tools in flight or mid-report). */
+  function isRunAlive(pulse) {
+    if (!pulse || waitingPhase(pulse.phase) || pulse.watchdogState === "terminated" || pulse.watchdogState === "suspected_stall") return false;
+    return (pulse.idleSeconds ?? Infinity) < 120 || pulse.inFlightTools > 0 || pulse.backgroundWorkCount > 0 ||
+      pulse.phase === "reporting" || pulse.phase === "tool" || pulse.phase === "background";
+  }
+
+  /** Public pulse shape (drops internal guard counters). */
+  const publicPulse = pulse => pulse && {
+    phase: pulse.phase, idleSeconds: pulse.idleSeconds, elapsedSeconds: pulse.elapsedSeconds, outputChars: pulse.outputChars,
+    stepCount: pulse.stepCount, lastTool: pulse.lastTool, watchdogState: pulse.watchdogState, autoStopInSeconds: pulse.autoStopInSeconds,
+    budgetWarned: pulse.budgetWarned, ceilingWarned: pulse.ceilingWarned, budgetExtendedCount: pulse.budgetExtendedCount,
+    stopRule: pulse.stopRule, waitingOn: pulse.waitingOn, supportsNativeSteer: pulse.supportsNativeSteer,
+    atHardCeiling: pulse.atHardCeiling,
+    ...(pulse.transportIdleSeconds !== undefined ? { transportIdleSeconds: pulse.transportIdleSeconds } : {}),
+  };
+
   // ---- Native (Antigravity host) handoff pulse: task_status for hnd_… / thr_native_… / host conversation ids ----
   const NATIVE_WAIT_POLL_MS = 1000;
   const HOST_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -844,7 +952,7 @@ export function createDispatchModule(ctx) {
     const itemAt = item => Math.max(Number(item?.createdAt) || 0, Number(item?.completedAt) || 0);
     const transcript = member || (convId && readNativeTranscriptPulse(convId, ctx.hostContext.appDataDir));
     const lastStepAt = Math.max(Number(transcript?.lastStepAt) || 0, ...tail.map(itemAt), 0);
-    const lastActivityAt = lastStepAt || Math.round(member?.transcriptMtime || 0);
+    const lastActivityAt = Math.max(lastStepAt, Math.round(Number(member?.transcriptMtime) || 0));
 
     // Only board posts after this ticket's cursor belong to the current round.
     const name = lower(member?.name) || memberName;
@@ -884,6 +992,19 @@ export function createDispatchModule(ctx) {
       boardReplied: Boolean(reply),
       settledWithoutBoardPost,
     };
+    const nowMs = Date.now();
+    const startedAt = Number(round?.createdAt) || Number(thread.createdAt) || 0;
+    const pulse = {
+      phase: workState === "working" ? (NATIVE_TOOL_ITEMS.has(lastItem?.type) ? "tool" : lastItem?.type === "assistant_message" ? "reporting" : "reasoning")
+        : workState,
+      idleSeconds: nativePulse.idleSeconds,
+      elapsedSeconds: startedAt ? Math.max(0, Math.round((nowMs - startedAt) / 1000)) : null,
+      outputChars: 0,
+      stepCount: nativePulse.stepCount,
+      lastTool: nativePulse.lastTool,
+      watchdogState: "unmonitored",
+      autoStopInSeconds: null,
+    };
 
     let report = {};
     let summary = isSwarm && round ? "" : thread.summary || "";
@@ -905,7 +1026,7 @@ export function createDispatchModule(ctx) {
       status: workState === "waiting_host_dispatch" ? "waiting_host_dispatch" : thread.status,
       workState, summary, error: thread.lastError || null, usage: thread.usage || {},
       effort: thread.effort, isolation: thread.isolation, queueCount: thread.queueCount || 0,
-      pendingRequests: [], updatedAt: thread.updatedAt, nativePulse, activeMode, ...report,
+      pendingRequests: [], updatedAt: thread.updatedAt, pulse, nativePulse, activeMode, ...report,
     };
   }
 
@@ -956,8 +1077,11 @@ export function createDispatchModule(ctx) {
       const result = await waitForDelegateResult({ taskId: key, threadId: thread.id, runId: taskRun.id,
         isolation: thread.isolation, worktreeId: thread.worktreeId, worktreePath: thread.worktreePath, branch: thread.branch },
         params.wait ? Math.max(500, Number(params.timeoutMs) || 120000) : 0, reportOpts(params));
+      const currentRun = ctx.db.getRun(taskRun.id);
+      const pulse = runPulse(currentRun);
       return { ...result, title: taskRun.meta.title, role: thread.role, queueCount: thread.queue.length,
-        updatedAt: ctx.db.getRun(taskRun.id).updatedAt,
+        updatedAt: Math.max(Number(currentRun.updatedAt) || 0, pulse?.lastActivityAt || 0),
+        ...(pulse ? { pulse: publicPulse(pulse) } : {}),
         activeMode: ctx.scopePolicy.getActiveModeSummary({ threadId: thread.id }) };
     }
     const native = await getNativeTaskStatus(String(key), params);
@@ -984,6 +1108,8 @@ export function createDispatchModule(ctx) {
     const latestRun = finished && params.includeReport !== false ? ctx.db.getLatestRun(thread.id) : null;
     const report = finished && params.includeReport !== false
       ? finalReportFields({ threadId: thread.id, runId: latestRun?.id, run: latestRun, role: thread.role }) : {};
+    const activeRun = !finished && thread.activeRunId ? ctx.db.getRun(thread.activeRunId) : null;
+    const pulse = runPulse(activeRun);
 
     return {
       taskId: thread.taskId || thread.id,
@@ -1005,7 +1131,8 @@ export function createDispatchModule(ctx) {
       usage: thread.usage,
       queueCount: Array.isArray(thread.queue) ? thread.queue.length : 0,
       pendingRequests,
-      updatedAt: thread.updatedAt,
+      updatedAt: Math.max(Number(thread.updatedAt) || 0, Number(activeRun?.updatedAt) || 0, pulse?.lastActivityAt || 0),
+      ...(pulse ? { pulse: publicPulse(pulse) } : {}),
       activeMode: ctx.scopePolicy.getActiveModeSummary({ threadId: thread.id }),
       ...report,
     };
@@ -1285,6 +1412,10 @@ export function createDispatchModule(ctx) {
     findNativeHandoff,
     revokeNativeHandoff: handoffId => nativeHandoffs.delete(handoffId),
     getTaskStatus,
+    runPulse,
+    supportsNativeSteer,
+    isRunAlive,
+    publicPulse,
     launchThread,
     readPathsSelection,
   };

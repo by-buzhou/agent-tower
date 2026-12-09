@@ -498,6 +498,33 @@ export function createScopePolicyModule(ctx) {
     return null;
   }
 
+  const SWARM_KILL_ALIVE_WINDOW_MS = 600_000;
+
+  /** Refuses `swarm({ action: "kill" })` on a member that is still working with activity in the last 10 minutes. */
+  function swarmKillRefusal(root, args, params) {
+    const target = String(args.name || args.member || args.memberName || "").trim().toLowerCase();
+    if (!root || !target) return null;
+    let snapshot = null;
+    try {
+      snapshot = readNativeSwarmSnapshot({ conversationId: root,
+        appDataDir: resolveDefaultAppDataDir(params.appDataDir || ctx.hostContext.appDataDir, ctx.hostSync.buildHostEnvForDriver()) });
+    } catch { snapshot = null; }
+    if (snapshot?.found) ctx.latestSwarmSnapshots.set(snapshot.rootConversationId, snapshot);
+    else snapshot = ctx.latestSwarmSnapshots.get(root) || ctx.latestSwarmSnapshots.get(root.toLowerCase());
+    const member = (snapshot?.members || []).find(item => String(item.name || "").toLowerCase() === target ||
+      String(item.conversation_id || "").toLowerCase() === target);
+    if (!member || member.killed || String(member.state || "").toLowerCase() !== "working") return null;
+    const lastActivityAt = Math.max(Number(member.lastStepAt) || 0, Math.round(Number(member.transcriptMtime) || 0));
+    if (!lastActivityAt) return null;
+    const idleMs = Math.max(0, Date.now() - lastActivityAt);
+    if (idleMs >= SWARM_KILL_ALIVE_WINDOW_MS) return null;
+    const idleSeconds = Math.round(idleMs / 1000);
+    return { hostToolAllowed: false, swarmKillRefused: true,
+      nativePulse: { memberName: member.name, state: "working", stepCount: Number(member.steps) || 0, idleSeconds },
+      hostToolReason: `原生成员 ${member.name} 仍在工作（已执行 ${Number(member.steps) || 0} 步，${idleSeconds}s 前有活动），已拒绝 swarm kill。` +
+        "慢思考成员请继续等待（task_status wait / 看板回帖）；仅在用户明确要求或其静默超过 10 分钟后再终止。" };
+  }
+
   function hostToolGate(root, params, settings, policy, readActiveMode, workspace) {
     const toolName = params.hostToolName;
     if (!toolName && params.hostToolArgs === undefined) return {};
@@ -522,6 +549,10 @@ export function createScopePolicyModule(ctx) {
     }
     if (!toolName) return {};
     if (policy.nativePassthrough) return { hostToolAllowed: true };
+    if (toolName === "swarm" && String(args.action || "").toLowerCase() === "kill") {
+      // Killing is not dispatch: only a visibly alive working member is protected; idle / stale / unknown members pass.
+      return swarmKillRefusal(root, args, params) || { hostToolAllowed: true, swarmKillAllowed: true };
+    }
     if (!policy.dispatchEnabled) {
       if (builtin) {
         return { hostToolAllowed: true, builtinSubagentAllowed: true };

@@ -712,6 +712,7 @@ export function normalizeThread(raw, existing = null) {
       usage: runUsage,
       timings: rawCurrentRun.timings || rawCurrentRun.meta?.timings || null,
       preparationStage: rawCurrentRun.preparationStage || rawCurrentRun.meta?.preparationStage || null,
+      checkpoint: rawCurrentRun.checkpoint || rawCurrentRun.meta?.checkpoint || null,
       usageReported: Boolean(rawCurrentRun.usageReported ?? rawCurrentRun.meta?.usageReported ?? (runUsage.totalTokens > 0)),
       startedAt: Number(rawCurrentRun.startedAt || 0),
       completedAt: rawCurrentRun.completedAt ? Number(rawCurrentRun.completedAt) : null,
@@ -755,6 +756,10 @@ export function normalizeThread(raw, existing = null) {
   const effectiveEffort = String(
     raw.effectiveEffort || raw.effective_effort || meta.effectiveEffort || existing?.effectiveEffort || ''
   );
+  const status = normalizeStatus(raw.status || raw.runStatus || existing?.status || 'idle');
+  const activeRunId = String((Object.hasOwn(raw, 'activeRunId') ? raw.activeRunId : raw.runId ?? existing?.activeRunId) ?? '');
+  const nextLivePulse = Object.hasOwn(raw, 'livePulse') ? raw.livePulse : activeRunId === existing?.activeRunId ? existing.livePulse : null;
+  const livePulse = isStatusActive(status) && nextLivePulse && typeof nextLivePulse === 'object' ? nextLivePulse : null;
 
   return {
     recentRuns,
@@ -778,7 +783,8 @@ export function normalizeThread(raw, existing = null) {
     posts: Number(raw.posts ?? existing?.posts ?? 0),
     role: String(raw.role || raw.presetKey || existing?.role || (parentThreadId ? 'implementation' : 'commander')),
     presetKey: String((Object.hasOwn(raw, 'presetKey') ? raw.presetKey : existing?.presetKey) || ''),
-    status: normalizeStatus(raw.status || raw.runStatus || existing?.status || 'idle'),
+    status,
+    livePulse,
     workState: raw.workState || existing?.workState || '',
     provider,
     isNativeHost,
@@ -801,7 +807,7 @@ export function normalizeThread(raw, existing = null) {
     nativeSessionId,
     taskId: String(raw.taskId ?? raw.delegatedTaskId ?? existing?.taskId ?? ''),
     // 服务端快照显式给出 activeRunId: null 表示回合已结束，必须清空（否则两阶段中断会绑定到陈旧回合）
-    activeRunId: String((Object.hasOwn(raw, 'activeRunId') ? raw.activeRunId : raw.runId ?? existing?.activeRunId) ?? ''),
+    activeRunId,
     // 后端下发：'stoppable' | 'reconcilable_orphan' | 'host_only' | 'none'（缺失时由 threadCancelCapability 推断）
     cancelCapability: String(raw.cancelCapability ?? existing?.cancelCapability ?? ''),
     summary: String(raw.summary ?? raw.result ?? existing?.summary ?? ''),

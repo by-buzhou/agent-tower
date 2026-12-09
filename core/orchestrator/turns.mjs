@@ -394,6 +394,23 @@ export function createTurnsModule(ctx) {
     return used >= HANDOFF_CONTEXT_PRESSURE ? { ...result, contextPressure: "high" } : result;
   }
 
+  function recordLiveSteer(thread, runId, text, inputIntent, deferredConfigNotice = false) {
+    ctx.db.upsertTurnItem({
+      id: makeId("item_steer"), threadId: thread.id, runId, type: "user_message", role: "user",
+      title: inputIntent === "nudge" ? "Live Nudge" : "Live Steer", text, status: "completed",
+      meta: { inputIntent, live: true },
+    });
+    ctx.context.emitEvent({
+      type: "thread_updated", threadId: thread.id, workspace: thread.workspace || thread.cwd,
+      steered: true, thread: ctx.db.getThread(thread.id),
+    });
+    return {
+      action: "steered_live", threadId: thread.id, runId,
+      ...(deferredConfigNotice ? { deferredConfigNotice: true } : {}),
+      activeMode: ctx.scopePolicy.getActiveModeSummary(ctx.scopePolicy.threadPolicyRoot(thread)),
+    };
+  }
+
   async function sendToThreadCore(params = {}) {
     ctx.scopePolicy.explicitExecutionRoot(params);
     const bypass = ctx.scopePolicy.dispatchBypass(params);
@@ -408,6 +425,21 @@ export function createTurnsModule(ctx) {
 
     const targetBypass = ctx.scopePolicy.dispatchBypass(params, thread);
     if (targetBypass) return targetBypass;
+    const mode = String(params.mode || "auto").trim().toLowerCase();
+    if (mode === "nudge" || params.nativeOnly === true) {
+      const runId = ctx.activeRunByThread.get(thread.id);
+      const entry = ctx.activeRuns.get(runId);
+      const run = runId && ctx.db.getRun(runId);
+      if (params.runId && params.runId !== runId) {
+        return { ok: false, action: "stale_run", threadId: thread.id, runId: params.runId, error: "告警对应的回合已结束" };
+      }
+      if (!thread.isNativeHost && ctx.dispatch.supportsNativeSteer(run, entry) &&
+          (await entry.handle.steer(text))?.supported === true) {
+        return recordLiveSteer(thread, runId, text, mode === "nudge" ? "nudge" : "steer");
+      }
+      return { ok: false, supported: false, action: "native_steer_unsupported", threadId: thread.id,
+        runId: runId || thread.activeRunId || null, error: "当前回合不支持原生轻推" };
+    }
     if (isNativeSwarmMemberThread(thread)) {
       // agentapi send-message straight into a member conversation leaves a managed turn that never settles; @mention it instead.
       const memberHandoff = ctx.dispatch.createNativeHostHandoff({
@@ -429,7 +461,6 @@ export function createTurnsModule(ctx) {
     if (!thread || thread.archived) throw new Error(`找不到可续聊的会话: ${key}`);
     const blockedAfterResolve = ctx.scopePolicy.dispatchBypass(params, thread);
     if (blockedAfterResolve) return blockedAfterResolve;
-    const mode = String(params.mode || "auto").trim().toLowerCase();
     const activeRunId = ctx.activeRunByThread.get(thread.id);
     const activeEntry = activeRunId ? ctx.activeRuns.get(activeRunId) : null;
 
@@ -479,31 +510,7 @@ export function createTurnsModule(ctx) {
           }
           const deferredConfigNotice = Object.keys(deferredConfig).length > 0;
           if (deferredConfigNotice) ctx.db.upsertThread({ id: thread.id, ...deferredConfig });
-          ctx.db.upsertTurnItem({
-            id: makeId("item_steer"),
-            threadId: thread.id,
-            runId: activeRunId,
-            type: "user_message",
-            role: "user",
-            title: "Live Steer",
-            text,
-            status: "completed",
-            meta: { inputIntent: "steer", live: true },
-          });
-          ctx.context.emitEvent({
-            type: "thread_updated",
-            threadId: thread.id,
-            workspace: thread.workspace || thread.cwd,
-            steered: true,
-            thread: ctx.db.getThread(thread.id),
-          });
-          return {
-            action: "steered_live",
-            threadId: thread.id,
-            runId: activeRunId,
-            ...(deferredConfigNotice ? { deferredConfigNotice: true } : {}),
-            activeMode: ctx.scopePolicy.getActiveModeSummary(ctx.scopePolicy.threadPolicyRoot(thread)),
-          };
+          return recordLiveSteer(thread, activeRunId, text, "steer", deferredConfigNotice);
         }
 
         // Driver does not support in-flight turn/steer (e.g. ACP stdio):
@@ -516,6 +523,15 @@ export function createTurnsModule(ctx) {
       // mode === 'steer' (without native steer) OR mode === 'restart': atomic steering_restart
       if (activeEntry.handle.passiveHost) return unsupportedHostCancel();
       if (mode === "steer" && activeEntry.steeringRestartPending) throw steerStartingError();
+      // A destructive restart from an MCP caller must not silently kill a visibly alive run (Studio buttons / userRequested pass).
+      if (params._agentTowerSurface === "mcp" && params.userRequested !== true) {
+        const pulse = ctx.dispatch.runPulse(ctx.db.getRun(activeRunId));
+        if (ctx.dispatch.isRunAlive(pulse)) {
+          return { ok: false, refused: true, action: "refused_alive", threadId: thread.id, runId: activeRunId,
+            pulse: ctx.dispatch.publicPulse(pulse),
+            error: `该引擎不支持实时注入，${mode === "restart" ? "restart" : "steer"} 需中断重跑；子任务仍在活跃运行（${pulse.phase}，${pulse.idleSeconds}s 前有活动），已拒绝。请改用 mode: "queue" 或 task_status(wait) 等待，仅在用户明确要求时传 userRequested: true。` };
+        }
+      }
       const pendingRestart = {
         text,
         overrides: {
@@ -920,12 +936,18 @@ export function createTurnsModule(ctx) {
     const remaining = ctx.db.listPendingRequests({ threadId: req.threadId });
     if (remaining.length === 0 && ctx.activeRunByThread.get(req.threadId) === req.runId) {
       ctx.watchdog.phase(req.runId, "running");
+      const pulseEntry = ctx.activeRuns.get(req.runId);
+      if (pulseEntry && (pulseEntry.phase === "waiting_approval" || pulseEntry.phase === "waiting_input")) {
+        pulseEntry.phase = "reasoning";
+        pulseEntry.lastEventAt = Date.now();
+      }
       ctx.db.upsertRun({ id: req.runId, threadId: req.threadId, status: "running" });
       ctx.db.upsertThread({ id: req.threadId, status: "running" });
     }
     const thread = ctx.db.getThread(req.threadId);
     ctx.context.emitEvent({ type: "runtime_request_resolved", threadId: req.threadId, runId: req.runId,
-      workspace: thread?.workspace || thread?.cwd, requestId: req.id, decision, thread });
+      workspace: thread?.workspace || thread?.cwd, requestId: req.id, decision,
+      thread: thread && { ...thread, livePulse: ctx.queries.threadLivePulse(thread) } });
     return thread;
   }
 

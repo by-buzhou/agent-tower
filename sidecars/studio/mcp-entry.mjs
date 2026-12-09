@@ -254,6 +254,7 @@ export const MCP_TOOLS = Object.freeze([
         expectedRunId: { type: 'string', description: '只中断该回合，已换回合报 stale_run。' },
         reason: { type: 'string' },
         clientRequestId: { type: 'string' },
+        userRequested: { type: 'boolean' },
       },
     },
   },
@@ -340,6 +341,7 @@ export const MCP_TOOLS = Object.freeze([
         effort: { type: 'string' },
         executionIntent: { type: 'string', enum: ['read', 'write'], description: EXECUTION_INTENT_DESCRIPTION },
         allowDisabledPreset: { type: 'boolean' },
+        userRequested: { type: 'boolean' },
       },
       required: ['threadId', 'message'],
     },
@@ -581,6 +583,18 @@ function capabilitiesRoster(payload) {
     presets: enabledPresets, providersSummary, customProvidersCount: customProviders.length, projectSpecs };
 }
 
+// thread_read keeps only the newest run summaries and queue previews (Studio readThread stays full).
+const slimRecentRuns = runs => runs.slice(-5).map(run => ({ id: run.id, status: run.status, inputIntent: run.inputIntent || '',
+  createdAt: run.createdAt ?? null, startedAt: run.startedAt ?? null, completedAt: run.completedAt ?? null,
+  durationMs: run.durationMs ?? null, stopReason: run.stopReason || '' }));
+
+function slimQueueEntry(entry) {
+  if (!entry || typeof entry !== 'object' || 'preview' in entry) return entry;
+  const text = String(entry.text ?? entry.message ?? '');
+  return { id: entry.id, queuePosition: entry.queuePosition ?? null, createdAt: entry.createdAt ?? null,
+    preview: text.length > 160 ? text.slice(0, 160) + '…' : text, chars: text.length };
+}
+
 export function slimMcpPayload(toolName, payload, { scope, search, includePatch = true } = {}) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
   if (toolName === 'orchestrator_capabilities') {
@@ -606,6 +620,16 @@ export function slimMcpPayload(toolName, payload, { scope, search, includePatch 
   if (toolName === 'thread_read') {
     delete out.memberPool;
     delete out.modeProfiles;
+    if (Array.isArray(out.recentRuns)) out.recentRuns = slimRecentRuns(out.recentRuns);
+    if (Array.isArray(out.queue)) out.queue = out.queue.map(slimQueueEntry);
+    if (out.thread && typeof out.thread === 'object') {
+      const { queue, currentRun, ...thread } = out.thread;
+      out.thread = { ...thread, ...(Array.isArray(queue) ? { queueCount: queue.length } : {}) };
+      if (currentRun && typeof currentRun === 'object') {
+        const { prompt, timings, ...run } = currentRun;
+        out.thread.currentRun = prompt === undefined ? run : { ...run, promptChars: String(prompt).length };
+      } else if (currentRun !== undefined) out.thread.currentRun = currentRun;
+    }
   }
   return out;
 }

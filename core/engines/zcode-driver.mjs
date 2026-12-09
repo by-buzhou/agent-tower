@@ -3,6 +3,7 @@ import { isInheritedEffort, normalizeEffortForTarget, permissionTierOf } from ".
 import { resolveSessionPrompt } from "../spec-context.mjs";
 import { ensureMainRoot, nativePath } from "../storage-paths.mjs";
 import {
+  createHeartbeatEmitter,
   buildCleanChildEnv, classifyEngineError, extensionEnvOptions, gracefulCancelWithEscalation,
   isEngineAuthenticationError, isExtensionDefaultModel, isMethodNotFoundError, isMissingSessionError,
   mapAcpPermissionOutcome, normalizeTokenLimit, resolveZCodeBinary, safeCatalogText, safeEngineError, settleTurnWithClose, startRpcProcess,
@@ -118,7 +119,7 @@ export async function probeZCodeProvider({ id = "zcode", cwd, timeoutMs = 8000, 
 export function runZCodeTurn({
   runId, threadId, provider = "zcode", providerConfig = {}, model, effort, permissionMode = "auto",
   interactionMode = "default", cwd, nativeSessionId, prompt = "", freshSessionPrompt, ephemeral = false,
-  asyncTeardown = true, onEvent, onPermissionRequest, onQuestionRequest,
+  asyncTeardown = true, heartbeatIntervalMs = 5000, onEvent, onPermissionRequest, onQuestionRequest,
 } = {}) {
   cwd = nativePath(cwd || process.env.AGENT_TOWER_DEFAULT_ROOT || ensureMainRoot());
   const requestedTier = permissionTierOf(permissionMode);
@@ -137,6 +138,7 @@ export function runZCodeTurn({
   const emit = event => {
     try { onEvent?.({ runId, threadId, provider, timestamp: Date.now(), ...event }); } catch {}
   };
+  const emitHeartbeat = createHeartbeatEmitter(emit, heartbeatIntervalMs);
   const interrupt = () => ({ status: "interrupted", stopReason: "cancelled" });
   const clearRequests = () => { for (const finish of pending.values()) finish(null); };
 
@@ -198,13 +200,17 @@ export function runZCodeTurn({
   }
 
   function onNotification(method, params) {
-    if (!sending || settled || method !== "session/event" || params?.sessionId !== sessionId) return;
-    const payload = params.payload ?? {};
-    const type = params.type ?? payload.type;
-    if ((params.inputId ?? payload.inputId) && (params.inputId ?? payload.inputId) !== inputId) return;
-    const eventTurnId = params.turnId ?? payload.turnId;
+    if (!sending || settled) return;
+    const payload = params?.payload ?? {};
+    const eventTurnId = params?.turnId ?? payload.turnId;
+    const otherTurn = turnId && eventTurnId && turnId !== eventTurnId;
+    const eventInputId = params?.inputId ?? payload.inputId;
+    const foreign = method !== "session/event" || params?.sessionId !== sessionId ||
+      otherTurn || (eventInputId && eventInputId !== inputId);
+    const type = params?.type ?? payload.type;
+    emitHeartbeat(type || method, foreign);
+    if (foreign) return;
     if (type === "turn.started") turnId ??= eventTurnId;
-    if (turnId && eventTurnId && turnId !== eventTurnId) return;
     if (type === "model.streaming" && typeof payload.delta === "string") {
       if (payload.kind === "text_delta") {
         assistantText += payload.delta;

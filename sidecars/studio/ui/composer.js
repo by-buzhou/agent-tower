@@ -209,6 +209,74 @@ export async function handleChangeDefaultOrchestrationMode(nextMode) {
   }
 }
 
+const healthExtendInFlight = new Set();
+const healthNudgeInFlight = new Set();
+
+export async function handleExtendHealthBudget(incidentId, threadId, runId) {
+  const key = String(runId || threadId || incidentId || '');
+  if (!key || healthExtendInFlight.has(key)) return false;
+  const convId = getEffectiveConversationId();
+  const epoch = state.conversationEpoch;
+  healthExtendInFlight.add(key);
+  scheduleRender();
+  try {
+    const res = await rpcCall('dismissHealthIncident', {
+      action: 'extend_budget',
+      incidentId,
+      threadId,
+      runId,
+      extendMs: 900_000,
+      conversationId: convId || undefined,
+      workspace: convId ? undefined : state.workspace || undefined,
+    });
+    if (epoch !== state.conversationEpoch || convId !== getEffectiveConversationId()) return false;
+    for (const id of res?.dismissedIds || []) state.dismissedIncidentIds.add(String(id));
+    if (Array.isArray(res?.incidents)) state.healthIncidents = acceptOpenIncidents(res.incidents);
+    if (res?.ok === false || res?.extended === false) {
+      showToast(res?.error || res?.reason || '当前任务无法续期（可能已到硬上限或回合已结束）', 'info');
+      return false;
+    }
+    showToast('已续期，当前单轮预算 ' + Math.round(res.budgetMs / 60_000) + ' 分钟', 'success');
+    return true;
+  } catch (err) {
+    showToast(describeRpcError(err), 'error');
+    return false;
+  } finally {
+    healthExtendInFlight.delete(key);
+    scheduleRender();
+  }
+}
+
+export async function handleNudgeHealthThread(threadId, runId) {
+  const key = String(threadId || '');
+  if (!key || healthNudgeInFlight.has(key)) return false;
+  healthNudgeInFlight.add(key);
+  try {
+    const res = await rpcCall('sendToThread', {
+      threadId,
+      mode: 'nudge',
+      runId,
+      nativeOnly: true,
+      message: '请简要汇报当前进展或卡点，并继续推进手头任务。',
+    });
+    if (res?.supported === false || res?.action === 'native_steer_unsupported') {
+      showToast('当前引擎不支持原生轻推，未中断或重跑任务。', 'info');
+      return false;
+    }
+    if (res?.action !== 'steered_live') {
+      showToast(res?.error || res?.message || '轻推未送达', 'info');
+      return false;
+    }
+    showToast('已向当前回合原生轻推，未中断或重跑任务。', 'success');
+    return true;
+  } catch (err) {
+    showToast(describeRpcError(err), 'error');
+    return false;
+  } finally {
+    healthNudgeInFlight.delete(key);
+  }
+}
+
 export async function handleDismissHealthIncident(incidentId, dismissAll = false) {
   const convId = getEffectiveConversationId();
   const previous = state.healthIncidents.slice();
@@ -878,6 +946,8 @@ export function renderDispatchPausedStrip() {
     `;
 }
 
+const LIVE_HEALTH_INCIDENT_KINDS = new Set(['suspected_stall', 'budget_warning', 'ceiling_warning']);
+
 export function renderWatchdogIncidentsBanner() {
   const banner = document.getElementById('watchdog-incidents-banner');
   if (!banner) return;
@@ -885,6 +955,7 @@ export function renderWatchdogIncidentsBanner() {
   if (openIncidents.length === 0) {
     banner.hidden = true;
     banner.innerHTML = '';
+    banner._incidentCards = '';
     return;
   }
   banner.hidden = false;
@@ -897,10 +968,18 @@ export function renderWatchdogIncidentsBanner() {
     .map((inc) => {
       const sev = inc.severity === 'error' ? 'sev-error' : inc.severity === 'info' ? 'sev-info' : 'sev-warning';
       const icon = inc.severity === 'error' ? '⛔' : inc.severity === 'info' ? '↻' : '⚠';
-      const threadBtn =
-        inc.threadId && state.threadsMap.has(inc.threadId)
-          ? `<button type="button" class="ghost-xs-btn" data-inc-action="locate" data-inc-thread="${escapeHtml(inc.threadId)}">定位成员</button>`
-          : '';
+      const thread = inc.threadId ? state.threadsMap.get(inc.threadId) : null;
+      const kind = [inc.type, inc.kind, inc.state, inc.healthState].map((value) => String(value || '')).find((value) => LIVE_HEALTH_INCIDENT_KINDS.has(value)) || '';
+      const pulse = thread?.livePulse;
+      const runId = String(inc.runId || thread?.activeRunId || thread?.currentRun?.id || '');
+      const canOperate = Boolean(thread && !thread.isNativeHost && isStatusActive(thread.status) && kind && runId && runId === thread.activeRunId);
+      const threadBtn = thread
+        ? `<button type="button" class="ghost-xs-btn" data-inc-action="locate" data-inc-thread="${escapeHtml(thread.id)}">定位成员</button>`
+        : '';
+      const liveActions = canOperate ? `
+              ${kind !== 'ceiling_warning' && !pulse?.atHardCeiling ? `<button type="button" class="ghost-xs-btn" data-inc-action="extend" data-inc-id="${escapeHtml(inc.id)}" data-inc-thread="${escapeHtml(thread.id)}" data-inc-run="${escapeHtml(runId)}">+15 分钟续期</button>` : ''}
+              ${pulse?.supportsNativeSteer === true ? `<button type="button" class="ghost-xs-btn" data-inc-action="nudge" data-inc-thread="${escapeHtml(thread.id)}" data-inc-run="${escapeHtml(runId)}">轻推一次</button>` : ''}
+              <button type="button" class="ghost-xs-btn danger-txt" data-inc-action="stop" data-inc-thread="${escapeHtml(thread.id)}" data-inc-run="${escapeHtml(runId)}"${state.interruptTracker.has(thread.id) ? ' disabled' : ''}>优雅停止</button>` : '';
       return `
           <div class="watchdog-incident-card ${sev}" data-incident-id="${escapeHtml(inc.id)}">
             <div class="watchdog-inc-main">
@@ -908,6 +987,7 @@ export function renderWatchdogIncidentsBanner() {
               ${inc.detail ? `<div class="watchdog-inc-detail">${escapeHtml(inc.detail)}</div>` : ''}
             </div>
             <div class="watchdog-inc-actions">
+              ${liveActions}
               ${threadBtn}
               <button type="button" class="ghost-xs-btn" data-inc-action="dismiss" data-inc-id="${escapeHtml(inc.id)}">忽略</button>
             </div>
@@ -915,7 +995,11 @@ export function renderWatchdogIncidentsBanner() {
         `;
     })
     .join('');
-  banner.innerHTML = headHtml + cardsHtml;
+  const html = headHtml + cardsHtml;
+  if (banner._incidentCards !== html) {
+    banner.innerHTML = html;
+    banner._incidentCards = html;
+  }
 }
 
 export function renderGlobalRequestsBanner() {

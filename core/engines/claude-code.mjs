@@ -3,7 +3,7 @@ import { createInterface } from "node:readline";
 import * as crypto from "node:crypto";
 import { assertReadOnlySupport, isInheritedEffort, isInheritedModel, normalizePermissionModeForProvider } from "../catalog.mjs";
 import { ensureMainRoot, nativePath } from "../storage-paths.mjs";
-import { binaryFingerprint, captureNoWindow, spawnNoWindow, buildCleanChildEnv, classifyEngineError, forceKillProcessTree, resolveClaudeBinary, safeCatalogText, safeEngineError } from "./proc-utils.mjs";
+import { binaryFingerprint, captureNoWindow, spawnNoWindow, buildCleanChildEnv, classifyEngineError, createHeartbeatEmitter, forceKillProcessTree, resolveClaudeBinary, safeCatalogText, safeEngineError } from "./proc-utils.mjs";
 
 const CLAUDE_CLI_MODES = new Set(["plan", "default", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
 const HEARTBEAT_INTERVAL_MS = 5000;
@@ -133,7 +133,8 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
   const streamedByMessage = new Map();
   const currentStream = new Map(); // parent_tool_use_id key -> { messageId, blocks: Map<index, entry> }
   let cancelRequested = false, bound = false, exited = false, closed = false, stdinClosed = false, sessionId = nativeSessionId;
-  let effectiveModel, finalEvent, spawnError, stderr = "", lastHeartbeatAt = Date.now(), syntheticSeq = 0;
+  const emitHeartbeat = createHeartbeatEmitter(emit, HEARTBEAT_INTERVAL_MS, Date.now());
+  let effectiveModel, finalEvent, spawnError, stderr = "", syntheticSeq = 0;
   let assistantText = "", reasoningText = "", stopPromise, drainTimer;
   // Background sub-agents (Agent/Task run_in_background) and ScheduleWakeup keep a turn alive past its first `result`.
   // Launches are tracked by tool_use id so a handback plus a task-notification for one agent count once.
@@ -369,11 +370,7 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
     let event;
     try { event = JSON.parse(line); } catch { return; }
     if (!event || typeof event !== "object") return;
-    const now = Date.now();
-    if (now - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
-      lastHeartbeatAt = now;
-      emit({ type: "heartbeat", subtype: String(event.type || "") });
-    }
+    emitHeartbeat(event.type, event.type === "control_response");
     bind(event.session_id);
     if (event.type === "control_request") return handleControlRequest(event);
     if (event.type === "control_cancel_request") {

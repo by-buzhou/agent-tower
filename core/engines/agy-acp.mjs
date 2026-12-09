@@ -4,6 +4,7 @@ import { nativePath, ensureMainRoot } from "../storage-paths.mjs";
 import * as crypto from "node:crypto";
 import { assertAgySubagentModel, canonicalAgyModelSlug, isAgyOrchestratorModel, assertReadOnlySupport, isInheritedModel, isInheritedEffort, normalizeEffortForTarget, normalizePermissionModeForProvider, splitAgyModelVariant } from "../catalog.mjs";
 import {
+  createHeartbeatEmitter,
   settleTurnWithClose,
   startRpcProcess,
   buildCleanChildEnv,
@@ -14,6 +15,10 @@ import {
 } from "./proc-utils.mjs";
 
 const ACP_REFUSAL_STOP_REASONS = new Set(["refusal", "error", "failed"]);
+
+// Silence credit can extend even a pending tool to the watchdog's three-hour ceiling.
+// Allow one watchdog poll before claiming a driver-level timeout.
+const PROMPT_TIMEOUT_MS = 10_800_000 + 1000;
 
 /**
  * Managed `agy acp` modes. Only always-proceed (and legacy full-access / yolo / danger-full-access) may pass
@@ -58,8 +63,9 @@ export function runAgyTurn({
   onPermissionRequest,
   signal,
   resolveBinary = resolveAgyBinary,
-  promptIdleTimeoutMs = 450_000,
-  promptResponseTimeoutMs = 1_800_000,
+  heartbeatIntervalMs = 5000,
+  promptIdleTimeoutMs = PROMPT_TIMEOUT_MS,
+  promptResponseTimeoutMs = PROMPT_TIMEOUT_MS,
 }) {
   signal?.throwIfAborted();
   cwd = nativePath(cwd || process.env.AGENT_TOWER_DEFAULT_ROOT || ensureMainRoot());
@@ -101,8 +107,8 @@ export function runAgyTurn({
   const boundedTimeout = (value, fallback) => Number.isFinite(value) && value > 0 ? value : fallback;
 
   async function requestPrompt(params) {
-    const idleMs = boundedTimeout(promptIdleTimeoutMs, 450_000);
-    let responseRemaining = boundedTimeout(promptResponseTimeoutMs, 1_800_000);
+    const idleMs = boundedTimeout(promptIdleTimeoutMs, PROMPT_TIMEOUT_MS);
+    let responseRemaining = boundedTimeout(promptResponseTimeoutMs, PROMPT_TIMEOUT_MS);
     let idleTimer, responseTimer, resumedAt;
     const timeout = kind => rpc.dispose(new Error(`session/prompt ${kind} timeout`));
     const pause = () => {
@@ -143,15 +149,18 @@ export function runAgyTurn({
     } catch {}
   };
 
+  const emitHeartbeat = createHeartbeatEmitter(emit, heartbeatIntervalMs);
   let promptSent = false;
   rpc.setHandlers({
     onStderr(chunk) {
       stderrTail = (stderrTail + chunk).slice(-2000);
     },
     onNotification(method, params) {
-      if (settled || method !== "session/update" || !params?.update ||
-          (params.sessionId && params.sessionId !== boundSessionId)) return;
+      if (settled) return;
       promptTimers?.touch();
+      const foreignSession = params?.sessionId && params.sessionId !== boundSessionId;
+      emitHeartbeat(params?.update?.sessionUpdate || method, foreignSession);
+      if (method !== "session/update" || !params?.update || foreignSession) return;
       const u = params.update;
       if (!promptSent && u.sessionUpdate !== "session_info_update") return;
       switch (u.sessionUpdate) {

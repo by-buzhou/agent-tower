@@ -17,7 +17,7 @@ import { applyCatalogFilter, applyExtLibState, cancelAddGlobalMember, cancelAddM
 import { openFileInHostOrInspector, setActiveView } from './nav.js';
 import { handleArchiveIdleMembers, handleDeleteThread, jumpToNativeHostConversation, openMemberDrawer } from './members-view.js';
 import { buildBoardPosts, renderBoardView, revealBoardSeq } from './board-view.js';
-import { closeModePopover, focusThreadInComposer, handleChangeDefaultOrchestrationMode, handleEnableFromPassthroughGuide, handleComposerSubmit, handleDismissHealthIncident, handleQueueAction, handleSetOrchestrationMode, handleSetProjectEnabled, handleToggleConversationDispatch, openModePopover, positionModePopover, renderComposerState } from './composer.js';
+import { closeModePopover, focusThreadInComposer, handleChangeDefaultOrchestrationMode, handleEnableFromPassthroughGuide, handleComposerSubmit, handleDismissHealthIncident, handleExtendHealthBudget, handleNudgeHealthThread, handleQueueAction, handleSetOrchestrationMode, handleSetProjectEnabled, handleToggleConversationDispatch, openModePopover, positionModePopover, renderComposerState } from './composer.js';
 import { applyPresetToDispatchForm, batchRowFromPreset, closeCodeReviewModal, closeCouncilModal, executeRetry, fillBatchTemplate, handleReviewPoolAction, openCouncilModal, openDispatchDrawer, openExtensionWizard, openRetryModal, probeWizardExtension, renderBatchDraftRows, renderDispatchDrawerMode, renderDispatchPermSelect, renderReviewModalState, saveWizardExtension, selectReviewMember, submitCodeReviewModal, submitCouncilSummon, submitDispatchDrawer, triggerAstraCodeReview } from './modals.js';
 import { setThemeMode, toggleStudioTheme } from './theme.js';
 import { toggleSpecBadge } from './widgets.js';
@@ -227,7 +227,13 @@ export function bindGlobalEvents() {
     const btn = e.target.closest('[data-inc-action]');
     if (!btn) return;
     const act = btn.dataset.incAction;
-    if (act === 'locate' && btn.dataset.incThread) {
+    if (act === 'extend') {
+      void handleExtendHealthBudget(btn.dataset.incId, btn.dataset.incThread, btn.dataset.incRun);
+    } else if (act === 'nudge' && btn.dataset.incThread) {
+      void handleNudgeHealthThread(btn.dataset.incThread, btn.dataset.incRun);
+    } else if (act === 'stop' && btn.dataset.incThread) {
+      if (!state.interruptTracker.has(btn.dataset.incThread)) void handleTwoStageCancel(btn.dataset.incThread, btn.dataset.incRun);
+    } else if (act === 'locate' && btn.dataset.incThread) {
       openMemberDrawer(btn.dataset.incThread);
     } else if (act === 'dismiss' && btn.dataset.incId) {
       void handleDismissHealthIncident(btn.dataset.incId, false);

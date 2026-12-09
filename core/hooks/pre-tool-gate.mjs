@@ -220,12 +220,15 @@ try {
     nextDecision = mutationDecision(toolName || 'write_file', hostToolArgs, conversationId, input.cwd, workspacePaths);
   }
   if (nextDecision === allow && (!toolName || guardedTools.has(toolName))) {
-    const policy = await daemonPolicy({ conversationId, workspacePaths, workspace: workspacePaths[0] || input.cwd, cwd: input.cwd, hostToolName: toolName, hostToolArgs }) ??
-      await offlinePolicy(conversationId, [...workspacePaths, input.cwd].filter(Boolean), toolName, hostToolArgs).catch(() => false);
+    const swarmKill = toolName === 'swarm' && String(hostToolArgs?.action || '').toLowerCase() === 'kill';
+    const online = await daemonPolicy({ conversationId, workspacePaths, workspace: workspacePaths[0] || input.cwd, cwd: input.cwd, hostToolName: toolName, hostToolArgs });
+    // Offline daemon: member liveness cannot be verified, so a swarm kill is never blocked by the alive guard.
+    const policy = online ?? (swarmKill ? { dispatchEnabled: true, swarmKillAllowed: true } :
+      await offlinePolicy(conversationId, [...workspacePaths, input.cwd].filter(Boolean), toolName, hostToolArgs).catch(() => false));
     const enabled = typeof policy === 'object' ? policy.dispatchEnabled : policy;
     const managed = process.env.AGENT_TOWER_MANAGED_AGY_ACP === '1' && policy && !policy.curationTicketRequired;
     if (!managed && policy?.hostToolAllowed === false) nextDecision = { decision: 'deny', reason: policy.hostToolReason };
-    else if (!managed && !enabled && !policy?.nativePassthrough && !policy?.builtinSubagentAllowed && !policy?.curationTicketAllowed) nextDecision = deny;
+    else if (!managed && !enabled && !policy?.nativePassthrough && !policy?.builtinSubagentAllowed && !policy?.curationTicketAllowed && !policy?.swarmKillAllowed) nextDecision = deny;
   }
   decision = nextDecision;
 } catch {

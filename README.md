@@ -1,6 +1,6 @@
 <div align="center">
   <img src="assets/logo.svg" alt="AgentTower Logo" width="64" height="64" />
-  <h1>AgentTower v0.3.11</h1>
+  <h1>AgentTower v0.3.12</h1>
   <p><strong>专为 Antigravity 打造的多 Agent 协同编程面板</strong><br/>让 Gemini 4 坐镇主对话统筹全局，自由混编 Claude Code、Codex、Kimi Code 等主流编程 Agent 并行实战</p>
   <p>
     <a href="#快速安装">快速安装</a> ·

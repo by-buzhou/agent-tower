@@ -6,6 +6,7 @@ import {
   spawnNoWindow,
   buildCleanChildEnv,
   classifyErrorCategory,
+  createHeartbeatEmitter,
   extensionEnvOptions,
   forceKillProcessTree,
   isEngineAuthenticationError,
@@ -208,6 +209,7 @@ export function runGenericCliTurn({
   ephemeral = false,
   prompt = "",
   freshSessionPrompt,
+  heartbeatIntervalMs = 5000,
   onEvent,
 } = {}) {
   cwd = nativePath(cwd || process.env.AGENT_TOWER_DEFAULT_ROOT || ensureMainRoot());
@@ -250,6 +252,8 @@ export function runGenericCliTurn({
     } catch {}
   };
 
+  const emitHeartbeat = createHeartbeatEmitter(emit, heartbeatIntervalMs);
+
   const result = (async () => {
     let rl;
     try {
@@ -291,6 +295,7 @@ export function runGenericCliTurn({
         if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
           try {
             const obj = JSON.parse(trimmed);
+            emitHeartbeat(String(obj.type || "jsonl"));
             const sid = obj.session_id || obj.sessionId || obj.thread_id || obj.conversation_id;
             if (!ephemeral && sid && sid !== boundSessionId) {
               boundSessionId = String(sid);
@@ -323,6 +328,7 @@ export function runGenericCliTurn({
           }
         }
 
+        emitHeartbeat("stdout");
         const chunk = publicOutput(`${line}\n`);
         if (!chunk) continue;
         assistantText += chunk;

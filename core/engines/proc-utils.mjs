@@ -854,6 +854,22 @@ export function binaryFingerprint(bin) {
   }), bin.prefixArgs || [], bin.env || {}]);
 }
 
+const transportHeartbeats = new Set(["keep_alive", "error", "session_info_update", "usage_update", "session.titleUpdated",
+  "thread/status/changed", "thread/name/updated", "thread/tokenUsage/updated"]);
+
+export function createHeartbeatEmitter(emit, intervalMs, startedAt = -Infinity) {
+  const lastSentAt = { transport: startedAt, progress: startedAt };
+  return (subtype, transportOnly = false) => {
+    const transport = transportOnly || transportHeartbeats.has(subtype);
+    const kind = transport ? "transport" : "progress";
+    const now = Date.now();
+    if (now - lastSentAt[kind] >= intervalMs) {
+      lastSentAt[kind] = now;
+      emit({ type: "heartbeat", subtype: String(subtype || ""), ...(transport ? { transportOnly: true } : {}) });
+    }
+  };
+}
+
 export function startRpcProcess(command, args, { cwd, env, onStderr, omitJsonRpcVersion = false } = {}) {
   const processGroup = process.platform !== "win32";
   const proc = spawnNoWindow(command, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: processGroup });

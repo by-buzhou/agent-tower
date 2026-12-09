@@ -1,4 +1,5 @@
 import path from "node:path";
+import { toolMayHaveSideEffects } from "../watchdog.mjs";
 import { runGit } from "../worktree.mjs";
 import { assertReadOnlySupport, curatorRestrictions, resolveRoleTarget } from "../catalog.mjs";
 import { rootRejection, inside } from "../storage-paths.mjs";
@@ -25,6 +26,44 @@ export function createExecutionModule(ctx) {
     return ctx.engineManager.runTurn(options);
   }
 
+  // A dead owner's in-memory pulse is gone. Reconstruct the checkpoint from its persisted turn items.
+  function recoverCheckpoint(thread, run, stopReason, capturedAt) {
+    const checkpoint = { capturedAt, stopReason, phase: "starting", lastCompletedTool: "", pendingTools: [],
+      hasSideEffects: false, worktreePath: thread.worktreePath || "", branch: thread.branch || "", outputChars: 0, stepCount: 0 };
+    let afterOrdinal = 0, lastActivityAt = 0, lastCompletedAt = 0;
+    while (true) {
+      const items = ctx.db.listTurnItems({ threadId: thread.id, runId: run.id, afterOrdinal, limit: 100 });
+      for (const item of items) {
+        if (item.type === "assistant_message" || item.type === "reasoning") {
+          checkpoint.outputChars += item.text.length;
+          if (item.updatedAt >= lastActivityAt) {
+            lastActivityAt = item.updatedAt;
+            checkpoint.phase = item.type === "reasoning" ? "reasoning" : "reporting";
+          }
+        } else if (["tool_call", "command_execution", "file_change", "dynamic_tool"].includes(item.type)) {
+          const name = item.meta?.toolName || item.title || item.type;
+          const label = (item.title || name).slice(0, 120);
+          checkpoint.stepCount++;
+          checkpoint.hasSideEffects ||= toolMayHaveSideEffects(item, name, item.meta?.kind || "");
+          if (/^(pending|started|running|streaming|in_?progress|cancelled|canceled|aborted)$/i.test(item.status)) checkpoint.pendingTools.push(label);
+          else if (item.updatedAt >= lastCompletedAt) {
+            checkpoint.lastCompletedTool = label;
+            lastCompletedAt = item.updatedAt;
+          }
+          if (item.updatedAt >= lastActivityAt) {
+            lastActivityAt = item.updatedAt;
+            checkpoint.phase = "reasoning";
+          }
+        }
+      }
+      if (items.length < 100) break;
+      afterOrdinal = items.at(-1).ordinal;
+    }
+    if (run.status === "waiting_input" || run.status === "waiting_approval") checkpoint.phase = run.status;
+    else if (checkpoint.pendingTools.length) checkpoint.phase = "tool";
+    return checkpoint;
+  }
+
   // Startup crash recovery: mark orphaned running/starting/waiting threads, runs & runtime requests from dead daemon
   function recoverStaleStateOnStartup() {
     const staleThreads = ctx.db.listThreads({
@@ -45,20 +84,25 @@ export function createExecutionModule(ctx) {
         limit: 50,
       });
       for (const r of runs) {
+        const completedAt = Date.now();
         ctx.db.upsertRun({
           id: r.id,
           threadId: t.id,
           status: "interrupted",
           stopReason: "daemon_restarted",
           error: "Daemon restarted before turn completed",
-          completedAt: Date.now(),
+          completedAt, meta: { checkpoint: recoverCheckpoint(t, r, "daemon_restarted", completedAt) },
         });
+        ctx.health.resolveSoftStallIncidents(t, r.id, true);
       }
       ctx.db.upsertThread({
         id: t.id,
         status: "interrupted",
         activeRunId: null,
         lastError: t.lastError || "Interrupted by daemon restart",
+        ...(t.meta?.health?.state === "suspected_stall" ? {
+          meta: { health: { state: "healthy", runId: t.meta.health.runId, updatedAt: Date.now() } },
+        } : {}),
       });
     }
     const staleReqs = ctx.db.listPendingRequests({});
@@ -97,6 +141,7 @@ export function createExecutionModule(ctx) {
     nativeReview = false,
     reuseNativeSession = false,
     transientRetryCount = 0,
+    previousAttempt,
     synchronous = false,
     launchDriver = launchTurn,
   }) {
@@ -134,7 +179,7 @@ export function createExecutionModule(ctx) {
       ctx.db.upsertThread({ id: threadId, status: 'interrupted', activeRunId: null });
       return { ...blocked, settledPromise: Promise.resolve(ctx.db.getRun(runId)) };
     }
-    const startedAt = Date.now();
+    const startedAt = previousAttempt?.startedAt ?? Date.now();
     // A fresh turn starts without the previous turn's leftover health badge (retries keep their own state).
     const staleHealth = !transientRetryCount && thread.meta?.health && thread.meta.health.runId !== runId;
     const updatedThread = ctx.db.upsertThread({
@@ -199,6 +244,17 @@ export function createExecutionModule(ctx) {
       steeringRestartPending: null,
       spawnStartedAt: null,
       timings: { ...initialTimings },
+      // Pure in-memory vital signs for task_status `pulse` / alive guards (never written to SQLite per event).
+      lastEventAt: startedAt,
+      lastTransportAt: startedAt,
+      phase: "starting",
+      stepCount: previousAttempt?.stepCount || 0,
+      outputChars: previousAttempt?.outputChars || 0,
+      lastTool: "",
+      seenToolIds: new Set(),
+      pendingTools: new Map(),
+      lastCompletedTool: previousAttempt?.lastCompletedTool || "",
+      stallEpisodes: previousAttempt?.stallEpisodes || 0,
     };
     ctx.activeRuns.set(runId, runEntry);
     ctx.activeRunByThread.set(threadId, runId);
@@ -222,8 +278,20 @@ export function createExecutionModule(ctx) {
       run: updatedRun,
       thread: updatedThread,
     });
-    const state = ctx.watchdog.start({ runId, threadId, provider: updatedRun.provider, startedAt, transientRetryCount,
+    const advisorRole = updatedThread.role === "advisor" || settings?.presets?.[updatedThread.presetKey]?.group === "advisor";
+    const state = previousAttempt?.watchdogState || ctx.watchdog.start({ runId, threadId, provider: updatedRun.provider, effort: updatedRun.effort,
+      role: advisorRole ? "advisor" : updatedThread.role, startedAt, transientRetryCount,
       managed: !updatedThread.isNativeHost });
+    runEntry.watchdogState = state;
+    if (previousAttempt) {
+      state.transientRetryCount = transientRetryCount;
+      state.error = null;
+      state.items.clear();
+      state.inFlightTools.clear();
+      state.backgroundWorkCount = 0;
+      state.waitingOnWakeup = false;
+      ctx.watchdog.phase(runId, "starting");
+    }
 
     const acceptsDriverEvents = () => !ctx.flags.dbClosed && !runEntry.retryPending && !runEntry.watchdogFailure &&
       !runEntry.cancelRequested && ctx.activeRuns.get(runId) === runEntry;
@@ -317,6 +385,7 @@ export function createExecutionModule(ctx) {
             persistLiveTimings();
             timingsChanged = true;
           }
+          trackPulse(runEntry, evt, eventAt);
           ctx.watchdog.observe(runId, evt);
           specTurn.observe(evt);
           handleDriverEvent(updatedThread, updatedRun, evt, {
@@ -395,6 +464,7 @@ export function createExecutionModule(ctx) {
       status: 'failed', error: error?.message || String(error), ...classifyEngineError(error), code: error?.code,
     }));
     const settledPromise = Promise.race([driverResult, forcedSettlement]).then(async result => {
+      if (runEntry.watchdogTermination) await runEntry.watchdogTermination;
       if (ctx.flags.dbClosed || result?.detached) {
         if (!ctx.flags.dbClosed) runEntry.curation?.finish({ status: 'interrupted' }, '');
         ctx.watchdog.stop(runId);
@@ -406,6 +476,56 @@ export function createExecutionModule(ctx) {
     });
     runEntry.settledPromise = settledPromise;
     return { handle, settledPromise, started: preparation?.then(() => {}, () => {}) };
+  }
+
+  /** Updates the in-memory pulse of one live run from a driver event (no I/O). */
+  function trackPulse(entry, evt, eventAt) {
+    entry.lastTransportAt = eventAt;
+    if (["error", "title_updated", "status_change", "usage_update", "usage_updated", "session_bound"].includes(evt.type) ||
+        (evt.type === "heartbeat" && (evt.transportOnly === true || evt.subtype === "keep_alive"))) return;
+    entry.lastEventAt = eventAt;
+    switch (evt.type) {
+      case "reasoning_delta":
+        entry.phase = "reasoning";
+        entry.outputChars += String(evt.delta ?? evt.text ?? "").length;
+        break;
+      case "message_delta":
+      case "assistant_delta":
+        entry.phase = "reporting";
+        entry.outputChars += String(evt.delta ?? evt.text ?? "").length;
+        break;
+      case "tool_call":
+      case "tool_result":
+      case "command_execution":
+      case "command_output_delta":
+      case "file_change": {
+        entry.phase = "tool";
+        const id = evt.toolCallId || evt.itemId || evt.id;
+        if (entry.watchdogState?.items.get(id)?.done) break;
+        const startsTool = evt.type === "tool_call" || evt.type === "command_execution";
+        if (startsTool && id && !entry.seenToolIds.has(id)) {
+          entry.seenToolIds.add(id);
+          entry.stepCount += 1;
+        }
+        const name = String(evt.title || entry.pendingTools.get(id) || evt.toolName || evt.name || id || "").slice(0, 120);
+        if (name && startsTool) entry.lastTool = name;
+        const status = String(evt.status || "").toLowerCase();
+        if (["cancelled", "canceled", "aborted"].includes(status)) break;
+        if (evt.type === "tool_result" || evt.isError === true || (evt.exitCode != null && evt.outputDelta === undefined) ||
+          /^(completed|failed|error|errored|rejected|declined|resolved|succeeded|success|done)$/.test(status)) {
+          if (name) entry.lastCompletedTool = name;
+          entry.pendingTools.delete(id);
+        } else if (startsTool && id && name) {
+          entry.pendingTools.set(id, name);
+        }
+        break;
+      }
+      case "background_work":
+        if (Number(evt.activeCount) > 0 || evt.waitingOnWakeup === true) entry.phase = "background";
+        break;
+      default:
+        if (entry.phase === "starting" && evt.type !== "session_bound" && evt.type !== "heartbeat") entry.phase = "reasoning";
+    }
   }
 
   function handleDriverEvent(thread, run, evt, itemIds) {
@@ -665,6 +785,9 @@ export function createExecutionModule(ctx) {
     const waitStatus = kind === "user-input" ? "waiting_input" : "waiting_approval";
     if (ctx.flags.dbClosed || !ctx.activeRuns.has(runId)) return;
     ctx.watchdog.phase(runId, waitStatus, true);
+    const pulseEntry = ctx.activeRuns.get(runId);
+    pulseEntry.phase = waitStatus;
+    pulseEntry.lastEventAt = Date.now();
 
     const storedReq = ctx.db.upsertRuntimeRequest({
       id: requestId,
@@ -691,12 +814,18 @@ export function createExecutionModule(ctx) {
       workspace: thread.workspace || thread.cwd,
       requestId,
       request: storedReq,
-      thread: waitingThread,
+      thread: { ...waitingThread, livePulse: ctx.queries.threadLivePulse(waitingThread) },
     });
   }
 
   async function finalizeRun(threadId, runId, startedAt, result, runEntry) {
-    const state = ctx.watchdog.stop(runId);
+    const pulse = ctx.dispatch.runPulse(ctx.db.getRun(runId));
+    const state = ctx.watchdog.inspect(runId) ? runEntry.watchdogState : null;
+    const checkpointState = state || runEntry.watchdogState;
+    const phase = !state && ["waiting_input", "waiting_approval"].includes(checkpointState?.phase) ? checkpointState.phase
+      : !state && checkpointState?.inFlightTools.size ? "tool"
+      : !state && (checkpointState?.backgroundWorkCount || checkpointState?.waitingOnWakeup) ? "background"
+      : pulse?.phase || runEntry.phase;
     const thread = ctx.db.getThread(threadId, { includeQueue: false });
     const ownsRun = thread?.activeRunId === runId;
     const managed = !runEntry.handle?.passiveHost;
@@ -751,6 +880,9 @@ export function createExecutionModule(ctx) {
     if (retryDelay !== null) {
       const retryAttempt = state.transientRetryCount + 1;
       runEntry.retryPending = true;
+      runEntry.phase = "retry_backoff";
+      runEntry.lastEventAt = Date.now();
+      ctx.watchdog.phase(runId, "retry_backoff");
       const delayed = new Promise(resolve => {
         const timer = setTimeout(() => resolve(true), retryDelay);
         const cancel = async () => {
@@ -772,20 +904,23 @@ export function createExecutionModule(ctx) {
           effectivePrompt: runEntry.effectivePrompt,
           ephemeral: runEntry.ephemeral, nativeReview: runEntry.nativeReview,
           reuseNativeSession: Boolean(thread.nativeSessionId), synchronous: runEntry.synchronous,
-          launchDriver: runEntry.launchDriver, transientRetryCount: retryAttempt,
+          launchDriver: runEntry.launchDriver, transientRetryCount: retryAttempt, previousAttempt: runEntry,
         }).settledPromise;
       }
-      if (runEntry.cancelRequested || ctx.flags.shuttingDown) {
+      if (runEntry.watchdogFailure) {
+        await runEntry.watchdogTermination;
+        result = { status: "failed", stopReason: runEntry.watchdogFailure.kind, error: runEntry.watchdogFailure.detail };
+      } else if (runEntry.cancelRequested || ctx.flags.shuttingDown) {
         result = { status: 'interrupted', stopReason: 'cancelled' };
       }
     }
+    ctx.watchdog.stop(runId);
     ctx.activeRuns.delete(runId);
     if (ctx.activeRunByThread.get(threadId) === runId) ctx.activeRunByThread.delete(threadId);
 
-    // Every terminal state (completed / interrupted / failed) closes this thread's soft stall warnings; only an
-    // explicit hard-timeout kill (`stall_terminated`) keeps a timeout alert open.
+    // Every terminal state closes warnings for the settled run.
     if (managed && thread && !ctx.flags.dbClosed) {
-      const softResolved = ctx.health.resolveSoftStallIncidents(thread, ownsRun ? undefined : runId);
+      const softResolved = ctx.health.resolveSoftStallIncidents(thread, ownsRun ? undefined : runId, true);
       const softHealth = ctx.db.getThread(threadId, { includeQueue: false })?.meta?.health?.state === 'suspected_stall';
       const afterSoft = softHealth && result.status !== 'completed'
         ? ctx.db.upsertThread({ id: threadId, meta: { health: { state: 'healthy', runId, updatedAt: Date.now() } } }) : null;
@@ -798,7 +933,7 @@ export function createExecutionModule(ctx) {
 
     if (ownsRun && managed && !ctx.flags.shuttingDown && !runEntry.steeringRestartPending) {
       if (result.status === 'failed') {
-        const kind = watchdogFailure?.kind || (failure.category === 'quota_exhausted' ? 'quota_exhausted' : 'fatal_error');
+        const kind = runEntry.watchdogFailure?.kind || (failure.category === 'quota_exhausted' ? 'quota_exhausted' : 'fatal_error');
         const detail = safeEngineError(result.error || '外部引擎执行失败。');
         const synchronous = runEntry.synchronous || ctx.synchronousWaits.has(runId) || ctx.synchronousWaits.has(threadId);
         ctx.health.publishHealth(thread, runId, { kind, detail }, !synchronous);
@@ -858,6 +993,18 @@ export function createExecutionModule(ctx) {
         : "completed";
 
     const latestMeta = ctx.db.getRun(runId)?.meta || {};
+    const checkpoint = finalStatus === "failed" || finalStatus === "interrupted" ? {
+      capturedAt: completedAt,
+      stopReason: result.stopReason || finalStatus,
+      phase: runEntry.retryPending ? "retry_backoff" : phase,
+      lastCompletedTool: runEntry.lastCompletedTool,
+      pendingTools: [...runEntry.pendingTools.values()],
+      hasSideEffects: Boolean(checkpointState?.hasSideEffects),
+      worktreePath: thread?.worktreePath || "",
+      branch: thread?.branch || "",
+      outputChars: runEntry.outputChars,
+      stepCount: runEntry.stepCount,
+    } : null;
     const injectedSpecs = latestMeta.injectedSpecs || {};
     const resultWarmHit = result?.warmHit !== undefined ? (result.warmHit ? 1 : 0) : runEntry.timings.warmHit;
     const resultInitHandshakeMs = typeof result?.initHandshakeMs === "number" && Number.isFinite(result.initHandshakeMs)
@@ -892,6 +1039,7 @@ export function createExecutionModule(ctx) {
       error: result.error || null,
       meta: {
         ...latestMeta,
+        ...(checkpoint ? { checkpoint } : {}),
         summary,
         ...(result.code ? { errorCode: result.code } : {}),
         ...(result.effectiveModel ? { effectiveModel: result.effectiveModel } : {}),
@@ -1070,6 +1218,7 @@ export function createExecutionModule(ctx) {
 
   return {
     drainNextQueuedRun,
+    recoverCheckpoint,
     recoverStaleStateOnStartup,
     startEngineExecution,
   };

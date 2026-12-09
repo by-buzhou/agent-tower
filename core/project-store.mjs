@@ -386,6 +386,9 @@ export function openProjectStore(controlDir, specifiedRoot) {
     listTurnItems: (p = {}) =>
       (byThread(p.threadId) || indexes.runs.get(p.runId))?.listTurnItems(p) ||
       [],
+    getRunLatestActivity: (runId, threadId) =>
+      (indexes.runs.get(runId) || (threadId && byThread(threadId)))?.getRunLatestActivity(runId) ||
+      null,
     getLocalContinuation: threadId => byThread(threadId)?.getLocalContinuation(threadId),
     // O(1) primary-key read; the thread store is the fallback when the item index has not seen this row yet.
     getTurnItem(id, threadId) {

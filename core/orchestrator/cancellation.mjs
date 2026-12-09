@@ -39,6 +39,11 @@ export function createCancellationModule(ctx) {
         // A partially applied cancellation must never be replayed against the thread's next turn.
         result = { ok: false, cancelled: false, error: "取消结果未能确认，请查询任务状态。" };
       }
+      // A refusal had no effect; do not pin it, so a later user-confirmed retry with the same id can proceed.
+      if (result?.cancelState === "refused_alive" && !effectsStarted) {
+        ctx.db.releaseCommandReceipt(id, pending);
+        return result;
+      }
       // If persistence fails, keep the claim: execution may already have succeeded.
       ctx.db.saveCommandReceipt(id, "cancelTask", result);
       return result;
@@ -108,12 +113,13 @@ export function createCancellationModule(ctx) {
       const run = ctx.db.getRun(id);
       if (run?.threadId !== thread.id || !isActiveRunStatus(run.status)) continue;
       const finishedRun = ctx.db.upsertRun({ id, threadId: thread.id, status: "interrupted", stopReason: "orphan_reconciled",
-        error: "运行句柄已丢失（原守护进程已退出），已由用户中断收割。", completedAt: now });
+        error: "运行句柄已丢失（原守护进程已退出），已由用户中断收割。", completedAt: now,
+        meta: { checkpoint: ctx.execution.recoverCheckpoint(thread, run, "orphan_reconciled", now) } });
       onEffect();
       finished.push(finishedRun);
     }
     closePendingRequests(thread, null, onEffect);
-    const resolved = ctx.health.resolveSoftStallIncidents(thread);
+    const resolved = ctx.health.resolveSoftStallIncidents(thread, undefined, true);
     for (const incident of resolved) {
       ctx.context.emitEvent({ type: "health_incident_resolved", rootConversationId: incident.rootConversationId || ctx.scopePolicy.threadPolicyRoot(thread),
         threadId: thread.id, runId: incident.runId, workspace: thread.workspace, incidentId: incident.id, incident });
@@ -143,13 +149,14 @@ export function createCancellationModule(ctx) {
       // Clear any pending steering restart BEFORE signalling, so the settled turn cannot relaunch itself.
       entry.steeringRestartPending = null;
       entry.cancelRequested = true;
-      ctx.watchdog.stop(activeRunId);
+      if (!entry.watchdogTermination) ctx.watchdog.stop(activeRunId);
       if (!keepQueue) cancelQueuedRuns(targetThread, onEffect);
       closePendingRequests(targetThread, null, onEffect);
       if (ctx.pendingTurnStartLocks.has(targetThread.id)) ctx.cancelledPendingStarts.add(targetThread.id);
       if (handle) {
         onEffect(); // The driver can signal the process before its promise rejects.
         if (force) await handle.forceKill?.();
+        else if (entry.watchdogTermination) await entry.watchdogTermination;
         else await handle.cancel?.();
       }
       return { ok: true, cancelled: true, cancelState: force ? "force_killed" : "cancelled", runId: activeRunId };
@@ -199,12 +206,29 @@ export function createCancellationModule(ctx) {
 
     const liveRunId = ctx.activeRunByThread.get(thread.id) || thread.activeRunId || "";
     // Bind force escalation to the original turn. A first click stops the member's current turn.
-    if (expectedRunId && liveRunId !== expectedRunId && (force || !liveRunId)) {
+    if ((params.incidentRunId && params.incidentRunId !== liveRunId) ||
+        (expectedRunId && liveRunId !== expectedRunId && (force || !liveRunId))) {
       const expectedRun = force && liveRunId ? ctx.db.getRun(expectedRunId) : null;
       const finished = !expectedRun || !isActiveRunStatus(expectedRun.status);
       return { ok: true, cancelled: false, alreadyFinished: finished, cancelState: "stale_run",
         threadId: thread.id, runId: expectedRunId, status: thread.status,
         summary: finished ? "该回合已结束，未中断后续回合。" : "该回合不是此成员当前回合，未发送停止信号。" };
+    }
+
+    // MCP callers (agents) may not kill a visibly alive external run on a hunch; Studio buttons and explicit user requests pass.
+    const surface = params._agentTowerSurface === "mcp" ? "mcp" : "studio";
+    const userRequested = params.userRequested === true;
+    const liveRun = liveRunId && ctx.activeRuns.has(liveRunId) ? ctx.db.getRun(liveRunId) : null;
+    const pulse = liveRun ? ctx.dispatch.runPulse(liveRun) : null;
+    if (surface === "mcp" && !userRequested && ctx.dispatch.isRunAlive(pulse)) {
+      return { ok: false, cancelled: false, cancelState: "refused_alive", threadId: thread.id, runId: liveRunId,
+        pulse: ctx.dispatch.publicPulse(pulse),
+        error: `子任务仍在活跃运行（${pulse.phase}，${pulse.idleSeconds}s 前有活动），已拒绝取消；请用 task_status(wait) 继续等待，仅在用户明确要求时传 userRequested: true。` };
+    }
+    if (liveRun && ACTIVE_RUN_STATUSES.includes(liveRun.status)) {
+      ctx.db.upsertRun({ id: liveRunId, threadId: liveRun.threadId, meta: { cancel: {
+        reason: String(params.reason || "").slice(0, 500), surface, userRequested,
+        pulse: ctx.dispatch.publicPulse(pulse), cancelledAt: Date.now() } } });
     }
 
     const cancelledThreadIds = [];

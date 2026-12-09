@@ -208,6 +208,8 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
   const threads = [
     { id: "host", isNativeHost: true, status: "running", memberName: "主会话" },
     { id: "w1", parentThreadId: "host", status: "running", memberName: "Claude 执行", provider: "claude-code", model: "claude-opus-5-5",
+      livePulse: { phase: "tool", waitingOn: "Tool-" + "x".repeat(120), supportsNativeSteer: true, budgetWarned: true,
+        stopRule: "tool_hard_stall", autoStopInSeconds: 80, idleSeconds: 4, transportIdleSeconds: 2 },
       activeRunId: "r1", currentRun: { id: "r1", status: "running", prompt: "布局验收",
         timings: { warmHit: 1, worktreeMs: 420, snapshotMs: 350, sessionBoundMs: 260, firstTextMs: 1800 } } },
     { id: "w2", parentThreadId: "host", status: "queued", memberName: "Sol 攻坚", provider: "codex", model: "gpt-6.2-sol" },
@@ -215,6 +217,9 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
   ].map((t) => ({ ...t, createdAt: now - 5000, updatedAt: now, rootConversationId: "root" }));
   const boardMessages = Array.from({ length: 14 }, (_, i) => ({ seq: i + 1, ts: now + i, threadId: i % 2 ? "w1" : "w2", agent: i % 2 ? "w1" : "w2",
     text: `进展 ${i + 1} · 超长路径 sidecars/studio/ui/config-view.js${"#".repeat(i === 3 ? 160 : 0)} 修改完成`, rootConversationId: "root" }));
+  Object.assign(threads.find(t => t.id === "done-0"), { status: "failed", currentRun: { id: "r-done", status: "failed",
+    checkpoint: { lastCompletedTool: "x".repeat(120), pendingTools: ["Edit"], worktreePath: "/repo/" + "y".repeat(200), hasSideEffects: true } } });
+  Object.assign(boardMessages[0], { threadId: "done-0", agent: "done-0" });
   const modeProfiles = {
     relay: { executor: { enabledKeys: ["executor_claude", "executor_codex"], preferredKey: "executor_claude" } },
     complex: {
@@ -249,6 +254,7 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
     if (route.startsWith("/api/")) {
       let data = { result: {} };
       if (route === "/api/bootstrap") data = { threads, boardMessages, rootConversationId: "root", settings: { presetRevision: 1, modeProfiles },
+        healthIncidents: [{ id: "budget-r1", threadId: "w1", runId: "r1", kind: "budget_warning", status: "open", title: "预算告警" }],
         extensionTemplates: [{ id: "zcode", detected: true, enabled: true, ephemeralSupport: "close-only", envPolicy: "minimal" }],
         systemUpdate: { state: "downloading", installOrigin: "zip", autoUpdateSupported: true, cancellable: true,
           progress: { percent: 42, downloadedBytes: 4200, totalBytes: 10000 } },
@@ -305,10 +311,15 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
         assert.deepEqual(await overflow(id), { doc: 0, main: 0, header: 0 }, `${id} 更新面板横向溢出`);
       };
       const checkDrawer = async id => {
+        const buttonsFit = await inFrame(id, `const buttons = [...d.querySelectorAll('#watchdog-incidents-banner [data-inc-action]')];
+          return buttons.length === 5 && buttons.every(el => { const b = el.getBoundingClientRect();
+            return b.width > 0 && b.left >= 0 && b.right <= w.innerWidth;
+          });`);
+        assert.ok(buttonsFit, id + " 告警按钮未完整显示");
         await clickWhen(id, "[data-open-member=w1]");
         await until(() => inFrame(id, "return !d.querySelector('#member-drawer-backdrop').hidden && d.querySelectorAll('#md-timeline-body .md-timing-pill').length === 5;"), "成员耗时胶囊");
         const fits = await inFrame(id, `const body = d.querySelector('#md-timeline-body');
-          return body.scrollWidth <= body.clientWidth && [...body.querySelectorAll('.md-timing-pill')].every(el => {
+          return !!body.querySelector('.md-live-pulse-strip') && body.scrollWidth <= body.clientWidth && [...body.querySelectorAll('.md-timing-pill, .md-live-pulse-item')].every(el => {
             const r = el.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.right <= w.innerWidth;
           });`);
         assert.ok(fits, id + " 成员抽屉耗时胶囊溢出");
@@ -340,6 +351,11 @@ test("v0.1.1 无头 Edge 实测：380x820 零横向溢出、1440x900 宽屏多�
       await frame("narrow", 380, 820);
       await booted("narrow");
       await checkDrawer("narrow");
+      await clickWhen("narrow", "[data-open-member=done-0]");
+      await until(() => inFrame("narrow", "return !!d.querySelector('.md-checkpoint-card .md-checkpoint-warning');"), "断点现场");
+      assert.ok(await inFrame("narrow", `const card = d.querySelector('.md-checkpoint-card');
+        return card.scrollWidth <= card.clientWidth && card.getBoundingClientRect().right <= w.innerWidth;`), "窄栏断点卡片溢出");
+      await clickWhen("narrow", "#btn-close-member-drawer");
       await checkWorktrees("narrow");
       const narrowSteps = [
         ["board", ""],

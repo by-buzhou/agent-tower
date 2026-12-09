@@ -8,24 +8,97 @@ import { normalizeInjectedSpecs, normalizeProviderId, threadCancelCapability } f
 
 export function renderThreadHealthBadgeHtml(t) {
   const h = t?.meta?.health;
-  if (!h || !h.state || h.state === 'healthy') return '';
-  if (h.incidentId && state.dismissedIncidentIds.has(String(h.incidentId))) return '';
-  if (h.state === 'suspected_stall') {
+  const healthState = h?.incidentId && state.dismissedIncidentIds.has(String(h.incidentId)) ? '' : h?.state;
+  const runId = t?.activeRunId || t?.currentRun?.id;
+  const open = state.healthIncidents.filter(inc => inc.threadId === t?.id && inc.runId === runId &&
+    inc.status !== 'resolved' && !state.dismissedIncidentIds.has(String(inc.id)));
+  if (healthState === 'ceiling_warning' || open.some(inc => inc.kind === 'ceiling_warning')) {
+    return '<span class="health-mini-badge warn" title="任务已临近最终硬上限">⏱ 临近上限</span>';
+  }
+  if (healthState === 'budget_warning' || open.some(inc => inc.kind === 'budget_warning')) {
+    return '<span class="health-mini-badge warn" title="任务已达到单轮预算时长">⏱ 已超预算</span>';
+  }
+  if (!h || !healthState || healthState === 'healthy') return '';
+  if (healthState === 'suspected_stall') {
     return `<span class="health-mini-badge warn" title="${escapeHtml(h.detail || '长时间未收到引擎事件')}">⚠ 疑似卡顿</span>`;
   }
-  if (h.state === 'retrying' || h.state === 'transient_retry') {
+  if (healthState === 'retrying' || healthState === 'transient_retry') {
     return `<span class="health-mini-badge info" title="${escapeHtml(h.detail || '瞬时限流退避自愈中')}">↻ 限流自愈</span>`;
   }
-  if (h.state === 'doom_loop') {
+  if (healthState === 'doom_loop') {
     return `<span class="health-mini-badge err" title="${escapeHtml(h.detail || '连续同指纹失败已熔断')}">⛔ 死循环熔断</span>`;
   }
-  if (h.state === 'stall_terminated') {
+  if (healthState === 'stall_terminated') {
     return `<span class="health-mini-badge err" title="${escapeHtml(h.detail || '无响应超时已自动终止')}">⛔ 超时终止</span>`;
   }
-  if (h.state === 'quota_exhausted') {
+  if (healthState === 'quota_exhausted') {
     return `<span class="health-mini-badge err" title="${escapeHtml(h.detail || '引擎额度已耗尽')}">⛔ 额度耗尽</span>`;
   }
   return '';
+}
+
+function pulseSeconds(value) {
+  return value === null || value === undefined || value === '' ? NaN : Number(value);
+}
+
+function formatPulseAgo(seconds) {
+  const n = pulseSeconds(seconds);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n < 60) return `${Math.floor(n)} 秒前`;
+  if (n < 3600) return `${Math.floor(n / 60)} 分钟前`;
+  return `${Math.floor(n / 3600)} 小时前`;
+}
+
+export function renderLivePulseStripHtml(t) {
+  const pulse = t?.livePulse;
+  if (!t || t.isNativeHost || !isStatusActive(t.status) || !pulse || typeof pulse !== 'object') return '';
+  const phaseLabels = {
+    reasoning: '思考中', tool: '工具执行', background: '后台执行', reporting: '汇报中',
+    retry_backoff: '重试退避', waiting_approval: '等待审批', waiting_input: '等待输入', starting: '启动中',
+  };
+  const stopRuleLabels = {
+    budget_grace: '预算宽限', idle_hard_stall: '空闲硬停滞', tool_hard_stall: '工具硬停滞', hard_ceiling: '最终硬上限',
+  };
+  const waiting = pulse.phase === 'waiting_approval' || pulse.phase === 'waiting_input';
+  const warning = Boolean(pulse.budgetWarned || pulse.ceilingWarned || pulse.watchdogState === 'suspected_stall');
+  const idleSeconds = pulseSeconds(pulse.idleSeconds);
+  const transportIdleSeconds = pulseSeconds(pulse.transportIdleSeconds);
+  const showTransport = warning || (Number.isFinite(transportIdleSeconds) && Number.isFinite(idleSeconds) && transportIdleSeconds < idleSeconds);
+  const phaseLabel = phaseLabels[pulse.phase] || '执行中';
+  const waitingText = pulse.waitingOn || phaseLabel;
+  const autoStopSeconds = pulseSeconds(pulse.autoStopInSeconds);
+  let stopText = '';
+  if (waiting) stopText = '等待中·已暂停计时';
+  else if (pulse.stopRule || Number.isFinite(autoStopSeconds)) {
+    const rule = stopRuleLabels[pulse.stopRule] || '自动停止';
+    stopText = `${rule}${Number.isFinite(autoStopSeconds) ? ` · ${Math.max(0, Math.ceil(autoStopSeconds))} 秒后自动停止` : ''}`;
+  }
+  return `<div class="md-live-pulse-strip${warning ? ' is-warning' : ''}" role="status" aria-label="实时执行脉搏">
+    <span class="md-live-pulse-item">最近有效进展 ${escapeHtml(formatPulseAgo(idleSeconds))}</span>
+    ${showTransport ? `<span class="md-live-pulse-item">最近连接 ${escapeHtml(formatPulseAgo(transportIdleSeconds))}</span>` : ''}
+    <span class="md-live-pulse-item md-live-pulse-state">${escapeHtml(waitingText)}</span>
+    ${stopText ? `<span class="md-live-pulse-item md-live-pulse-stop${waiting ? ' is-paused' : ''}">${escapeHtml(stopText)}</span>` : ''}
+  </div>`;
+}
+
+function checkpointToolLabel(tool) {
+  if (typeof tool === 'string') return tool;
+  if (!tool || typeof tool !== 'object') return '未命名工具';
+  return String(tool.title || tool.name || tool.toolName || tool.command || tool.id || '未命名工具');
+}
+
+export function renderCheckpointCardHtml(run) {
+  const checkpoint = run?.checkpoint;
+  if (!checkpoint || typeof checkpoint !== 'object' || !['failed', 'interrupted'].includes(String(run?.status || ''))) return '';
+  const pendingTools = Array.isArray(checkpoint.pendingTools) ? checkpoint.pendingTools : [];
+  const worktree = [checkpoint.branch, checkpoint.worktreePath].filter(Boolean).join(' · ');
+  return `<section class="md-checkpoint-card${checkpoint.hasSideEffects === true ? ' has-side-effects' : ''}" aria-label="断点现场摘要">
+    <div class="md-checkpoint-title">🧭 断点现场 · ${run.status === 'failed' ? '失败前' : '中断前'}执行位置</div>
+    <div class="md-checkpoint-row"><strong>最后完成工具</strong><span>${escapeHtml(checkpointToolLabel(checkpoint.lastCompletedTool || '暂无记录'))}</span></div>
+    ${pendingTools.length ? `<div class="md-checkpoint-row"><strong>未完成操作</strong><ul class="md-checkpoint-tools">${pendingTools.map((tool) => `<li>${escapeHtml(checkpointToolLabel(tool))}</li>`).join('')}</ul></div>` : ''}
+    ${worktree ? `<div class="md-checkpoint-row"><strong>Worktree</strong><span class="md-checkpoint-path">${escapeHtml(worktree)}</span></div>` : ''}
+    ${checkpoint.hasSideEffects === true ? '<div class="md-checkpoint-warning">⚠ 工具可能已产生改动，续跑前请核对现场。</div>' : ''}
+  </section>`;
 }
 
 /** 中断按钮文案：按 cancelCapability 与两阶段状态统一生成（成员行 / 抽屉 / 底栏共用）。 */
