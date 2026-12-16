@@ -13,6 +13,7 @@ import {
   buildCleanChildEnv,
   classifyErrorCategory,
   binaryFingerprint,
+  normalizeApprovalDecision,
   createHeartbeatEmitter,
   settleTurnWithClose,
   startRpcProcess,
@@ -132,18 +133,8 @@ export function resolveCodexSandboxAndApproval(permissionMode, interactionMode) 
 }
 
 function mapDecisionToCodexApproval(decision) {
-  if (!decision) return "decline";
-  if (typeof decision === "object") {
-    if (decision.cancelled) return "cancel";
-    decision = decision.decision || decision.optionId || decision.action || "";
-  }
-  const d = String(decision).trim().toLowerCase();
-  if (d === "cancel" || d === "cancelled") return "cancel";
-  if (d === "reject" || d === "rejected" || d === "decline" || d === "deny") return "decline";
-  if (d === "approve_always" || d === "allow_always" || d === "acceptforsession" || d === "session") {
-    return "acceptForSession";
-  }
-  return ["accept", "approve_once", "allow_once", "allow", "approve"].includes(d) ? "accept" : "decline";
+  const scope = normalizeApprovalDecision(decision);
+  return scope === "session" || scope === "always" ? "acceptForSession" : scope === "once" ? "accept" : "decline";
 }
 
 function mapCodexThreadItemToToolEvent(item, overrideStatus, extra = {}) {
@@ -582,13 +573,15 @@ export function runCodexTurn({
       }
     },
     async onServerRequest(method, params, rpcId) {
-      if (settled || cancelRequested) return undefined;
-      if (
-        method === "item/commandExecution/requestApproval" ||
-        method === "item/fileChange/requestApproval" ||
-        method === "execCommandApproval" ||
-        method === "applyPatchApproval"
-      ) {
+      const legacy = method === "execCommandApproval" || method === "applyPatchApproval";
+      const approval = legacy || method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval";
+      if (!approval && method !== "item/tool/requestUserInput") return undefined;
+      const requestThread = params?.threadId ?? (legacy ? params?.conversationId : undefined);
+      if (settled || cancelRequested || !activeThreadId || !activeTurnId || requestThread !== activeThreadId ||
+          ((!legacy || params?.turnId != null) && params?.turnId !== activeTurnId)) {
+        return method === "item/tool/requestUserInput" ? { answers: {} } : { decision: "decline" };
+      }
+      if (approval) {
         if (autoApprove) return { decision: "accept" };
         if (approvalPolicy === "never" || !onPermissionRequest) return { decision: "decline" };
         const reqId = `perm_${runId || "codex"}_${rpcId}_${crypto.randomUUID().slice(0, 8)}`;
@@ -612,7 +605,7 @@ export function runCodexTurn({
               cwd: params?.cwd,
               options: [
                 { optionId: "approve_once", name: "批准本次", kind: "allow_once" },
-                { optionId: "approve_always", name: "本会话放行", kind: "allow_always" },
+                { optionId: "approve_session", name: "本会话放行", kind: "allow_session" },
                 { optionId: "reject", name: "拒绝", kind: "reject_once" },
               ],
               preview: params,
@@ -923,11 +916,15 @@ export function runCodexTurn({
     },
     async respondPermission(reqId, decision) {
       const resolver = pendingPermissions.get(reqId);
-      if (resolver) resolver(decision);
+      if (settled || cancelRequested || !resolver) return false;
+      resolver(decision);
+      return true;
     },
     async respondQuestion(reqId, answers) {
       const resolver = pendingQuestions.get(reqId);
-      if (resolver) resolver(answers);
+      if (settled || cancelRequested || !resolver) return false;
+      resolver(answers);
+      return true;
     },
     result,
     closed,

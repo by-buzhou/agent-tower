@@ -3,7 +3,7 @@ import { createInterface } from "node:readline";
 import * as crypto from "node:crypto";
 import { assertReadOnlySupport, isInheritedEffort, isInheritedModel, normalizePermissionModeForProvider } from "../catalog.mjs";
 import { ensureMainRoot, nativePath } from "../storage-paths.mjs";
-import { binaryFingerprint, captureNoWindow, spawnNoWindow, buildCleanChildEnv, classifyEngineError, createHeartbeatEmitter, forceKillProcessTree, resolveClaudeBinary, safeCatalogText, safeEngineError } from "./proc-utils.mjs";
+import { normalizeApprovalDecision, binaryFingerprint, captureNoWindow, spawnNoWindow, buildCleanChildEnv, classifyEngineError, createHeartbeatEmitter, forceKillProcessTree, resolveClaudeBinary, safeCatalogText, safeEngineError } from "./proc-utils.mjs";
 
 const CLAUDE_CLI_MODES = new Set(["plan", "default", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
 const HEARTBEAT_INTERVAL_MS = 5000;
@@ -11,7 +11,7 @@ const GRACEFUL_CANCEL_MS = 1500;
 // After a settled `result`, a CLI kept alive only by leftover timers is reaped after this grace period.
 const SETTLED_EXIT_GRACE_MS = 3000;
 const BACKGROUND_LAUNCH_TOOLS = new Set(["Agent", "Task"]);
-const ALLOW_DECISIONS = new Set(["approve_once", "approve", "allow", "allow_once", "accept", "approve_always", "allow_always"]);
+
 const strictMcpProbeCache = new Map();
 
 function probeStrictMcpFlag(bin, cwd) {
@@ -108,8 +108,8 @@ export function runClaudeTurn(opts = {}) {
     async cancel() { cancelled = true; if (handle) await handle.cancel(); },
     async forceKill() { cancelled = true; if (handle) await handle.forceKill(); },
     async steer(text) { return handle ? handle.steer(text) : { supported: false }; },
-    async respondPermission(id, decision) { return handle?.respondPermission(id, decision); },
-    async respondQuestion(id, answers) { return handle?.respondQuestion(id, answers); },
+    async respondPermission(id, decision) { return (await handle?.respondPermission(id, decision)) === true; },
+    async respondQuestion(id, answers) { return (await handle?.respondQuestion(id, answers)) === true; },
   };
 }
 
@@ -235,7 +235,7 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
     if (pending?.kind !== "permission") return false;
     pendingRequests.delete(pending.panelId);
     const d = decisionOf(payload);
-    if (!ALLOW_DECISIONS.has(d)) {
+    if (normalizeApprovalDecision(payload) === "deny") {
       return writeControlResponse(pending.requestId, {
         behavior: "deny", message: payload?.feedback || "Denied by user", interrupt: d === "cancel" || d === "cancelled",
       });
@@ -251,7 +251,7 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
     if (!answers || answers.cancelled) {
       return writeControlResponse(pending.requestId, { behavior: "deny", message: "User declined to answer", interrupt: false });
     }
-    return writeControlResponse(pending.requestId, { behavior: "allow", updatedInput: { ...pending.input, answers } });
+    return writeControlResponse(pending.requestId, { behavior: "allow", updatedInput: { ...pending.input, answers: answers.answers ?? answers } });
   }
 
   function handleControlRequest(event) {
@@ -278,6 +278,7 @@ function startClaudeTurn({ runId, threadId, model, effort, cwd, nativeSessionId,
       ? { requestId: panelId, runId, threadId, provider: "claude-code", kind: "question", title: "Claude 提问",
         questions: Array.isArray(input.questions) ? input.questions : [], toolCallId: request.tool_use_id, rawInput: input }
       : { requestId: panelId, runId, threadId, provider: "claude-code", kind: "permission", title: `允许执行 ${toolName}`,
+        options: [{ kind: "allow_once" }, { kind: "reject_once" }],
         toolName, toolCallId: request.tool_use_id, command: input.command,
         filePaths: input.file_path ? [input.file_path] : undefined, rawInput: input };
     Promise.resolve().then(() => pendingRequests.has(panelId) ? handler(payload) : undefined).then(direct => {

@@ -96,7 +96,7 @@ export function createContextModule(ctx) {
     const target = String(rootConvId || "").trim().toLowerCase();
     if (!target) return true;
     if (!ev || typeof ev !== "object") return false;
-    if (ev.type === "settings_updated" || ev.type === "system_update_changed") return true;
+    if (ev.type === "settings_updated" || ev.type === "providers_updated" || ev.type === "system_update_changed") return true;
     if (ev.type === "project_config_updated") {
       const targetWs = ctx.scopePolicy.configWorkspace({}, target);
       return Boolean(targetWs && ev.workspace && projectPathKey(targetWs) === projectPathKey(ev.workspace));
@@ -114,6 +114,9 @@ export function createContextModule(ctx) {
   }
 
   function emitEvent(eventObj) {
+    if (eventObj.type === "settings_updated" && eventObj.catalogEpoch == null) {
+      eventObj = { ...eventObj, catalogEpoch: ctx.flags.cachedCatalog?.catalogEpoch ?? 0 };
+    }
     if (eventObj?.thread?.id) {
       eventObj = { ...eventObj, thread: ctx.cancellation.withCancelCapability(eventObj.thread) };
     }

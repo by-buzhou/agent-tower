@@ -9,6 +9,7 @@ import {
   assertExternalDispatch,
   OWNER_STARTED_AT,
   foreignRunOwnerPid,
+  normalizeDriverRuntimeRequest,
   projectPathKey,
   isIsolatedWorktreePath,
   makeId,
@@ -111,12 +112,7 @@ export function createExecutionModule(ctx) {
       if (thread?.meta?.isNativeHost || String(req.threadId).startsWith("thr_native_")) continue;
       const run = req.runId ? ctx.db.getRun(req.runId) : null;
       if (ACTIVE_RUN_STATUSES.includes(run?.status) && foreignRunOwnerPid(run)) continue;
-      ctx.db.upsertRuntimeRequest({
-        ...req,
-        status: "cancelled",
-        decision: "cancelled",
-        resolvedAt: Date.now(),
-      });
+      ctx.cancellation.closePendingRequests(thread || { id: req.threadId }, [req.runId]);
     }
   }
 
@@ -547,8 +543,8 @@ export function createExecutionModule(ctx) {
       case "runtime_request_cancelled": {
         const req = ctx.db.getRuntimeRequest(evt.requestId);
         if (req?.runId !== runId || req.status !== "pending") break;
-        ctx.db.upsertRuntimeRequest({ ...req, status: "cancelled", decision: "cancelled", resolvedAt: Date.now() });
-        ctx.turns.publishRuntimeRequestResolution(req, "cancelled");
+        const cancelled = ctx.db.upsertRuntimeRequest({ ...req, status: "cancelled", resolution: { decision: "cancelled" }, resolvedAt: Date.now() });
+        ctx.turns.publishRuntimeRequestResolution(cancelled, "cancelled");
         break;
       }
       case "effective_model": {
@@ -657,7 +653,7 @@ export function createExecutionModule(ctx) {
         const rawToolId = evt.toolCallId || evt.itemId || evt.id || "tool";
         const itemId = rawToolId.startsWith("item_") && itemIds.attemptKey === runId
           ? rawToolId : `item_tool_${itemIds.attemptKey}_${rawToolId}`;
-        ctx.db.upsertTurnItem({
+        const item = ctx.db.upsertTurnItem({
           id: itemId,
           threadId,
           runId,
@@ -668,7 +664,7 @@ export function createExecutionModule(ctx) {
           status: evt.status || "in_progress",
           toolCallId: rawToolId,
           rawInput: evt.rawInput ?? evt.input,
-          rawOutput: evt.rawOutput ?? evt.output,
+          output: evt.output ?? evt.rawOutput,
           diff: evt.diff,
           locations: evt.locations,
           meta: {
@@ -690,7 +686,7 @@ export function createExecutionModule(ctx) {
           title: evt.title || evt.toolName || "Tool Call",
           status: evt.status || "in_progress",
           input: evt.input ?? evt.rawInput,
-          output: evt.output ?? evt.rawOutput ?? "",
+          output: item.output,
           outputDelta: evt.outputDelta,
           diff: evt.diff,
           locations: evt.locations,
@@ -781,28 +777,24 @@ export function createExecutionModule(ctx) {
   function handleDriverRuntimeRequest(thread, run, kind, reqPayload) {
     const threadId = thread.id;
     const runId = run.id;
-    const requestId = reqPayload.requestId || makeId("req");
+    const request = normalizeDriverRuntimeRequest(threadId, run, kind, reqPayload);
     const waitStatus = kind === "user-input" ? "waiting_input" : "waiting_approval";
     if (ctx.flags.dbClosed || !ctx.activeRuns.has(runId)) return;
+    const duplicate = ctx.db.listPendingRequests({ threadId }).find(r =>
+      r.runId === runId && r.kind === kind && (r.logicalKey || r.toolCallId) === request.logicalKey);
+    if (duplicate) {
+      const entry = ctx.activeRuns.get(runId);
+      entry.requestAliases ??= new Map();
+      if (!entry.requestAliases.has(duplicate.id)) entry.requestAliases.set(duplicate.id, new Set());
+      if (duplicate.id !== request.id) entry.requestAliases.get(duplicate.id).add(request.id);
+      return;
+    }
     ctx.watchdog.phase(runId, waitStatus, true);
     const pulseEntry = ctx.activeRuns.get(runId);
     pulseEntry.phase = waitStatus;
     pulseEntry.lastEventAt = Date.now();
 
-    const storedReq = ctx.db.upsertRuntimeRequest({
-      id: requestId,
-      threadId,
-      runId,
-      provider: reqPayload.provider || run.provider,
-      kind,
-      status: "pending",
-      title:
-        reqPayload.title ||
-        reqPayload.message ||
-        (kind === "user-input" ? "Agent Question" : "Permission Approval Required"),
-      toolCallId: reqPayload.toolCallId || null,
-      payload: reqPayload,
-    });
+    const storedReq = ctx.db.upsertRuntimeRequest(request);
 
     ctx.db.upsertRun({ id: runId, threadId, status: waitStatus });
     const waitingThread = ctx.db.upsertThread({ id: threadId, status: waitStatus });
@@ -812,7 +804,7 @@ export function createExecutionModule(ctx) {
       threadId,
       runId,
       workspace: thread.workspace || thread.cwd,
-      requestId,
+      requestId: storedReq.id,
       request: storedReq,
       thread: { ...waitingThread, livePulse: ctx.queries.threadLivePulse(waitingThread) },
     });
@@ -852,16 +844,8 @@ export function createExecutionModule(ctx) {
       !runEntry.steeringRestartPending && !ctx.flags.shuttingDown
       ? ctx.watchdog.retryDelay(state, failure, !ctx.scopePolicy.dispatchBypass({ threadId })) : null;
 
-    // Cancel any leftover pending runtime requests on this run
-    const pendingReqs = ctx.db.listPendingRequests({ threadId }).filter((r) => r.runId === runId);
-    for (const req of pendingReqs) {
-      ctx.db.upsertRuntimeRequest({
-        ...req,
-        status: "cancelled",
-        decision: "run_ended",
-        resolvedAt: Date.now(),
-      });
-    }
+    // Cancel leftover requests without switching a terminating run back to running.
+    ctx.cancellation.closePendingRequests(thread || { id: threadId }, [runId]);
 
     // Seal any streaming items for this run
     const runItems = ctx.db.listTurnItems({ threadId, runId, view: "activity", limit: 500 });

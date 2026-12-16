@@ -455,8 +455,8 @@ export const BUILTIN_EXTENSION_TEMPLATES = Object.freeze([
     protocol: "cli",
     driverKind: "generic-cli",
     command: "aider",
-    args: Object.freeze(["--model", "{{model}}", "--yes-always", "--no-pretty", "--message", "{{prompt}}"]),
-    argsTemplate: "--model {{model}} --yes-always --no-pretty --message {{prompt}}",
+    args: Object.freeze(["--model", "{{model}}", "--no-pretty", "--message", "{{prompt}}"]),
+    argsTemplate: "--model {{model}} --no-pretty --message {{prompt}}",
     envPolicy: "inherit",
     credentialEnvKeys: Object.freeze(["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"]),
     ephemeralSupport: "close-only",
@@ -502,25 +502,6 @@ export function getExtensionCandidatePaths(providerId, extraPaths = []) {
         "/usr/share/zcode/resources/glm/zcode.cjs"
       );
     }
-  } else if (id === "dsh") {
-    const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
-    if (process.platform === "win32") {
-      list.push(path.join(appData, "npm", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"));
-    }
-    if (process.env.npm_config_prefix) {
-      list.push(
-        process.platform === "win32"
-          ? path.join(process.env.npm_config_prefix, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js")
-          : path.join(process.env.npm_config_prefix, "lib", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js")
-      );
-    }
-    if (process.platform !== "win32") {
-      list.push(
-        path.join(home, ".npm-global", "lib", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"),
-        "/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/lib/bin.js",
-        "/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
-      );
-    }
   }
   return [...new Set(list)];
 }
@@ -540,11 +521,11 @@ export function maskHomePrefix(filePath) {
   return normFile;
 }
 
-export function detectExtensionBinary(providerId, command, candidates, protocol) {
+export function detectExtensionBinary(providerId, command, candidates, protocol, { refresh = false } = {}) {
   try {
     if (protocol === "zcode" || (providerId === "dsh" && protocol === "acp")) {
-      const bin = protocol === "zcode" ? resolveZCodeBinary(candidates, command, true) : resolveDshBinary(candidates, command);
-      return { detected: bin.available, binaryPath: bin.resolvedPath };
+      const bin = protocol === "zcode" ? resolveZCodeBinary(candidates, command, true) : resolveDshBinary(candidates, command, { refresh });
+      return { detected: bin.available, binaryPath: bin.resolvedPath, binarySource: bin.source };
     }
     return detectCommandOnSystem(command, candidates);
   } catch { return { detected: false, binaryPath: null }; }
@@ -609,8 +590,11 @@ export function sanitizeExtensionProviderConfig(cfg = {}) {
     ? cfg.ephemeralSupport
     : tpl?.ephemeralSupport || "delete";
   const defaultEfforts = Array.isArray(tpl?.efforts) && tpl.efforts.length > 0 ? [...tpl.efforts] : ["low", "medium", "high"];
-  const preferred = cfg.models?.find?.(m => m?.isDefault) ?? cfg.models?.[0];
-  const defaultModel = String(cfg.defaultModel || (typeof preferred === "string" ? preferred : preferred?.slug || preferred?.id || ""));
+  const available = Array.isArray(cfg.models) ? cfg.models.filter(m => m?.enabled !== false) : [];
+  const preferred = available.find(m => m?.isDefault) ?? available[0];
+  const disabledDefault = Array.isArray(cfg.models) && cfg.models.some(m => m?.enabled === false && (m.slug || m.id) === cfg.defaultModel);
+  const defaultModel = String((!disabledDefault && cfg.models?.length !== 0 && cfg.defaultModel) ||
+    (typeof preferred === "string" ? preferred : preferred?.slug || preferred?.id || ""));
 
   return {
     id,
@@ -620,7 +604,12 @@ export function sanitizeExtensionProviderConfig(cfg = {}) {
     driverKind,
     command: String(cfg.command || tpl?.command || id).trim(),
     args,
-    argsTemplate: typeof cfg.argsTemplate === "string" ? cfg.argsTemplate : args.join(" "),
+    argsTemplate: protocol === "cli" && typeof cfg.argsTemplate === "string" ? cfg.argsTemplate : args.join(" "),
+    ...(protocol === "cli" && Array.isArray(cfg.supportedPermissionModes)
+      ? { supportedPermissionModes: cfg.supportedPermissionModes.filter(mode => typeof mode === "string") } : {}),
+    ...(protocol === "cli" && cfg.permissionFlags && typeof cfg.permissionFlags === "object"
+      ? { permissionFlags: Object.fromEntries(Object.entries(cfg.permissionFlags).filter(([, flags]) =>
+        typeof flags === "string" || Array.isArray(flags) && flags.every(flag => typeof flag === "string"))) } : {}),
     envPolicy,
     credentialEnvKeys,
     ...(Array.isArray(cfg.extraCandidatePaths) ? { extraCandidatePaths: cfg.extraCandidatePaths.filter(p => typeof p === "string" && p.trim()) } : {}),
@@ -654,6 +643,7 @@ export function sanitizeExtensionProviderConfig(cfg = {}) {
             ...(maxOutputTokens > 0 ? { maxOutputTokens } : {}),
             ...(modelEfforts ? { efforts: modelEfforts } : {}),
             ...(modelDefaultEffort ? { defaultEffort: modelDefaultEffort } : {}),
+            ...(m.enabled === false ? { enabled: false } : {}),
             isDefault: slug === defaultModel,
           };
         })
@@ -666,7 +656,7 @@ export function sanitizeExtensionProviderConfig(cfg = {}) {
 /**
  * Inspect all built-in extension templates with binary-only local auto-detection (Zero Dotfile Touch).
  */
-export function listExtensionTemplates({ customProviders = [] } = {}) {
+export function listExtensionTemplates({ customProviders = [], refresh = false } = {}) {
   const savedMap = new Map(
     normalizeCustomProvidersList(customProviders).map((c) => [normalizeProviderId(String(c.id || c.provider)).toLowerCase(), c])
   );
@@ -675,7 +665,7 @@ export function listExtensionTemplates({ customProviders = [] } = {}) {
     const saved = savedMap.get(tpl.id.toLowerCase());
     const { protocol, driverKind } = sanitizeExtensionProviderConfig(saved || tpl);
     const candidates = getExtensionCandidatePaths(tpl.id, saved?.extraCandidatePaths);
-    const binCheck = detectExtensionBinary(tpl.id, saved?.command || tpl.command, candidates, protocol);
+    const binCheck = detectExtensionBinary(tpl.id, saved?.command || tpl.command, candidates, protocol, { refresh });
     const savedPolicy = String(saved?.envPolicy || "").trim().toLowerCase();
     const envPolicy = savedPolicy === "minimal" || savedPolicy === "inherit" ? savedPolicy : tpl.envPolicy || "inherit";
 
@@ -686,7 +676,7 @@ export function listExtensionTemplates({ customProviders = [] } = {}) {
       driverKind,
       command: saved?.command || tpl.command,
       args: Array.isArray(saved?.args) ? [...saved.args] : [...tpl.args],
-      argsTemplate: saved?.argsTemplate || tpl.argsTemplate,
+      argsTemplate: protocol !== "cli" && Array.isArray(saved?.args) ? saved.args.join(" ") : saved?.argsTemplate ?? tpl.argsTemplate,
       envPolicy,
       credentialEnvKeys: [...(tpl.credentialEnvKeys || [])],
       ephemeralSupport: saved?.ephemeralSupport || tpl.ephemeralSupport || "delete",
@@ -695,7 +685,7 @@ export function listExtensionTemplates({ customProviders = [] } = {}) {
       installHint: tpl.installHint,
       detected: Boolean(binCheck.detected),
       binaryDetected: Boolean(binCheck.detected),
-      binaryPath: maskHomePrefix(binCheck.binaryPath),
+      binaryPath: maskHomePrefix(binCheck.binaryPath), binarySource: binCheck.binarySource,
       directoryDetected: false,
       directoryPath: null,
       configured: Boolean(saved),
@@ -1469,9 +1459,9 @@ export async function loadProviderCatalogs({
     if (!clean.enabled) continue;
 
     const tplMatch = findBuiltinExtensionTemplate(clean.id);
-    const binDetect = detectExtensionBinary(normalizeProviderId(clean.id), clean.command, getExtensionCandidatePaths(clean.id, clean.extraCandidatePaths), clean.protocol);
+    const binDetect = detectExtensionBinary(normalizeProviderId(clean.id), clean.command, getExtensionCandidatePaths(clean.id, clean.extraCandidatePaths), clean.protocol, { refresh });
     const rawModels =
-      clean.models.length > 0
+      Array.isArray(rawExt.models)
         ? clean.models
         : tplMatch?.defaultModels?.length
           ? tplMatch.defaultModels
@@ -1514,7 +1504,7 @@ export async function loadProviderCatalogs({
         isDefault: clean.defaultModel ? slug === clean.defaultModel : Boolean(m.isDefault) || idx === 0,
         isCustom: true,
         isLegacy: false,
-        enabled: true,
+        enabled: m.enabled !== false,
         locked: false,
         effortOptionId: effectiveEfforts.length ? "thinking" : undefined,
         efforts: effectiveEfforts,
@@ -1527,6 +1517,8 @@ export async function loadProviderCatalogs({
       };
     });
 
+    const preferred = projectedModels.find(m => m.enabled && m.isDefault) ?? projectedModels.find(m => m.enabled);
+    for (const model of projectedModels) model.isDefault = model === preferred;
     extensionProviders.push({
       id: clean.id,
       provider: clean.id,
@@ -1538,7 +1530,8 @@ export async function loadProviderCatalogs({
       version: binDetect.detected ? "installed" : "custom",
       status: binDetect.detected ? "ready" : "not_installed",
       installed: binDetect.detected,
-      binaryPath: maskHomePrefix(binDetect.binaryPath),
+      binaryPath: maskHomePrefix(binDetect.binaryPath), binarySource: binDetect.binarySource,
+      probedAt: Number(rawExt.updatedAt || 0) || null,
       command: clean.command,
       args: clean.args,
       argsTemplate: clean.argsTemplate,
@@ -1553,7 +1546,7 @@ export async function loadProviderCatalogs({
       permissionModes: listPermissionModesForProvider(clean.id),
       supportedInteractionModes: ["default", "plan"],
       nativeModes: clean.modes,
-      configDefaultModel: clean.defaultModel || projectedModels.find(m => m.isDefault)?.slug,
+      configDefaultModel: preferred?.slug,
       supportsLiveSteer: false,
       supportsSessionResume: clean.protocol === "acp" || clean.protocol === "zcode",
       models: projectedModels,
@@ -1575,7 +1568,7 @@ export async function loadProviderCatalogs({
   latestCatalog = { providers };
   return {
     providers,
-    extensionTemplates: listExtensionTemplates({ customProviders }),
+    extensionTemplates: listExtensionTemplates({ customProviders, refresh: refresh && !extensionProviders.some(p => p.id === "dsh") }),
   };
 }
 
@@ -2013,9 +2006,14 @@ export function buildInitialRosterFromProbe({ binaries = {}, catalog, hostBridge
       if (!provider || ext.enabled === false || !ext.command || !binaryAvailable(binaries[provider]) && !entry?.installed) continue;
       const key = `${group}_${provider.toLowerCase().replace(/[^a-z0-9_-]/g, "_")}`.slice(0, 64);
       if (Object.hasOwn(presets, key)) continue;
-      const first = entry?.models?.[0] || ext.models?.[0];
-      addMember(group, key, provider, entry?.configDefaultModel || ext.defaultModel || first?.slug || first?.id || `${provider}/default`,
-        `${prefix} · ${entry?.displayName || ext.displayName || provider}`, first?.defaultEffort || "high");
+      const models = entry?.models?.length ? entry.models : ext.models ?? [];
+      const available = models.filter(m => m.enabled !== false);
+      if (models.length && !available.length) continue;
+      const preferred = entry?.configDefaultModel || ext.defaultModel;
+      const selected = available.find(m => (m.slug || m.id || m) === preferred) ?? available.find(m => m.isDefault) ?? available[0];
+      const slug = typeof selected === "string" ? selected : selected?.slug || selected?.id;
+      addMember(group, key, provider, slug || preferred || `${provider}/default`,
+        `${prefix} · ${entry?.displayName || ext.displayName || provider}`, selected?.defaultEffort || "high");
     }
   }
   const activePresets = mergeActivePresets(presets, [], { rosterVersion: 2 });
@@ -2208,7 +2206,12 @@ export function resolveRoleTarget({ role, presetKey, target, presets, deletedPre
     else if (provider === "codex") rawModel = ["review", "reviewer", "research"].includes(String(role || effectivePreset.role).toLowerCase()) ? "gpt-6.2-astra" : "gpt-6.2-sol";
     else if (provider === "antigravity") rawModel = "gemini-4-hydrogen";
     else if (provider === "claude-code") rawModel = BUILTIN_CLAUDE_MODELS[0].slug;
-    else { const extCfg = normalizeCustomProvidersList(customProviders).find(c => String(c.id || c.provider).toLowerCase() === provider.toLowerCase()); const tpl = BUILTIN_EXTENSION_TEMPLATES.find(t => t.id.toLowerCase() === provider.toLowerCase()); rawModel = extCfg?.defaultModel || extCfg?.models?.[0]?.slug || extCfg?.models?.[0]?.id || tpl?.defaultModels?.[0]?.slug || `${provider}/default`; }
+    else {
+      const extCfg = normalizeCustomProvidersList(customProviders).find(c => String(c.id || c.provider).toLowerCase() === provider.toLowerCase());
+      const tpl = BUILTIN_EXTENSION_TEMPLATES.find(t => t.id.toLowerCase() === provider.toLowerCase());
+      rawModel = Array.isArray(extCfg?.models) ? sanitizeExtensionProviderConfig(extCfg).defaultModel || ROUTER_DEFAULT_MODEL
+        : extCfg?.defaultModel || tpl?.defaultModels?.[0]?.slug || `${provider}/default`;
+    }
   }
   if (provider === "antigravity" && !isInheritedModel(rawModel)) { const split = splitAgyModelVariant(rawModel); variantEffort = splitAgyModelVariant(requestedModel || rawModel).effort; rawModel = split.model; }
   assertAgySubagentModel(provider, rawModel);

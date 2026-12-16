@@ -13,10 +13,11 @@ import {
   extensionEnvOptions,
   isExtensionDefaultModel,
   gracefulCancelWithEscalation,
+  buildElicitationContent,
   mapAcpPermissionOutcome,
   resolveExternalCommand,
   resolveDshBinary,
-  safeCatalogText,
+  safeCatalogText, safeEngineError,
 } from "./proc-utils.mjs";
 
 const ACP_REFUSAL_STOP_REASONS = new Set(["refusal", "error", "failed"]);
@@ -36,10 +37,10 @@ function flattenAcpConfigOptions(configOptions) {
     Array.isArray(option.options) ? { ...option, options: flattenAcpOptions(option.options).filter(Boolean) } : option) : [];
 }
 
-function startAcpCommand(command, args, { id, cwd, env, candidatePaths, handlers, envOptions }) {
+function startAcpCommand(command, args, { id, cwd, env, candidatePaths, handlers, envOptions, refresh }) {
   let resolved;
   if (id === "dsh") {
-    const bin = resolveDshBinary(candidatePaths, command);
+    const bin = resolveDshBinary(candidatePaths, command, { refresh });
     if (!bin.available) throw new Error("未找到 DeepSeek Harness 可执行程序。");
     resolved = { ...bin, args: [...bin.prefixArgs, ...args] };
   } else {
@@ -47,10 +48,10 @@ function startAcpCommand(command, args, { id, cwd, env, candidatePaths, handlers
   }
   let diagnostic = "";
   const child = startRpcProcess(resolved.command, resolved.args, {
-    cwd, env: buildCleanChildEnv({ ...resolved.env, ...env }, envOptions),
+    cwd, env: buildCleanChildEnv(env, { ...envOptions, protectedEnv: resolved.env }),
   });
   child.rpc.setHandlers({ ...handlers, onStderr: chunk => { diagnostic = (diagnostic + chunk).slice(-8192); } });
-  return { ...child, binaryPath: resolved.resolvedPath || resolved.command, diagnostic: () => diagnostic };
+  return { ...child, binarySource: resolved.source, binaryPath: resolved.resolvedPath || resolved.command, diagnostic: () => diagnostic };
 }
 
 function dshEnv(id, env, permission = "workspace-write") {
@@ -275,7 +276,7 @@ export async function probeAcpProvider({
   credentialEnvKeys,
   cwd,
   timeoutMs = 6000,
-  extraCandidatePaths,
+  extraCandidatePaths, refresh = false, force = false,
 } = {}) {
   cwd = nativePath(cwd || process.env.AGENT_TOWER_DEFAULT_ROOT || ensureMainRoot());
   if (!command || !String(command).trim()) {
@@ -294,7 +295,7 @@ export async function probeAcpProvider({
     },
   };
   const start = args => child = startAcpCommand(command, args, {
-    id, cwd, handlers, env: dshEnv(id, env), candidatePaths: extraCandidatePaths,
+    id, cwd, handlers, refresh: refresh || force, env: dshEnv(id, env), candidatePaths: extraCandidatePaths,
     envOptions: extensionEnvOptions(id, { envPolicy, credentialEnvKeys }),
   });
   try {
@@ -350,7 +351,13 @@ export async function probeAcpProvider({
           }
         }
       } finally {
-        if (needsRestore) await changeModel(extracted.currentModel, 1500).catch(() => {});
+        if (needsRestore) {
+          let notified;
+          onConfigOptions = options => { notified = options; };
+          const restored = await changeModel(extracted.currentModel, 1500);
+          const reported = (notified ?? restored?.configOptions)?.find(o => o?.id === extracted.modelOptionId)?.currentValue;
+          if (restored?.ok === false || reported !== extracted.currentModel) throw new Error("ACP 未确认恢复原模型。");
+        }
       }
     }
     const cleanedModels = probedModels
@@ -362,7 +369,7 @@ export async function probeAcpProvider({
     return {
       ok: true,
       protocol: "acp",
-      binaryPath: child.binaryPath,
+      binaryPath: child.binaryPath, binarySource: child.binarySource,
       agentInfo: initialized.agentInfo || { name: String(command), version: "detected" },
       capabilities: initialized.capabilities || {},
       defaultModel: safeCatalogText(publicModelId(id, extracted.defaultModel)),
@@ -372,7 +379,7 @@ export async function probeAcpProvider({
       effortOptionId: extracted.effortOptionId,
     };
   } catch (err) {
-    return { ok: false, protocol: "acp", binaryPath: child?.binaryPath || null, ...classifyAcpError(err, initialized, command) };
+    return { ok: false, protocol: "acp", binaryPath: child?.binaryPath || null, binarySource: child?.binarySource, ...classifyAcpError(err, initialized, command, child?.diagnostic()) };
   } finally {
     if (session) await closeAcpSession(child.rpc, session.sessionId, initialized.capabilities, true);
     await child?.close();
@@ -438,7 +445,7 @@ export function runGenericAcpTurn({
   const rawArgs = parseArgsInput(providerConfig.args ?? (provider === "dsh" ? ["--profile", "acp"] : ["acp"]));
   let child, rpc, initialized, initHandshakeMs;
   let openedSession = false;
-  let configOptions;
+  let configOptions, modeUpdate;
   let effectiveModel;
 
   let settled = false;
@@ -493,7 +500,13 @@ export function runGenericAcpTurn({
       emitHeartbeat(params?.update?.sessionUpdate || method, foreignSession);
       if (foreignSession) return;
       const u = method === "session/update" ? params?.update : params;
+      if ((method === "current_mode_update" || u?.sessionUpdate === "current_mode_update") &&
+          boundSessionId && params?.sessionId === boundSessionId) {
+        modeUpdate = { value: u.currentModeId ?? u.modeId };
+        return;
+      }
       if ((method === "config_option_update" || u?.sessionUpdate === "config_option_update") && Array.isArray(u?.configOptions)) {
+        if (!boundSessionId || params?.sessionId !== boundSessionId) return;
         configOptions = flattenAcpConfigOptions(u.configOptions);
         if (promptSent) reportEffectiveModel();
         return;
@@ -540,7 +553,8 @@ export function runGenericAcpTurn({
           };
 
           const { text, diff } = extractAcpToolTextAndDiff(u.content);
-          const output = typeof u.rawOutput === "string" ? u.rawOutput : text || prev.output;
+          const output = typeof u.rawOutput === "string" ? u.rawOutput : text ||
+            (u.rawOutput != null ? JSON.stringify(u.rawOutput) : prev.output);
 
           const updated = {
             ...prev,
@@ -583,7 +597,7 @@ export function runGenericAcpTurn({
     },
     async onServerRequest(method, params, rpcId) {
       if (method === "session/request_permission") {
-        if (settled || (params?.sessionId && params.sessionId !== boundSessionId)) return { outcome: { outcome: "cancelled" } };
+        if (settled || cancelRequested || (params?.sessionId && params.sessionId !== boundSessionId)) return { outcome: { outcome: "cancelled" } };
         const options = Array.isArray(params?.options) ? params.options : [];
         if (autoApprove) return { outcome: mapAcpPermissionOutcome("allow", options) };
         if ((provider === "dsh" && planning) || !onPermissionRequest) return { outcome: mapAcpPermissionOutcome(undefined, options) };
@@ -591,7 +605,8 @@ export function runGenericAcpTurn({
         return new Promise((resolve) => {
           pendingPermissions.set(reqId, (decision) => {
             pendingPermissions.delete(reqId);
-            resolve({ outcome: mapAcpPermissionOutcome(decision, options) });
+            const { sessionScopeFallback, ...outcome } = mapAcpPermissionOutcome(decision, options);
+            resolve({ outcome });
           });
 
           Promise.resolve()
@@ -620,14 +635,15 @@ export function runGenericAcpTurn({
       }
 
       if (method === "elicitation/create") {
-        if (settled || (params?.sessionId && params.sessionId !== boundSessionId)) return { action: "decline" };
+        if (settled || cancelRequested || (params?.sessionId && params.sessionId !== boundSessionId)) return { action: "decline" };
         if (!onQuestionRequest) return { action: "decline" };
         const reqId = `ques_${runId || provider}_${rpcId}_${crypto.randomUUID().slice(0, 8)}`;
         return new Promise((resolve) => {
           pendingQuestions.set(reqId, (answers) => {
             pendingQuestions.delete(reqId);
-            if (!answers || answers.cancelled) resolve({ action: "decline" });
-            else resolve({ action: "accept", content: answers.content || answers });
+            const content = !answers || answers.cancelled || answers.action === "decline"
+              ? null : buildElicitationContent(answers, params?.requestedSchema);
+            resolve(content ? { action: "accept", content } : { action: "decline" });
           });
           Promise.resolve(
             onQuestionRequest({
@@ -636,6 +652,7 @@ export function runGenericAcpTurn({
               threadId,
               provider,
               message: params?.message || "",
+              questions: params?.questions, toolCallId: params?.toolCallId,
               schema: params?.requestedSchema,
             })
           )
@@ -672,6 +689,7 @@ export function runGenericAcpTurn({
         mcpServers: inheritHostMcp === true ? mcpServers : undefined, resumeTimeoutMs: 12000,
         allowNewSessionFallback: provider === "dsh" && Boolean(freshSessionPrompt),
       });
+      if (!opened.resumed) configOptions = undefined;
       openedSession = true;
       boundSessionId = opened.sessionId;
       const sessionRes = opened.sessionData;
@@ -686,69 +704,81 @@ export function runGenericAcpTurn({
 
       configOptions ??= flattenAcpConfigOptions(sessionRes.configOptions);
 
-      // 1. Apply model selection (prefer configOption 'model', fallback 'session/set_model')
-      let appliedModel;
+      const modelOption = () => configOptions.find(o => o.id === "model" || o.category === "model");
+      let legacyModel = !modelOption() ? sessionRes.models?.currentModelId : undefined;
+      const updateConfig = async (method, params) => {
+        const before = configOptions;
+        const beforeMode = modeUpdate;
+        const result = await rpc.request(method, { sessionId: boundSessionId, ...params }, 5000);
+        if (method === "session/set_mode") {
+          const mode = modeUpdate !== beforeMode ? modeUpdate.value : result?.currentModeId ?? result?.modeId ?? result?.modes?.currentModeId;
+          if (mode !== params.modeId) throw new Error("ACP 未确认权限模式，未发送任务。");
+        }
+        // An in-flight update can supersede the snapshot returned by the request.
+        if (result?.ok === false) throw new Error("ACP 引擎拒绝了配置变更。");
+        if (configOptions !== before) return;
+        const reported = result?.models?.currentModelId ?? result?.currentModelId;
+        if (Array.isArray(result?.configOptions)) {
+          configOptions = flattenAcpConfigOptions(result.configOptions);
+        } else if (method === "session/set_model" && reported != null && modelOption()) {
+          const opt = modelOption();
+          configOptions = before.map(o => o === opt ? { ...opt, currentValue: reported } : o);
+        }
+        if (reported != null || method === "session/set_model") legacyModel = reported;
+      };
+      const setOption = async (option, value) => {
+        const before = configOptions;
+        await updateConfig("session/set_config_option", { configId: option.id, value });
+        if (configOptions === before || configOptions.find(o => o.id === option.id)?.currentValue !== value) {
+          throw new Error("ACP 引擎未应用指定配置 " + option.id + "，未发送任务。");
+        }
+      };
+      let target;
+      const switchError = reason => Object.assign(new Error(
+        provider + " 引擎未能切换到模型 " + model + "。" + reason + " 本次未发送任务。"
+      ), { code: "ACP_MODEL_SWITCH_FAILED" });
+      const verifyModel = () => {
+        const reported = modelOption()?.currentValue ?? legacyModel;
+        if (target && reported !== target) {
+          throw switchError("会话未确认目标模型。");
+        }
+      };
       if (model && !isExtensionDefaultModel(provider, model)) {
-        const modelOpt = configOptions.find((o) => o?.id === "model" || o?.category === "model");
-        const target = provider === "dsh"
-          ? resolveDshModel(String(model), extractModelsAndOptionsFromAcpSession({ ...sessionRes, configOptions }, provider))
-          : model;
-        const switchError = () => Object.assign(new Error("ACP 引擎未能切换到指定模型。"), { code: "ACP_MODEL_SWITCH_FAILED" });
-        if (!target) throw switchError();
-        let modelApplied = (modelOpt?.currentValue ?? sessionRes.models?.currentModelId) === target;
-        if (!modelApplied) {
-          if (modelOpt?.id) {
-            try {
-              const before = configOptions;
-              const r = await rpc.request("session/set_config_option", {
-                sessionId: boundSessionId,
-                configId: modelOpt.id,
-                value: target,
-              }, 5000);
-              if (configOptions === before && Array.isArray(r?.configOptions)) configOptions = flattenAcpConfigOptions(r.configOptions);
-              const reported = configOptions.find(o => o.id === modelOpt.id)?.currentValue;
-              modelApplied = !Array.isArray(r?.configOptions) || !reported || reported === target;
-            } catch {}
-          }
-          if (!modelApplied) {
-            try {
-              await rpc.request("session/set_model", { sessionId: boundSessionId, modelId: target }, 5000);
-            } catch {
-              throw switchError();
+        const meta = extractModelsAndOptionsFromAcpSession({ ...sessionRes, configOptions }, provider);
+        const opt = modelOption();
+        target = provider === "dsh" ? resolveDshModel(String(model), meta) : model;
+        if (!target || (meta.models.length && !meta.models.some(m => m.slug === target) && meta.currentModel !== target)) {
+          const index = rawArgs.indexOf("--profile");
+          const profile = index < 0 ? rawArgs.find(arg => arg.startsWith("--profile=")) : "--profile " + rawArgs[index + 1];
+          throw switchError("当前会话（" + (profile || "未指定 --profile") + "）的可用模型列表中没有该模型或名称有歧义。");
+        }
+        if ((opt?.currentValue ?? legacyModel) !== target) {
+          try {
+            let legacy = !opt?.id;
+            if (!legacy) {
+              try { await setOption(opt, target); }
+              catch (err) {
+                if (Number(err.rpcCode) !== -32601) throw err;
+                legacy = true;
+              }
             }
-          }
+            if (legacy) {
+              await updateConfig("session/set_model", { modelId: target });
+            }
+          } catch (err) { throw switchError(safeEngineError(err)); }
         }
-        appliedModel = target;
+        verifyModel();
       }
 
-      // 2. Apply effort / thinking level if supported
+      let chosen;
       if (effort && !isInheritedEffort(effort)) {
-        const effOpt = configOptions.find(
-          (o) =>
-            o?.id === "thinking" ||
-            o?.id === "thought_level" ||
-            o?.id === "effort" ||
-            o?.id === "reasoning_effort" ||
-            o?.id === "reasoningEffort" ||
-            o?.category === "thought_level"
-        );
-        if (effOpt && Array.isArray(effOpt.options) && effOpt.options.length > 0) {
-          const allowed = effOpt.options
-            .map((o) => o?.value ?? o?.id).filter((v) => typeof v === "string");
-          const chosen = allowed.length ? normalizeEffortForTarget(provider, model, effort, allowed) : undefined;
-          if (chosen && effOpt.currentValue !== chosen) {
-            try {
-              await rpc.request("session/set_config_option", {
-                sessionId: boundSessionId,
-                configId: effOpt.id,
-                value: chosen,
-              });
-            } catch {}
-          }
-        }
+        const opt = findAcpEffortOption(configOptions);
+        const allowed = opt?.options?.map(o => o?.value ?? o?.id).filter(v => typeof v === "string" && v);
+        chosen = allowed?.length ? normalizeEffortForTarget(provider, model, effort, allowed) : undefined;
+        if (chosen && opt.currentValue !== chosen) await setOption(opt, chosen);
       }
 
-      // 3. Apply permission / plan mode
+      // Mode choices can change after a model or effort update.
       const meta = extractModelsAndOptionsFromAcpSession({ ...sessionRes, configOptions }, provider);
       const targetMode = mapGenericModeFromPermission(nativePermission, interactionMode, meta.modes);
       const modeOpt = configOptions.find((o) => o?.id === "mode" || o?.category === "mode");
@@ -761,18 +791,9 @@ export function runGenericAcpTurn({
       }
       if (targetMode && currentMode !== targetMode) {
         if (modeOpt) {
-          const response = await rpc.request("session/set_config_option", {
-            sessionId: boundSessionId,
-            configId: modeOpt.id,
-            value: targetMode,
-          }, 5000);
-          const reported = response?.configOptions?.find(option => option.id === modeOpt.id)?.currentValue;
-          if (reported && reported !== targetMode) throw new Error("该 ACP 引擎未应用指定权限模式，未发送任务。");
+          await setOption(modeOpt, targetMode);
         } else {
-          await rpc.request("session/set_mode", {
-            sessionId: boundSessionId,
-            modeId: targetMode,
-          }, 5000);
+          await updateConfig("session/set_mode", { modeId: targetMode });
         }
       }
 
@@ -787,7 +808,12 @@ export function runGenericAcpTurn({
         };
       }
 
-      reportEffectiveModel(appliedModel ?? configOptions.find(o => o.id === "model" || o.category === "model")?.currentValue ?? sessionRes.models?.currentModelId);
+      verifyModel();
+      const finalEffort = findAcpEffortOption(configOptions);
+      if (chosen && finalEffort && finalEffort.currentValue !== chosen) {
+        throw new Error("ACP 切换模式后思考档位发生变化，未发送任务。");
+      }
+      reportEffectiveModel(modelOption()?.currentValue ?? legacyModel);
       promptSent = true;
       const requestedPrompt = resolveSessionPrompt(prompt, freshSessionPrompt, opened.resumed);
       const promptText = provider === "dsh" && planning
@@ -847,7 +873,7 @@ export function runGenericAcpTurn({
         };
       }
 
-      const classification = classifyAcpError(err, initialized, rawCommand);
+      const classification = classifyAcpError(err, initialized, rawCommand, child?.diagnostic());
       emit({ type: "error", message: classification.error, ...classification });
 
       return {
@@ -901,11 +927,15 @@ export function runGenericAcpTurn({
     },
     async respondPermission(reqId, decision) {
       const r = pendingPermissions.get(reqId);
-      if (r) r(decision);
+      if (settled || cancelRequested || !r) return false;
+      r(decision);
+      return true;
     },
     async respondQuestion(reqId, answers) {
       const r = pendingQuestions.get(reqId);
-      if (r) r(answers);
+      if (settled || cancelRequested || !r) return false;
+      r(answers);
+      return true;
     },
     result,
     closed,

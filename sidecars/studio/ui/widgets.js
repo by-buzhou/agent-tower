@@ -261,40 +261,39 @@ export function toggleSpecBadge(btn) {
   if (panel) panel.hidden = !open;
   return true;
 }
-export function renderRuntimeRequestCard(req) {
+export function renderRuntimeRequestCard(req, surface = 'drawer') {
   const thread = state.threadsMap.get(req.threadId);
   const threadLabel = thread ? thread.title : req.threadId || '子 Agent';
 
   if (req.kind === 'question') {
-    const qList = req.questions && req.questions.length ? req.questions : [{ question: req.title, options: req.options, multiSelect: req.multiSelect }];
-    const firstQ = qList[0] || {};
-    const opts = Array.isArray(firstQ.options) ? firstQ.options : req.options || [];
-    const inputType = firstQ.multiSelect || req.multiSelect ? 'checkbox' : 'radio';
-
-    return `
-        <div class="request-card" data-req-id="${escapeHtml(req.id)}">
-          <div class="req-header">
-            <span>❓ 待补充决策 · ${escapeHtml(threadLabel)}</span>
-            <span style="font-size:11px;font-weight:400;">${formatTimeShort(req.createdAt)}</span>
-          </div>
-          <div style="font-size:12.5px;">${escapeHtml(firstQ.question || req.title)}</div>
-          <div class="question-options-list">
-            ${opts
-            .map((opt, idx) => {
-              const label = typeof opt === 'string' ? opt : opt.label || opt.value || opt.text || `选项 ${idx + 1}`;
-              const val = typeof opt === 'string' ? opt : opt.value ?? opt.label ?? label;
-              return `<label class="q-opt-label"><input type="${inputType}" name="qopt_${escapeHtml(req.id)}" value="${escapeHtml(String(val))}" /><span>${escapeHtml(label)}</span></label>`;
-            })
-            .join('')}
-          </div>
-          <div style="display:flex;gap:6px;">
-            <input type="text" class="text-input req-free-input" data-req-input="${escapeHtml(req.id)}" placeholder="或直接输入补充说明..." />
-            <button type="button" class="hdr-primary-btn" data-req-action="answer" data-req-id="${escapeHtml(req.id)}">提交回复</button>
-          </div>
-        </div>
-      `;
+    const fields = Object.entries(req.schema?.properties || {}).map(([id, field]) => ({
+      id, question: field?.title || field?.description || id, multiSelect: field?.type === 'array',
+      options: field?.enum || field?.items?.enum || (field?.type === 'boolean' ? ['true', 'false'] : []),
+    }));
+    const questions = req.questions?.length ? req.questions : fields.length ? fields : [{ question: req.title, options: req.options }];
+    return `<div class="request-card" data-req-id="${escapeHtml(req.id)}">
+      <div class="req-header">❓ 待补充决策 · ${escapeHtml(threadLabel)}</div>
+      ${questions.map((q, i) => {
+        const key = q.id ?? fields[i]?.id ?? q.question ?? String(i);
+        const inputType = q.multiSelect || req.multiSelect ? 'checkbox' : 'radio';
+        const opts = Array.isArray(q.options) ? q.options : [];
+        return `<div data-question-key="${escapeHtml(String(key))}">
+          <div>${escapeHtml(q.question || q.title || req.title)}</div>
+          <div class="question-options-list">${opts.map((opt, idx) => {
+            const label = opt?.label ?? opt?.value ?? opt?.text ?? opt ?? idx + 1;
+            return `<label class="q-opt-label"><input type="${inputType}" name="qopt_${escapeHtml(surface)}_${escapeHtml(req.id)}_${i}" value="${escapeHtml(String(opt?.value ?? label))}" /><span>${escapeHtml(String(label))}</span></label>`;
+          }).join('')}</div>
+          <input type="text" class="text-input req-free-input" data-req-input="${escapeHtml(req.id)}" placeholder="或直接输入补充说明..." />
+        </div>`;
+      }).join('')}
+      <button type="button" class="hdr-primary-btn" data-req-action="answer" data-req-id="${escapeHtml(req.id)}">提交回复</button>
+    </div>`;
   }
 
+  const scopes = (req.options || []).map(o => String(o?.kind || o?.optionId || o).replaceAll('-', '_').toLowerCase());
+  const once = scopes.some(s => ['once', 'allow', 'approve', 'allow_once', 'approve_once', 'accept'].includes(s));
+  const session = scopes.some(s => ['session', 'allow_session', 'allowsession', 'approve_session', 'acceptforsession'].includes(s))
+    || (req.provider === 'zcode' && once);
   return `
       <div class="request-card" data-req-id="${escapeHtml(req.id)}">
         <div class="req-header">
@@ -304,8 +303,8 @@ export function renderRuntimeRequestCard(req) {
         <div style="font-size:12.5px;">${escapeHtml(req.title)}</div>
         ${req.preview ? `<pre class="req-preview">${escapeHtml(req.preview)}</pre>` : ''}
         <div class="req-btn-row">
-          <button type="button" class="hdr-primary-btn" data-req-action="approve_once" data-req-id="${escapeHtml(req.id)}">✓ 批准本次</button>
-          <button type="button" class="ghost-xs-btn" data-req-action="approve_session" data-req-id="${escapeHtml(req.id)}">✓✓ 本会话自动放行</button>
+          ${once ? `<button type="button" class="hdr-primary-btn" data-req-action="approve_once" data-req-id="${escapeHtml(req.id)}">✓ 批准本次</button>` : ''}
+          ${session ? `<button type="button" class="ghost-xs-btn" data-req-action="approve_session" data-req-id="${escapeHtml(req.id)}">✓✓ 本会话放行</button>` : ''}
           <button type="button" class="ghost-xs-btn danger-txt" data-req-action="reject" data-req-id="${escapeHtml(req.id)}">✗ 拒绝并打回</button>
         </div>
       </div>

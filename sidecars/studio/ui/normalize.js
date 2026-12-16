@@ -186,6 +186,23 @@ export function normalizeModelTokenLimit(value) {
   return Number.isSafeInteger(n) && n > 0 ? n : 0;
 }
 
+export function extensionArgsText(src) {
+  if (src.protocol === 'cli' && typeof src.argsTemplate === 'string') return src.argsTemplate;
+  if (!Array.isArray(src.args)) return src.argsTemplate || '';
+  // 回填时保留 argv 边界，尤其是带空格的 Windows 路径。
+  return src.args.map(arg => arg && !/[\s"']/.test(arg) ? arg : '"' + String(arg).replaceAll('"', '""') + '"').join(' ');
+}
+
+function extensionProbeFields(src) {
+  return {
+    binarySource: String(src.binarySource || ''),
+    binaryPath: String(src.binaryPath || ''),
+    probedAt: Number(src.probedAt || src.updatedAt || 0),
+    probeError: String(src.probeError || ''),
+    probeStale: Boolean(src.probeStale),
+  };
+}
+
 export function normalizeExtensionList(rawTemplates, rawCustom) {
   const tplMap = new Map();
   for (const b of BUILTIN_EXTENSION_TEMPLATES_UI) {
@@ -220,8 +237,8 @@ export function normalizeExtensionList(rawTemplates, rawCustom) {
       protocol,
       driverKind,
       command: rt.command || prev.command || id,
-      args: Array.isArray(rt.args) ? rt.args : prev.args || [],
-      argsTemplate: rt.argsTemplate || prev.argsTemplate || '',
+      args: Array.isArray(rt.args) ? rt.args : rt.argsTemplate ? undefined : prev.args,
+      argsTemplate: extensionArgsText({ ...prev, ...rt, protocol, args: rt.args }),
       envPolicy: normalizeExtEnvPolicy(rt.envPolicy, prev.envPolicy || 'inherit'),
       credentialEnvKeys: Array.isArray(rt.credentialEnvKeys) ? rt.credentialEnvKeys : prev.credentialEnvKeys || [],
       ephemeralSupport: rt.ephemeralSupport === 'close-only' || rt.ephemeralSupport === 'delete'
@@ -265,6 +282,7 @@ export function normalizeExtensionList(rawTemplates, rawCustom) {
         contextWindow: normalizeModelTokenLimit(m.contextWindow ?? m.maxContextTokens),
         ...(maxOut ? { maxOutputTokens: maxOut } : {}),
         efforts: Array.isArray(m.efforts) ? m.efforts : rc.efforts || tplRef?.efforts || ['low', 'medium', 'high'],
+        ...(m.enabled === false ? { enabled: false } : {}),
         ...(m.defaultEffort ? { defaultEffort: String(m.defaultEffort) } : {}),
         ...(m.isDefault !== undefined ? { isDefault: Boolean(m.isDefault) } : {}),
       };
@@ -275,17 +293,17 @@ export function normalizeExtensionList(rawTemplates, rawCustom) {
       protocol,
       driverKind,
       command: rc.command || tplRef?.command || id,
-      args: Array.isArray(rc.args) ? rc.args : tplRef?.args || [],
-      argsTemplate: rc.argsTemplate || tplRef?.argsTemplate || '',
+      args: Array.isArray(rc.args) ? rc.args : rc.argsTemplate ? undefined : tplRef?.args,
+      argsTemplate: extensionArgsText({ ...tplRef, ...rc, protocol, args: rc.args }),
       envPolicy,
       credentialEnvKeys: Array.isArray(rc.credentialEnvKeys) ? rc.credentialEnvKeys : tplRef?.credentialEnvKeys || [],
       ephemeralSupport,
       enabled: rc.enabled !== false,
       configured: true,
       detected: Boolean(rc.detected ?? tplRef?.detected),
-      binaryPath: String(rc.binaryPath || tplRef?.binaryPath || ''),
+      ...extensionProbeFields({ binaryPath: tplRef?.binaryPath, binarySource: tplRef?.binarySource, ...rc }),
       ...(rc.defaultModel ? { defaultModel: String(rc.defaultModel) } : {}),
-      models: normModels.length > 0 ? normModels : tplRef?.defaultModels || [{ id: 'default', name: '默认模型' }],
+      models: Array.isArray(rc.models) ? normModels : tplRef?.defaultModels || [{ id: 'default', name: '默认模型' }],
       efforts: Array.isArray(rc.efforts) && rc.efforts.length ? rc.efforts : tplRef?.efforts || ['low', 'medium', 'high'],
       envKeys: Array.isArray(rc.envKeys) ? rc.envKeys : rc.env && typeof rc.env === 'object' ? Object.keys(rc.env) : [],
     };
@@ -300,6 +318,7 @@ export function normalizeExtensionList(rawTemplates, rawCustom) {
       t.command = entry.command;
       t.args = entry.args;
       t.argsTemplate = entry.argsTemplate;
+      Object.assign(t, extensionProbeFields(entry));
       t.envPolicy = entry.envPolicy;
       t.ephemeralSupport = entry.ephemeralSupport;
       t.defaultModels = entry.models;
@@ -308,10 +327,41 @@ export function normalizeExtensionList(rawTemplates, rawCustom) {
     }
   }
 
+  // 旧版事件可能只带配置。已移除的内置模板只保留安装探测信息。
+  const configured = new Set(customArr.map(entry => entry.id));
+  for (const builtin of BUILTIN_EXTENSION_TEMPLATES_UI) {
+    const tpl = tplMap.get(builtin.id);
+    if (tpl.configured && !configured.has(builtin.id)) {
+      const { detected, binaryPath, binarySource } = tpl;
+      tplMap.set(builtin.id, { ...builtin, detected, binaryPath, binarySource, configured: false, enabled: false });
+    }
+  }
   return {
     templates: Array.from(tplMap.values()),
     customProviders: customArr,
   };
+}
+
+// 仅收到设置时，旧目录只保留内置引擎，扩展由最新设置整表重建。
+export function rebuildExtensionCatalog() {
+  const core = state.providers.filter(p => !p.isExtension);
+  return normalizeProvidersCatalog(core.length ? core : null, state.customProviders);
+}
+
+export function applyProviderSnapshot(data) {
+  if (Number.isSafeInteger(data.catalogEpoch)) {
+    if (data.catalogEpoch < state.catalogEpoch) return false;
+    state.catalogEpoch = data.catalogEpoch;
+  }
+  const custom = data.customProviders ?? data.settings?.customProviders;
+  const templates = data.extensionTemplates ?? data.settings?.extensionTemplates;
+  if (custom || templates || !state.extensionTemplates.length) {
+    const norm = normalizeExtensionList(templates ?? state.extensionTemplates, custom ?? state.customProviders);
+    state.extensionTemplates = norm.templates;
+    state.customProviders = norm.customProviders;
+  }
+  if (data.providers) state.providers = normalizeProvidersCatalog(data.providers, state.customProviders);
+  else if (custom || !state.providers.length) state.providers = rebuildExtensionCatalog();
 }
 
 export function normalizeProvidersCatalog(rawProviders, customProviders = state.customProviders) {
@@ -327,6 +377,9 @@ export function normalizeProvidersCatalog(rawProviders, customProviders = state.
   }
 
   const byProvider = new Map();
+  const authoritative = new Set();
+  const savedById = new Map((customProviders || []).filter(Boolean).map(ext => [normalizeProviderId(ext.id), ext]));
+  for (const core of FALLBACK_PROVIDERS) savedById.delete(core.id);
   if (!rawProviders) {
     for (const fb of FALLBACK_PROVIDERS) {
       byProvider.set(fb.id, {
@@ -348,6 +401,11 @@ export function normalizeProvidersCatalog(rawProviders, customProviders = state.
 
   for (const rawP of incomingList) {
     const pid = normalizeProviderId(rawP.id || rawP.provider || rawP.driverKind);
+    const saved = savedById.get(pid);
+    if (saved?.enabled === false || rawP.enabled === false) {
+      authoritative.add(pid);
+      continue;
+    }
     if (!byProvider.has(pid)) {
       byProvider.set(pid, {
         id: pid,
@@ -365,6 +423,13 @@ export function normalizeProvidersCatalog(rawProviders, customProviders = state.
       });
     }
     const targetP = byProvider.get(pid);
+    if (targetP.isExtension) {
+      const src = { ...saved, ...rawP };
+      Object.assign(targetP, extensionProbeFields(src), {
+        protocol: src.protocol, command: src.command, args: src.args, argsTemplate: extensionArgsText(src),
+        disabledModelIds: new Set((saved?.models || []).filter(m => m.enabled === false).map(m => m.id || m.slug)),
+      });
+    }
     if (pid === 'antigravity') {
       targetP.name = 'Antigravity (宿主原生)';
       targetP.isNativeHost = true;
@@ -375,19 +440,25 @@ export function normalizeProvidersCatalog(rawProviders, customProviders = state.
     targetP.catalogSource = String(rawP.catalogSource || '');
     targetP.configDefaultModel = String(rawP.configDefaultModel || '');
     targetP.configDefaultEffort = String(rawP.configDefaultEffort || '');
-    targetP.probedAt = Number(rawP.probedAt || 0);
+    if (!targetP.isExtension) targetP.probedAt = Number(rawP.probedAt || 0);
     targetP.version = String(rawP.version || '');
     targetP.installed = rawP.installed !== false;
     if (Array.isArray(rawP.permissionModes) && rawP.permissionModes.length) targetP.permissionModes = rawP.permissionModes;
     if (Array.isArray(rawP.hostPermissionModes) && rawP.hostPermissionModes.length) targetP.hostPermissionModes = rawP.hostPermissionModes;
 
     const rawModels = Array.isArray(rawP.models) ? rawP.models : [];
-    if (rawModels.length > 0) {
+    if (Array.isArray(rawP.models)) {
+      authoritative.add(pid);
       targetP.modelsMap = new Map();
     }
     for (const rm of rawModels) {
-      const mid = String(rm.id || rm.slug || rm.model || rm.value || '').trim();
+      const mid = String(typeof rm === 'string' ? rm : rm.id || rm.slug || rm.model || rm.value || '').trim();
       if (!mid || (pid === 'antigravity' && !isAllowedAgySubagentModel(mid))) continue;
+      if (targetP.isExtension && rm.enabled === false) targetP.disabledModelIds.add(mid);
+      if (targetP.disabledModelIds?.has(mid)) {
+        targetP.modelsMap.delete(mid);
+        continue;
+      }
       const existing = targetP.modelsMap.get(mid) || {};
       let efforts =
         rm.efforts ||
@@ -421,9 +492,8 @@ export function normalizeProvidersCatalog(rawProviders, customProviders = state.
     }
   }
 
-  for (const ext of customProviders || []) {
-    if (!ext || ext.enabled === false) continue;
-    const pid = normalizeProviderId(ext.id);
+  for (const [pid, ext] of savedById) {
+    if (ext.enabled === false || authoritative.has(pid)) continue;
     if (!byProvider.has(pid)) {
       byProvider.set(pid, {
         id: pid,
@@ -434,9 +504,11 @@ export function normalizeProvidersCatalog(rawProviders, customProviders = state.
         catalogSource: 'extension',
         configDefaultModel: '',
         configDefaultEffort: '',
-        probedAt: 0,
+        ...extensionProbeFields(ext),
+        protocol: ext.protocol, command: ext.command, args: ext.args, argsTemplate: extensionArgsText(ext),
         version: '',
         installed: Boolean(ext.detected ?? true),
+        disabledModelIds: new Set(),
         modelsMap: new Map(),
       });
     }
@@ -445,11 +517,16 @@ export function normalizeProvidersCatalog(rawProviders, customProviders = state.
     pEntry.available = true;
     pEntry.isExtension = !['kimi-code', 'codex', 'antigravity', 'claude-code'].includes(pid);
     if (!pEntry.catalogSource) pEntry.catalogSource = 'extension';
-    const extModels = Array.isArray(ext.models) && ext.models.length
+    const extModels = Array.isArray(ext.models)
       ? ext.models
       : [{ id: 'default', name: `${ext.name || pid} 默认模型` }];
     for (const em of extModels) {
       const mid = String(em.id || em.slug || em || 'default');
+      if (em.enabled === false) pEntry.disabledModelIds.add(mid);
+      if (pEntry.disabledModelIds.has(mid)) {
+        pEntry.modelsMap.delete(mid);
+        continue;
+      }
       if (!pEntry.modelsMap.has(mid)) {
         const effs = Array.isArray(em.efforts) ? em.efforts : ext.efforts || ['low', 'medium', 'high'];
         const maxOut = normalizeModelTokenLimit(em.maxOutputTokens);
@@ -471,8 +548,11 @@ export function normalizeProvidersCatalog(rawProviders, customProviders = state.
   const out = [];
   for (const p of byProvider.values()) {
     const models = Array.from(p.modelsMap.values());
+    if (p.isExtension && !p.modelsMap.has(p.configDefaultModel)) {
+      p.configDefaultModel = models.find(m => m.isDefault)?.id || models[0]?.id || '';
+    }
     if (models.length === 0 && p.id === 'antigravity') models.push(...FALLBACK_PROVIDERS.find(p => p.id === 'antigravity').models);
-    if (models.length === 0) {
+    if (models.length === 0 && !p.isExtension) {
       models.push({
         id: 'default',
         name: `${p.name} Default`,
@@ -492,6 +572,11 @@ export function normalizeProvidersCatalog(rawProviders, customProviders = state.
       configDefaultModel: p.configDefaultModel || '',
       configDefaultEffort: p.configDefaultEffort || '',
       probedAt: Number(p.probedAt || 0),
+      ...(p.isExtension ? {
+        ...extensionProbeFields(p),
+        disabledModelIds: p.disabledModelIds,
+        protocol: p.protocol, command: p.command, args: p.args, argsTemplate: p.argsTemplate,
+      } : {}),
       version: p.version || '',
       installed: p.installed !== false,
       permissionModes: sanitizePermissionModeList(p.permissionModes, p.id),
@@ -1207,6 +1292,10 @@ export function normalizeRuntimeRequest(raw) {
     threadId: String(raw.threadId || raw.thread_id || ''),
     rootConversationId: String(raw.rootConversationId || raw.conversationId || ''),
     runId: String(raw.runId || ''),
+    provider: String(raw.provider || ''),
+    logicalKey: String(raw.logicalKey || raw.toolCallId || id),
+    toolCallId: String(raw.toolCallId || ''),
+    schema: raw.schema ?? raw.requestedSchema ?? null,
     kind: kind.includes('question') || kind.includes('elicitation') || kind.includes('input') ? 'question' : 'approval',
     status: String(raw.status || 'pending'),
     title: String(raw.title || raw.prompt || raw.question || (kind === 'question' ? '子 Agent 请求补充决策' : '敏感工具执行权限审批')),

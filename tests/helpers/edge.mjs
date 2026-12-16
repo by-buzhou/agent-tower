@@ -157,6 +157,8 @@ async function launchShared() {
     '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
     '--disable-extensions', '--disable-sync', '--disable-component-update', '--disable-breakpad', '--disable-crash-reporter',
     '--disable-gpu', '--window-size=900,700', `--user-data-dir=${profile}`, '--remote-debugging-port=0',
+    // Windows Edge 兼容层重启会让受管 PID 提前退出，并留下无法回收的浏览器。
+    ...(process.platform === 'win32' && path.basename(exe).toLowerCase() === 'msedge.exe' ? ['--edge-skip-compat-layer-relaunch'] : []),
     ...(process.platform !== 'win32' ? ['--password-store=basic', '--use-mock-keychain'] : []),
     ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] : []),
     'about:blank',

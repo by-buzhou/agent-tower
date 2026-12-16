@@ -30,19 +30,26 @@ function loginHint(method) {
   return safeEngineError(method?.description || method?.name || method?.id, "");
 }
 
-export function classifyAcpError(err, initialized, command) {
-  const detail = safeEngineError(err);
+export function classifyAcpError(err, initialized, command, diagnostic = "") {
+  let detail = safeEngineError(err);
+  if (diagnostic && (detail.length < 40 || /(?:Internal error|Engine (?:RPC )?request failed|stdout closed|process exited)\b/i.test(detail))) {
+    const tail = diagnostic.trim().split(/\r?\n/).slice(-4).reverse()
+      .map(line => safeEngineError(line, "")).find(line => line && !/^\s*at\s/.test(line));
+    if (tail && !detail.includes(tail)) detail = safeEngineError(detail + " — " + tail);
+  }
   if (["ACP_PROTOCOL_UNSUPPORTED", "ACP_MODEL_SWITCH_FAILED", "ACP_PLAN_MODE_UNSUPPORTED", "ACP_SESSION_RESUME_UNSUPPORTED"].includes(err?.code)) {
     return { error: detail, code: err.code, category: "validation_error", isRetryable: false };
   }
   if (Number(err?.rpcCode) === -32000 || isEngineAuthenticationError(detail) ||
       /auth(?:entication)?[ _-]required|unauthenticated|not (?:logged in|authenticated|signed in)|requires authentication|authentication or authorization failed|(?:authentication|login|sign.in) (?:failed|required)|please (?:log|sign) in|\b401\b/i.test(detail)) {
-    const methods = err?.rpcData?.authMethods ?? initialized?.authMethods;
+    const methods = initialized?.authMethods;
     const hints = Array.isArray(methods) ? methods.map(loginHint).filter(Boolean) : [];
     const error = `ACP 引擎需要登录。请在终端完成认证后重试。 ${hints.join(" / ") || `打开 ${path.basename(String(command || "ACP"))} CLI，按提示登录。`}`;
     return { error, code: "ACP_AUTH_REQUIRED", category: "permission_error", isRetryable: false };
   }
-  return { error: detail, ...classifyEngineError(err, err?.rpcCode) };
+  const status = err?.status ?? err?.rpcData?.status ?? err?.rpcData?.statusCode;
+  const classification = classifyEngineError({ message: detail, status, code: err?.code, retryAfterMs: err?.retryAfterMs }, err?.rpcCode);
+  return { error: detail, ...classification };
 }
 
 export async function resumeOrCreateAcpSession(rpc, {

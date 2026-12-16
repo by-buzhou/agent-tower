@@ -255,7 +255,7 @@ export function runAgyTurn({
     },
     async onServerRequest(method, params, rpcId) {
       if (method === "session/request_permission") {
-        if (settled || (params?.sessionId && params.sessionId !== boundSessionId)) return { outcome: { outcome: "cancelled" } };
+        if (settled || cancelRequested || (params?.sessionId && params.sessionId !== boundSessionId)) return { outcome: { outcome: "cancelled" } };
         const options = Array.isArray(params?.options) ? params.options : [];
         if (skipPermissionsFlag) return { outcome: mapAcpPermissionOutcome("allow", options) };
         if (!onPermissionRequest) return { outcome: mapAcpPermissionOutcome(undefined, options) };
@@ -264,7 +264,8 @@ export function runAgyTurn({
           pendingPermissions.set(reqId, (decision) => {
             pendingPermissions.delete(reqId);
             promptTimers?.resume();
-            resolve({ outcome: mapAcpPermissionOutcome(decision, options) });
+            const { sessionScopeFallback, ...outcome } = mapAcpPermissionOutcome(decision, options);
+            resolve({ outcome });
           });
 
           promptTimers?.pause();
@@ -521,9 +522,11 @@ export function runAgyTurn({
     },
     async respondPermission(reqId, decision) {
       const resolver = pendingPermissions.get(reqId);
-      if (resolver) resolver(decision);
+      if (settled || cancelRequested || !resolver) return false;
+      resolver(decision);
+      return true;
     },
-    async respondQuestion(_reqId, _answers) {},
+    async respondQuestion() { return false; },
     result,
     closed,
   };

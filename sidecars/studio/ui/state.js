@@ -213,8 +213,8 @@ export const BUILTIN_EXTENSION_TEMPLATES_UI = [
     name: 'Aider CLI',
     protocol: 'cli',
     command: 'aider',
-    args: ['--model', '{{model}}', '--yes-always', '--message', '{{prompt}}'],
-    argsTemplate: '--model {{model}} --yes-always --message {{prompt}}',
+    args: ['--model', '{{model}}', '--message', '{{prompt}}'],
+    argsTemplate: '--model {{model}} --message {{prompt}}',
     description: '经典 Git 结对编程 CLI，通过通用参数占位符模板非交互式驱动。',
     defaultModels: [{ id: 'sonnet', name: 'Aider Default' }],
     efforts: ['low', 'medium', 'high'],
@@ -629,7 +629,8 @@ export const state = {
   deletedPresets: [],
   extensionTemplates: [...BUILTIN_EXTENSION_TEMPLATES_UI],
   // 扩展模板按需懒加载：首屏不拉取，首次进入「扩展平台」子页或打开扩展向导时静默拉取一次（pending 为在途 Promise）
-  extensionTemplatesLoad: { loaded: false, failed: false, pending: null },
+  catalogEpoch: 0,
+  extensionTemplatesLoad: { scanToken: 0, loaded: false, failed: false, pending: null },
   customProviders: [],
   editingExtId: '',
   reviewDraft: {

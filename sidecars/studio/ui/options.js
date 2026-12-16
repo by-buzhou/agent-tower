@@ -80,7 +80,7 @@ function modelOptions(providerId, selectedModel) {
   const options = [];
   if (p.id !== 'antigravity') options.push({ value: ROUTER_DEFAULT_MODEL, label: '🔗 跟随客户端默认' +
     (p.configDefaultModel ? ` (当前: ${shortenModelName(p.configDefaultModel)})` : ' (CC Switch / config.toml)') });
-  if (selectedModel && (p.id !== 'antigravity' || isAllowedAgySubagentModel(selectedModel)) &&
+  if (selectedModel && !p.disabledModelIds?.has(selectedModel) && (p.id !== 'antigravity' || isAllowedAgySubagentModel(selectedModel)) &&
       ![ROUTER_DEFAULT_MODEL, CUSTOM_MODEL_PROMPT_VALUE].includes(selectedModel) && !p.models.some(m => m.id === selectedModel)) {
     options.push({ value: selectedModel, label: `📌 自定义: ${selectedModel}` });
   }
@@ -190,6 +190,7 @@ export function reconcileModelSelection(targetObj) {
     rawModel &&
     rawModel !== ROUTER_DEFAULT_MODEL &&
     rawModel !== CUSTOM_MODEL_PROMPT_VALUE &&
+    !prov.disabledModelIds?.has(rawModel) &&
     (prov.id !== 'antigravity' || isAllowedAgySubagentModel(rawModel)) &&
     !isBuiltinModelOfOtherProvider(prov.id, rawModel)
   ) {
@@ -198,6 +199,7 @@ export function reconcileModelSelection(targetObj) {
     const fallbackMod =
       prov.models.find((m) => m.isDefault) || prov.models[0];
     if (fallbackMod) targetObj.model = fallbackMod.id;
+    else if (prov.isExtension) targetObj.model = ROUTER_DEFAULT_MODEL;
   }
 
   const effs = getAvailableEffortsForSelection(prov, targetObj.model);

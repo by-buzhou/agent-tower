@@ -601,7 +601,7 @@ export function createQueriesModule(ctx) {
     includeTemp = false,
   } = {}) {
     ctx.context.updateHostContext({ appDataDir, agentApiExe, projectId });
-    const catalog = await ctx.catalogSettings.ensureCatalog();
+    let catalog = await ctx.catalogSettings.ensureCatalog();
     await ctx.catalogSettings.ensureInitialRoster({ catalog });
 
     const rawConvId = String(conversationId || "").trim();
@@ -718,6 +718,7 @@ export function createQueriesModule(ctx) {
         startedAt: r.startedAt,
       }));
 
+    if (catalog !== ctx.flags.cachedCatalog) catalog = await ctx.catalogSettings.ensureCatalog();
     const extensionTemplates = enrichExtensionTemplates(
       catalog.extensionTemplates ||
         listExtensionTemplates({ customProviders: ctx.db.getSettings().customProviders })
@@ -750,6 +751,7 @@ export function createQueriesModule(ctx) {
       suggestedConversationId,
       bindingRequired: !rootConvId,
       workspace: effectiveWorkspace || null,
+      catalogEpoch: catalog.catalogEpoch,
       providers: catalog.providers,
       extensionTemplates,
       customProviders: config.settings.customProviders,

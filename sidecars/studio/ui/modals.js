@@ -8,11 +8,11 @@ import { setText } from './dom-guards.js';
 import { EMPTY_MEMBER_FALLBACK, PRESET_ROUTE_FIELDS, activeGroupMembers, currentOrchestrationMode, fallbackGroupPreset, getEffectiveCwd, isModeStageEnabled, isPresetInActivePool, listDispatchablePresets, preferredGroupPreset, recomputeScopedStats, state } from './state.js';
 import { scheduleRender } from './render.js';
 import { describeRpcError, relayHostActionPrompts, relayHostPrompt, requiresHostDispatch, rpcCall, showToast } from './net.js';
-import { normalizeModelTokenLimit, normalizeProviderId, normalizeProvidersCatalog, normalizeThread, presetDispatchRoute } from './normalize.js';
+import { extensionArgsText, normalizeModelTokenLimit, normalizeProviderId, normalizeThread, presetDispatchRoute } from './normalize.js';
 import { formatEffortDisplay, formatModelDisplay, formatProviderBadge, getRoleIcon } from './widgets.js';
-import { buildEffortOptionsHtml, buildModelOptionsHtml, buildPermissionOptionsHtml, buildProviderOptionsHtml, populateLinkedSelectTrio, syncComposerSelects } from './options.js';
+import { buildEffortOptionsHtml, buildModelOptionsHtml, buildPermissionOptionsHtml, buildProviderOptionsHtml, populateLinkedSelectTrio } from './options.js';
 import { ensureDispatchAllowedInteractive, refreshThreadsList } from './stream.js';
-import { parseArgsInput, parseEnvInput, parseModelsTextarea, refreshExtensionProviders, setSettingsPane } from './config-view.js';
+import { applyExtensionSave, dshProfileHint, extensionProbeSummary, parseArgsInput, parseEnvInput, parseModelsTextarea, retainModelChoices, setSettingsPane } from './config-view.js';
 import { setActiveView } from './nav.js';
 import { openMemberDrawer } from './members-view.js';
 import { showDispatchBypassedToast, stageGateMessage } from './composer.js';
@@ -450,6 +450,7 @@ function cacheWizardModelMeta(wizard, id, models, defaultModel) {
       contextWindow: normalizeModelTokenLimit(m.contextWindow ?? m.maxContextTokens),
       ...(maxOut ? { maxOutputTokens: maxOut } : {}),
       ...(Array.isArray(m.efforts) ? { efforts: m.efforts.map(String) } : {}),
+      ...(m.enabled === false ? { enabled: false } : {}),
       ...(m.defaultEffort ? { defaultEffort: String(m.defaultEffort) } : {}),
       ...(m.isDefault !== undefined ? { isDefault: Boolean(m.isDefault) } : {}),
     });
@@ -511,7 +512,7 @@ export function openExtensionWizard(extId = '') {
     if (envPolicyEl) envPolicyEl.value = src.envPolicy === 'minimal' ? 'minimal' : 'inherit';
     if (enabledEl) enabledEl.checked = custom ? custom.enabled !== false : true;
     if (cmdEl) cmdEl.value = src.command || src.id;
-    if (argsEl) argsEl.value = src.argsTemplate || (Array.isArray(src.args) ? src.args.join(' ') : '');
+    if (argsEl) argsEl.value = extensionArgsText(src);
     const mList = src.models || src.defaultModels || [];
     cacheWizardModelMeta(wizard, extId, mList, src.defaultModel);
     if (modelsEl) {
@@ -548,17 +549,31 @@ export async function probeWizardExtension() {
   const idEl = document.getElementById('ext-id');
   const id = idEl?.value.trim() || '';
   const wizard = state.extensionWizard;
-  const isCurrent = () => state.extensionWizard === wizard && idEl?.value.trim() === id;
   const protocol = normalizeWizardExtProtocol(document.getElementById('ext-protocol')?.value);
   const envPolicy = document.getElementById('ext-env-policy')?.value === 'minimal' ? 'minimal' : 'inherit';
   const command = document.getElementById('ext-command')?.value.trim() || '';
   const argsRaw = document.getElementById('ext-args')?.value.trim() || '';
-  const envObj = parseEnvInput(document.getElementById('ext-env')?.value || '');
+  const envText = document.getElementById('ext-env')?.value || '';
+  const envObj = parseEnvInput(envText);
   const probeBox = document.getElementById('ext-probe-result');
   const modelsEl = document.getElementById('ext-models');
   const effortsEl = document.getElementById('ext-efforts');
   const probeBtn = document.getElementById('btn-ext-probe');
 
+  const isCurrent = () => {
+    if (state.extensionWizard !== wizard || idEl?.value.trim() !== id) return false;
+    if (command === document.getElementById('ext-command')?.value.trim() &&
+        argsRaw === document.getElementById('ext-args')?.value.trim() &&
+        protocol === normalizeWizardExtProtocol(document.getElementById('ext-protocol')?.value) &&
+        envPolicy === (document.getElementById('ext-env-policy')?.value === 'minimal' ? 'minimal' : 'inherit') &&
+        envText === (document.getElementById('ext-env')?.value || '')) return true;
+    if (probeBox) probeBox.textContent = '配置已变更，请重新探测。';
+    return false;
+  };
+  const details = res => [
+    extensionProbeSummary({ ...res, id, protocol, command, args: parseArgsInput(argsRaw), argsTemplate: argsRaw }),
+    dshProfileHint(id),
+  ].filter(Boolean).join('\n');
   if (!command) {
     showToast('请先填写可执行命令或路径', 'error');
     return;
@@ -581,11 +596,11 @@ export async function probeWizardExtension() {
       env: envObj,
       cwd: getEffectiveCwd() || undefined,
       force: true,
-    });
+    }).then(result => retainModelChoices(id, result));
 
     if (!isCurrent()) return;
     const ok = res?.ok !== false && res?.reachable !== false && res?.available !== false && !res?.error;
-    const models = Array.isArray(res?.models) ? res.models : [];
+    const models = ok && Array.isArray(res?.models) ? res.models : [];
     if (ok && models.length > 0) {
       cacheWizardModelMeta(wizard, id, models, res?.defaultModel);
     }
@@ -600,7 +615,7 @@ export async function probeWizardExtension() {
         .filter(Boolean)
         .join('\n');
     }
-    if (Array.isArray(res?.efforts) && res.efforts.length > 0 && effortsEl) {
+    if (ok && Array.isArray(res?.efforts) && res.efforts.length > 0 && effortsEl) {
       effortsEl.value = res.efforts.join(', ');
     }
     const agentLabel = res?.agentInfo?.name
@@ -611,11 +626,12 @@ export async function probeWizardExtension() {
       probeBox.textContent = ok
         ? `✅ 握手探测成功！引擎: ${agentLabel}\n发现模型数: ${models.length}${models.length ? '（已自动填入下方模型列表）' : ''}`
         : `⚠️ 探测返回提示: ${res?.error || res?.message || '未检测到有效响应，请核对路径或参数'}`;
+      probeBox.textContent += '\n' + details(res);
     }
     if (ok) showToast(`⚡ 握手成功，拉取到 ${models.length} 款模型`, 'success');
   } catch (err) {
     if (!isCurrent()) return;
-    if (probeBox) probeBox.textContent = `❌ 握手探测失败: ${err.message}`;
+    if (probeBox) probeBox.textContent = `❌ 握手探测失败: ${err.message}\n${details()}`;
     showToast(describeRpcError(err), 'error');
   } finally {
     if (probeBtn && state.extensionWizard === wizard) probeBtn.disabled = false;
@@ -660,6 +676,7 @@ export async function saveWizardExtension() {
   }
 
   try {
+    const args = parseArgsInput(argsRaw);
     const saved = await rpcCall('saveExtensionProvider', {
       id,
       name,
@@ -668,8 +685,8 @@ export async function saveWizardExtension() {
       driverKind: wizardExtDriverKind(protocol),
       envPolicy,
       command,
-      args: parseArgsInput(argsRaw),
-      argsTemplate: protocol === 'cli' ? argsRaw : undefined,
+      args,
+      argsTemplate: protocol === 'cli' ? argsRaw : args.join(' '),
       models,
       ...(defaultModel ? { defaultModel } : {}),
       ...(wizard?.ephemeralSupport?.id === rawId ? { ephemeralSupport: wizard.ephemeralSupport.value } : {}),
@@ -678,12 +695,7 @@ export async function saveWizardExtension() {
       enabled,
     });
     if (state.extensionWizard === wizard) document.getElementById('ext-modal-backdrop').hidden = true;
-    await refreshExtensionProviders(true);
-    if (saved?.providers) {
-      state.providers = normalizeProvidersCatalog(saved.providers, state.customProviders);
-    }
-    syncComposerSelects();
-    scheduleRender();
+    await applyExtensionSave(saved);
     showToast(`🧩 扩展平台「${name}」已保存，可直接在控制台及调度面板选用`, 'success');
   } catch (err) {
     showToast(describeRpcError(err), 'error');

@@ -61,7 +61,78 @@ function compileFile(file) {
   }
 }
 
+function assertStudioArchitecture(studio) {
+  const ui = path.join(studio, "ui");
+  if (!fs.existsSync(ui)) return;
+  const entry = path.join(studio, "app.js");
+  const graph = new Map([[entry, []]]);
+  for (const file of fs.readdirSync(ui, { withFileTypes: true })) {
+    if (!/\.js$/i.test(file.name)) continue;
+    if (!file.isFile() || !/^[a-z0-9-]+\.js$/.test(file.name)) throw Error("非法 Studio 模块名 " + file.name);
+    graph.set(path.join(ui, file.name), []);
+  }
+
+  const dom = /\b(?:window|document|location|sessionStorage|localStorage)\b/;
+  for (const [file, deps] of graph) {
+    const source = fs.readFileSync(file, "utf8");
+    if (file === entry && source.trimEnd().split(/\r?\n/).length > 300) throw Error("Studio app.js 超过 300 行");
+    // 只解析，不执行前端代码。旧版 Node 的语法检查回退路径也需要检查静态导入。
+    const mod = vm.SourceTextModule && new vm.SourceTextModule(source, { identifier: file });
+    // 提取依赖时保留说明符。检查标识符时屏蔽注释和普通字面量，避免把文案当作代码。
+    const imports = mod?.dependencySpecifiers ?? Array.from(source.matchAll(/^\s*(?:import|export)\s+(?:[^;]*?\bfrom\s*)?["']([^"']+)["']/gm), m => m[1]);
+    const code = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\x60(?:\\.|[^\x60\\$]|\$(?!\{))*\x60/g, " ");
+    if ((mod?.hasTopLevelAwait?.() ?? /^await\b/m.test(code)) ||
+        /\b(?:require|import)\s*\(|^\s*export\s+let\b/m.test(code)) {
+      throw Error(file + " 禁止顶层 await、require、动态 import 或 export let");
+    }
+    for (const spec of imports) {
+      const target = path.resolve(path.dirname(file), spec);
+      if (!/^\.\/(?:ui\/)?[a-z0-9-]+\.js$/.test(spec) || !graph.has(target) || target === entry) {
+        throw Error(file + " 非法或缺失的 Studio 导入 " + spec);
+      }
+      deps.push(target);
+    }
+    // 模块级函数体的右花括号独占一行。只检查函数声明之外的 DOM 访问，包含跨行初始化。
+    const top = code.replace(/^(?:export\s+)?(?:async\s+)?function\s+[^\n]*\{\s*\n[\s\S]*?^}/gm, "");
+    if (/^\s*(?:window|document|location|sessionStorage|localStorage)\s*[.[]/m.test(top) ||
+        /^(?:export\s+)?(?:const|let)\s+\w+\s*=\s*(?:(?!=>)[^;\n])*?\b(?:window|document|location|sessionStorage|localStorage)\b/m.test(top)) {
+      throw Error(file + " 存在顶层 DOM 访问");
+    }
+    if (file === entry) continue;
+    const name = path.basename(file);
+    if (name === "permissions.js" && (deps.length || dom.test(code))) throw Error("permissions.js 必须为零 DOM 依赖的叶子模块");
+    if (name === "custom-select.js" && deps.length) throw Error("custom-select.js 不得反向依赖其他模块");
+    if (name === "render.js" && deps.some(dep => /(?:-view|composer|modals)\.js$/.test(dep))) throw Error("render.js 不得依赖具体视图");
+    // IIFE 仅支持声明式子模块。按源码约定，顶层声明从行首开始。
+    for (const line of top.split("\n")) {
+      if (!/^\S/.test(line) || /^[}\])]/.test(line)) continue;
+      if (!/^(?:import|export|async function|function|const|let)\s/.test(line)) {
+        throw Error(file + " 存在顶层副作用 " + line.slice(0, 80));
+      }
+    }
+  }
+  const visiting = new Set(), done = new Set();
+  function visit(file) {
+    if (done.has(file)) return;
+    if (visiting.has(file)) throw Error("Studio 模块循环依赖 " + file);
+    visiting.add(file);
+    for (const dep of graph.get(file)) visit(dep);
+    visiting.delete(file);
+    done.add(file);
+  }
+  for (const file of graph.keys()) visit(file);
+
+  const html = fs.readFileSync(path.join(studio, "index.html"), "utf8").replace(/<!--[\s\S]*?-->/g, "");
+  const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)];
+  const expected = ["./preload.js", "./app.js"];
+  if (scripts.length !== 2 || scripts.some(([, attrs, body], i) =>
+    body.trim() || /^\s*src\s*=\s*(["'])([^"']+)\1\s*$/i.exec(attrs)?.[2] !== expected[i])) {
+    throw Error("Studio index.html 仅允许依次加载 preload.js 和 app.js 两个经典脚本");
+  }
+}
+
 function assertArchitecture(dir) {
+  assertStudioArchitecture(path.join(dir, "sidecars", "studio"));
   const root = path.join(dir, "core", "orchestrator.mjs");
   const modules = path.join(dir, "core", "orchestrator");
   if (fs.existsSync(root) && fs.existsSync(modules)) {
@@ -94,6 +165,17 @@ function assertArchitecture(dir) {
     const packageVersion = JSON.parse(fs.readFileSync(packageFile, "utf8")).version;
     if (pluginVersion !== packageVersion) {
       throw Error(`版本不一致：plugin.json=${pluginVersion}，package.json=${packageVersion}`);
+    }
+  }
+
+  for (const suite of ["unit", "integration"]) {
+    const suiteDir = path.join(dir, "tests", suite);
+    if (!fs.existsSync(suiteDir)) continue;
+    for (const entry of fs.readdirSync(suiteDir, { recursive: true, withFileTypes: true })) {
+      if (!entry.isDirectory() && /^v0\d+.*\.test\.mjs$/i.test(entry.name)) {
+        const file = path.relative(dir, path.join(entry.parentPath, entry.name));
+        throw Error(`${file}: 禁止新建版本号命名测试文件，请合并至稳定领域测试`);
+      }
     }
   }
 

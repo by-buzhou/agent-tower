@@ -89,10 +89,10 @@ export function createCancellationModule(ctx) {
   function closePendingRequests(thread, runIds = null, onEffect = () => {}) {
     for (const req of ctx.db.listPendingRequests({ threadId: thread.id })) {
       if (runIds && !runIds.includes(req.runId)) continue;
-      ctx.db.upsertRuntimeRequest({ ...req, status: "cancelled", decision: "cancelled", resolvedAt: Date.now() });
+      ctx.db.upsertRuntimeRequest({ ...req, status: "cancelled", resolution: { decision: "run_ended" }, resolvedAt: Date.now() });
       onEffect();
       ctx.context.emitEvent({ type: "runtime_request_resolved", threadId: thread.id, runId: req.runId,
-        workspace: thread.workspace || thread.cwd, requestId: req.id, decision: "cancelled" });
+        workspace: thread.workspace || thread.cwd, requestId: req.id, status: "cancelled", decision: "run_ended" });
     }
   }
 
@@ -447,6 +447,7 @@ export function createCancellationModule(ctx) {
 
   return {
     cancelTask,
+    closePendingRequests,
     computeCancelCapability,
     deleteThread,
     describeRunOwner,

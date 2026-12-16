@@ -1008,11 +1008,16 @@ export function renderGlobalRequestsBanner() {
   const reqs = getScopedRequests();
   if (reqs.length === 0) {
     banner.hidden = true;
+    banner._requestCards = '';
     banner.innerHTML = '';
     return;
   }
   banner.hidden = false;
-  banner.innerHTML = reqs.map((req) => renderRuntimeRequestCard(req)).join('');
+  const html = reqs.map(req => renderRuntimeRequestCard(req, 'banner')).join('');
+  if (banner._requestCards !== html) {
+    banner.innerHTML = html;
+    banner._requestCards = html;
+  }
 }
 
 export function renderComposerState() {

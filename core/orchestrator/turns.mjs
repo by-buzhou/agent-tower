@@ -933,20 +933,21 @@ export function createTurnsModule(ctx) {
   }
 
   function publishRuntimeRequestResolution(req, decision) {
-    const remaining = ctx.db.listPendingRequests({ threadId: req.threadId });
-    if (remaining.length === 0 && ctx.activeRunByThread.get(req.threadId) === req.runId) {
-      ctx.watchdog.phase(req.runId, "running");
+    const remaining = ctx.db.listPendingRequests({ threadId: req.threadId }).find(r => r.runId === req.runId);
+    if (ctx.activeRunByThread.get(req.threadId) === req.runId) {
+      const status = !remaining ? "running" : remaining.kind === "user-input" ? "waiting_input" : "waiting_approval";
+      ctx.watchdog.phase(req.runId, status, Boolean(remaining));
       const pulseEntry = ctx.activeRuns.get(req.runId);
       if (pulseEntry && (pulseEntry.phase === "waiting_approval" || pulseEntry.phase === "waiting_input")) {
-        pulseEntry.phase = "reasoning";
+        pulseEntry.phase = remaining ? status : "reasoning";
         pulseEntry.lastEventAt = Date.now();
       }
-      ctx.db.upsertRun({ id: req.runId, threadId: req.threadId, status: "running" });
-      ctx.db.upsertThread({ id: req.threadId, status: "running" });
+      ctx.db.upsertRun({ id: req.runId, threadId: req.threadId, status });
+      ctx.db.upsertThread({ id: req.threadId, status });
     }
     const thread = ctx.db.getThread(req.threadId);
     ctx.context.emitEvent({ type: "runtime_request_resolved", threadId: req.threadId, runId: req.runId,
-      workspace: thread?.workspace || thread?.cwd, requestId: req.id, decision,
+      workspace: thread?.workspace || thread?.cwd, requestId: req.id, decision, status: req.status,
       thread: thread && { ...thread, livePulse: ctx.queries.threadLivePulse(thread) } });
     return thread;
   }
@@ -976,33 +977,31 @@ export function createTurnsModule(ctx) {
       params.action ??
       (params.approved === false ? "reject" : params.approved === true ? "approve_once" : undefined);
 
-    if (reqRecord.kind === "user-input") {
-      const answersPayload = params.answers ?? params.response ?? params.content ?? {};
-      if (runEntry?.handle) {
-        if (await runEntry.handle.respondQuestion(reqRecord.id, answersPayload) === false) throw staleRequest();
-      }
-      decisionValue = decisionValue || "answered";
-    } else {
-      decisionValue = decisionValue || "reject";
-      if (runEntry?.handle) {
-        if (await runEntry.handle.respondPermission(reqRecord.id, {
-          decision: decisionValue,
-          optionId: params.optionId,
-          feedback: params.feedback,
-        }) === false) throw staleRequest();
-      }
-    }
+    const question = reqRecord.kind === "user-input";
+    const structured = params.answers && typeof params.answers === "object" && Object.keys(params.answers).length
+      ? params.answers : undefined;
+    const freeText = params.response || params.text || (typeof params.answers === "string" ? params.answers : undefined);
+    const answers = structured && freeText ? { answers: structured, response: freeText, text: params.text || freeText }
+      : structured ?? freeText ?? params.content ?? {};
+    decisionValue ||= question ? "answered" : "reject";
+    const deliver = id => question ? runEntry.handle.respondQuestion?.(id, answers)
+      : runEntry.handle.respondPermission?.(id, { decision: decisionValue, optionId: params.optionId, feedback: params.feedback });
+    const ids = [reqRecord.id, ...(runEntry.requestAliases?.get(reqRecord.id) ?? [])];
+    if (ids.length === 1) {
+      if ((await deliver(reqRecord.id)) !== true) throw staleRequest();
+    } else if (!(await Promise.all(ids.map(deliver))).every(value => value === true)) throw staleRequest();
+    runEntry.requestAliases?.delete(reqRecord.id);
     if (ctx.db.getRuntimeRequest(reqRecord.id)?.status !== "pending") throw staleRequest();
 
     const finalDecision = typeof decisionValue === "string" ? decisionValue : JSON.stringify(decisionValue);
     const resolvedReq = ctx.db.upsertRuntimeRequest({
       ...reqRecord,
       status: "resolved",
-      resolution: params.answers ?? params.response ?? { decision: finalDecision, optionId: params.optionId },
+      resolution: question ? answers : { decision: finalDecision, optionId: params.optionId },
       resolvedAt: Date.now(),
     });
 
-    const updatedThread = publishRuntimeRequestResolution(reqRecord, finalDecision);
+    const updatedThread = publishRuntimeRequestResolution(resolvedReq, finalDecision);
 
     return {
       resolved: true,

@@ -2507,8 +2507,8 @@ export function runAgyNativeTurn(opts = {}) {
       }
       return { supported: false };
     },
-    async respondPermission() {},
-    async respondQuestion() {},
+    async respondPermission() { return false; },
+    async respondQuestion() { return false; },
     result,
   };
 }

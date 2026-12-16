@@ -21,7 +21,7 @@ import {
   roleMemberGroup,
 } from "../catalog.mjs";
 import { resolveProjectRootSync, settingsWriteScope } from "../global-settings.mjs";
-import { resolveExternalCommand } from "../engines/proc-utils.mjs";
+import { resolveDshBinary, resolveZCodeBinary, resolveExternalCommand, safeEngineError } from "../engines/proc-utils.mjs";
 import {
   VERSION,
   enrichExtensionTemplates,
@@ -150,7 +150,8 @@ export function createCatalogSettingsModule(ctx) {
   }
 
   async function refreshEnabledExtensionProviders(initialList, pending) {
-    if (typeof ctx.engineManager?.probeExtensionProvider !== "function") return initialList;
+    const warnings = [];
+    if (typeof ctx.engineManager?.probeExtensionProvider !== "function") return { customProviders: initialList, warnings };
     const updates = new Map();
     for (const ext of initialList) {
       if (!ext || ext.enabled === false) continue;
@@ -159,15 +160,17 @@ export function createCatalogSettingsModule(ctx) {
       const currentEntry = normalizeCustomProvidersList(ctx.db.getSettings().customProviders).find(entry => entry.id === ext.id);
       if (!isDeepStrictEqual(currentEntry, ext)) continue;
       const candidates = getExtensionCandidatePaths(ext.id, ext.extraCandidatePaths);
-      const binCheck = detectExtensionBinary(ext.id, ext.command, candidates, proto);
-      if (!binCheck.detected) continue;
+      const binCheck = detectExtensionBinary(ext.id, ext.command, candidates, proto, { refresh: true });
       try {
-        const probed = await probeExtensionProvider({ id: ext.id, force: true });
-        if (probed?.ok && Array.isArray(probed.models) && probed.models.length > 0) {
-          updates.set(ext.id, { original: ext, probed });
-        }
-      } catch {
-        // Keep previously persisted models if live refresh probe fails.
+        const probed = binCheck.detected
+          ? await probeExtensionProvider({ id: ext.id, force: true })
+          : { ok: false, error: "未检测到本地命令" };
+        const error = !probed.ok || probed.error || !probed.models?.length
+          ? safeEngineError(probed.error || probed.message, probed.ok ? "未返回模型" : "扩展探测失败")
+          : null;
+        updates.set(ext.id, { original: ext, probed, error });
+      } catch (err) {
+        updates.set(ext.id, { original: ext, error: safeEngineError(err, "扩展探测失败") });
       }
     }
     const latestList = normalizeCustomProvidersList(ctx.db.getSettings().customProviders);
@@ -175,13 +178,23 @@ export function createCatalogSettingsModule(ctx) {
     const mergedList = latestList.map(entry => {
       const update = updates.get(entry.id);
       if (!update || !isDeepStrictEqual(entry, update.original)) return entry;
+      if (update.error) {
+        warnings.push({ id: entry.id, error: update.error });
+        return entry;
+      }
       const { probed } = update;
-      const previousDefaultAvailable = probed.models.some(model =>
-        (typeof model === "string" ? model : model.slug || model.id) === entry.defaultModel);
+      const modelId = model => typeof model === "string" ? model : model.slug || model.id;
+      const disabled = new Set((entry.models || []).filter(m => m.enabled === false).map(modelId));
+      const models = probed.models.map(model => {
+        const id = modelId(model);
+        if (!disabled.has(id)) return model;
+        return typeof model === "string" ? { id, enabled: false } : { ...model, enabled: false };
+      });
+      const available = models.filter(m => m.enabled !== false).map(modelId);
+      const defaultModel = [entry.defaultModel, probed.defaultModel].find(id => id && available.includes(id)) || available[0] || "";
       changed = true;
       return sanitizeCustomProviderForPublic({
-        ...entry, models: probed.models,
-        defaultModel: probed.defaultModel || (previousDefaultAvailable ? entry.defaultModel : undefined),
+        ...entry, models, defaultModel,
         ...(Array.isArray(probed.efforts) && probed.efforts.length ? { efforts: probed.efforts } : {}),
         ...(probed.ephemeralSupport ? { ephemeralSupport: probed.ephemeralSupport } : {}),
         updatedAt: Date.now(),
@@ -190,18 +203,20 @@ export function createCatalogSettingsModule(ctx) {
     if (changed) {
       ctx.db.saveSettings({ customProviders: mergedList });
       // A concurrent save may already have loaded a catalog using the previous models.
-      if (ctx.flags.catalogLoad !== pending) ctx.flags.catalogLoad = ctx.flags.cachedCatalog = null;
+      if (ctx.flags.catalogLoad !== pending) {
+        ctx.flags.cachedCatalog = null;
+        ctx.flags.catalogLoad = pending;
+      }
     }
-    return mergedList;
+    return { customProviders: mergedList, warnings };
   }
 
-  async function ensureCatalog({ refresh = false, skipExtensionProbe = false } = {}) {
+  async function ensureCatalog({ refresh = false, skipExtensionProbe = false } = {}, retries = 0) {
     const settings = ctx.db.getSettings();
     const customProviders = normalizeCustomProvidersList(settings.customProviders);
-    const customSig = customProviders.map((c) => `${c.id}:${c.enabled !== false}`).join(",");
     const hostBridgeAvailable = Boolean(ctx.engineManager.getHostContext?.()?.hostBridgeAvailable);
-    const makeKey = () => `${customSig}|${hostBridgeAvailable ? 1 : 0}|${getCatalogConfigFingerprint(ctx.dataDir)}`;
-    const cacheKey = makeKey();
+    const makeKey = list => `${JSON.stringify(list)}|${hostBridgeAvailable ? 1 : 0}|${getCatalogConfigFingerprint(ctx.dataDir)}`;
+    const cacheKey = makeKey(customProviders);
     const current = ctx.flags.catalogLoad;
     if (current?.key === cacheKey && (!refresh || (current.refresh && current.skipExtensionProbe === skipExtensionProbe))) return current.promise;
     if (!refresh && ctx.flags.cachedCatalog && ctx.flags.cachedCatalogKey === cacheKey && Date.now() - ctx.flags.cachedCatalogAt < 45000) {
@@ -209,20 +224,43 @@ export function createCatalogSettingsModule(ctx) {
     }
     const pending = { key: cacheKey, refresh, skipExtensionProbe };
     pending.promise = (async () => {
-      const effectiveCustomProviders = refresh && !skipExtensionProbe
+      const { customProviders: effectiveCustomProviders, warnings } = refresh && !skipExtensionProbe
         ? await refreshEnabledExtensionProviders(customProviders, pending)
-        : customProviders;
-      const loaded = await (0, ctx.catalogLoader)({
+        : { customProviders, warnings: [] };
+      pending.key = makeKey(effectiveCustomProviders);
+      // A probe may merge newer saved settings. Version the actual loader input after that merge.
+      const catalogEpoch = ctx.flags.catalogEpoch = Math.max(Date.now(), (ctx.flags.catalogEpoch || 0) + 1);
+      const catalog = await (0, ctx.catalogLoader)({
         customProviders: effectiveCustomProviders,
         refresh,
         cacheDir: ctx.dataDir,
         cwd: ctx.defaultStudioRoot,
         hostBridgeAvailable,
       });
+      // 加载内置引擎期间扩展可能再次被编辑或删除，迟到的请求也必须返回当前目录。
+      if (!isDeepStrictEqual(effectiveCustomProviders, normalizeCustomProvidersList(ctx.db.getSettings().customProviders))) {
+        if (retries >= 3) throw new Error("引擎配置持续变化，请重试。");
+        if (ctx.flags.catalogLoad === pending) ctx.flags.catalogLoad = null;
+        return ensureCatalog({ refresh, skipExtensionProbe }, retries + 1);
+      }
+      const loaded = warnings.length ? {
+        ...catalog,
+        catalogEpoch,
+        refreshWarnings: warnings,
+        providers: catalog.providers.map(provider => {
+          const warning = warnings.find(w => w.id === provider.id);
+          return warning ? { ...provider, probeError: warning.error, probeStale: true } : provider;
+        }),
+      } : { ...catalog, catalogEpoch };
       if (ctx.flags.catalogLoad === pending) {
         ctx.flags.cachedCatalog = loaded;
-        ctx.flags.cachedCatalogKey = makeKey();
+        ctx.flags.cachedCatalogKey = makeKey(effectiveCustomProviders);
         ctx.flags.cachedCatalogAt = Date.now();
+        if (refresh && !skipExtensionProbe) ctx.context.emitEvent({
+          type: "providers_updated", catalogEpoch, providers: loaded.providers,
+          customProviders: effectiveCustomProviders.map(sanitizeCustomProviderForPublic),
+          extensionTemplates: loaded.extensionTemplates,
+        });
       }
       return loaded;
     })().finally(() => {
@@ -419,13 +457,14 @@ export function createCatalogSettingsModule(ctx) {
   }
 
   async function getCapabilities({ search, refresh = false, ...params } = {}) {
-    const [catalog, binaries] = await Promise.all([
+    let [catalog, binaries] = await Promise.all([
       ensureCatalog({ refresh }),
       ctx.engineManager.probeBinaries(),
     ]);
     await ensureInitialRoster({ catalog, binaries });
-    const rawSettings = ctx.db.getSettings();
     const workspace = await ctx.scopePolicy.resolveConfigWorkspace(params);
+    if (catalog !== ctx.flags.cachedCatalog) catalog = await ensureCatalog();
+    const rawSettings = ctx.db.getSettings();
     const config = configPayload(workspace, rawSettings);
     const modeParams = ctx.scopePolicy.resolveCapabilitiesConversation({ ...params, workspace }, workspace);
 
@@ -455,6 +494,8 @@ export function createCatalogSettingsModule(ctx) {
       version: VERSION,
       studioUrl: ctx.flags.currentStudioUrl,
       providers,
+      catalogEpoch: catalog.catalogEpoch,
+      refreshWarnings: catalog.refreshWarnings || [],
       extensionTemplates,
       ...config,
       customProviders: config.settings.customProviders,
@@ -512,9 +553,10 @@ export function createCatalogSettingsModule(ctx) {
     if (catalogChanged) ctx.flags.catalogLoad = ctx.flags.cachedCatalog = null;
     if (safePatch.autoCheckUpdates !== undefined) ctx.updates.schedule();
 
+    const catalog = await ensureCatalog({ refresh: catalogChanged, skipExtensionProbe: true });
+    updatedRaw.customProviders = ctx.db.getSettings().customProviders;
     const config = configPayload(workspace, updatedRaw);
     const eventConfig = scope === "project" ? config : configPayload("", updatedRaw);
-    const catalog = await ensureCatalog({ refresh: catalogChanged, skipExtensionProbe: true });
     const extensionTemplates = enrichExtensionTemplates(
       catalog.extensionTemplates ||
         listExtensionTemplates({ customProviders: updatedRaw.customProviders })
@@ -526,6 +568,8 @@ export function createCatalogSettingsModule(ctx) {
       scope,
       ...(scope === "project" ? { workspace } : {}),
       ...eventConfig,
+      catalogEpoch: catalog.catalogEpoch,
+      providers: catalog.providers,
       customProviders: eventConfig.settings.customProviders,
       extensionTemplates,
     });
@@ -544,28 +588,44 @@ export function createCatalogSettingsModule(ctx) {
       ok: true,
       ...config,
       activeMode: ctx.scopePolicy.getActiveModeSummary({ ...patch, workspace: workspace || undefined, cwd: undefined }),
+      catalogEpoch: catalog.catalogEpoch,
       providers: catalog.providers,
       customProviders: config.settings.customProviders,
       extensionTemplates,
     };
   }
 
-  async function listExtensionProviders() {
+  async function listExtensionProviders({ refresh = false } = {}) {
     const rawSettings = ctx.db.getSettings();
     const customProviders = normalizeCustomProvidersList(rawSettings.customProviders).map(
       sanitizeCustomProviderForPublic
     );
     const templates = enrichExtensionTemplates(
-      listExtensionTemplates({ customProviders: rawSettings.customProviders })
+      listExtensionTemplates({ customProviders: rawSettings.customProviders, refresh })
     );
     return {
+      catalogEpoch: ctx.flags.cachedCatalog?.catalogEpoch ?? 0,
       templates,
       extensionTemplates: templates,
       customProviders,
     };
   }
 
-  function probeBinaryFingerprint(id, protocol, command, extraCandidatePaths) {
+  function probeBinaryFingerprint(id, protocol, command, extraCandidatePaths, refresh) {
+    if (protocol === "zcode" || (id === "dsh" && protocol === "acp")) {
+      try {
+        const bin = protocol === "zcode" ? resolveZCodeBinary(extraCandidatePaths, command)
+          : resolveDshBinary(extraCandidatePaths, command, { refresh });
+        if (!bin.available) return "missing";
+        return bin.fingerprintPaths.map(file => {
+          const st = statSync(file, { throwIfNoEntry: false });
+          return file + ":" + (st ? st.mtimeMs + ":" + st.size : "missing");
+        }).join("|");
+      } catch {
+        // Let the driver return its normal sanitized failure for an unusable command.
+        return "missing";
+      }
+    }
     const found = detectExtensionBinary(id, command, extraCandidatePaths, protocol);
     if (!found.binaryPath) return "missing";
     try {
@@ -632,7 +692,7 @@ export function createCatalogSettingsModule(ctx) {
         ? params.args.map(String)
         : typeof params.args === "string" && params.args.trim()
           ? params.args.trim().split(/\s+/)
-          : savedRuntime?.args?.length && savedRuntime.protocol === protocol
+          : Array.isArray(savedRuntime?.args) && savedRuntime.protocol === protocol
             ? [...savedRuntime.args]
             : tpl?.args?.length && tpl.protocol === protocol
               ? [...tpl.args]
@@ -643,15 +703,18 @@ export function createCatalogSettingsModule(ctx) {
     const envFingerprint = createHash("sha256")
       .update(JSON.stringify([envPolicy, credentialEnvKeys, Object.entries(mergedEnv).sort(([a], [b]) => a.localeCompare(b))]))
       .digest("hex");
-    const binaryMtimeSize = probeBinaryFingerprint(id, protocol, command, extraCandidatePaths);
+    const refresh = params.force === true || params.refresh === true;
+    const binaryMtimeSize = probeBinaryFingerprint(id, protocol, command, extraCandidatePaths, refresh);
     const cacheKey = JSON.stringify([id.toLowerCase(), protocol, command, cwd, args, envFingerprint, binaryMtimeSize]);
-    if (params.force !== true && probeCache.has(cacheKey)) {
-      return { ...await probeCache.get(cacheKey).result, cached: true };
+    const cached = probeCache.get(cacheKey);
+    if (!refresh && cached && Date.now() < cached.expiresAt) {
+      return { ...await cached.result, cached: true };
     }
 
     const result = ctx.engineManager.probeExtensionProvider({
       id,
       templateId: tpl?.id || id,
+      refresh,
       protocol,
       driverKind,
       command,
@@ -668,6 +731,7 @@ export function createCatalogSettingsModule(ctx) {
       ...res,
       id,
       binaryPath: maskHomePrefix(res?.binaryPath),
+      probedAt: Date.now(),
       protocol: res?.protocol || protocol,
       ...(res?.ok ? { ephemeralSupport: res.capabilities?.sessionCapabilities?.delete ? "delete" : "close-only" } : {}),
       reachable: Boolean(res?.ok),
@@ -681,11 +745,14 @@ export function createCatalogSettingsModule(ctx) {
             : [],
     }));
     probeCache.delete(cacheKey);
-    probeCache.set(cacheKey, { id: id.toLowerCase(), result });
+    const entry = { id: id.toLowerCase(), result, expiresAt: Infinity };
+    probeCache.set(cacheKey, entry);
     if (probeCache.size > 64) probeCache.delete(probeCache.keys().next().value);
     try {
       const normalized = await result;
-      if (!normalized.ok && probeCache.get(cacheKey)?.result === result) probeCache.delete(cacheKey);
+      if (normalized.ok && !normalized.error && (protocol === "cli" || normalized.models.length)) {
+        entry.expiresAt = Date.now() + 60_000;
+      } else if (probeCache.get(cacheKey) === entry) probeCache.delete(cacheKey);
       return normalized;
     } catch (err) {
       if (probeCache.get(cacheKey)?.result === result) probeCache.delete(cacheKey);
@@ -734,6 +801,9 @@ export function createCatalogSettingsModule(ctx) {
 
     const sanitizedEntry = sanitizeCustomProviderForPublic({
       ...(prevEntry || {}),
+      // 替换模型列表时，不能让刚被移除的默认项在空目录里变回唯一模型。
+      ...(Array.isArray(config.models) && !config.models.some(m =>
+        (typeof m === "string" ? m : m.slug || m.id) === prevEntry?.defaultModel) ? { defaultModel: "" } : {}),
       ...config,
       id: cleanId,
       env: undefined,
@@ -753,10 +823,11 @@ export function createCatalogSettingsModule(ctx) {
     ctx.flags.catalogLoad = ctx.flags.cachedCatalog = null;
     invalidateProbeCache(cleanId);
 
-    const publicSettings = toPublicSettings(updatedRaw);
     const catalog = await ensureCatalog({ refresh: true, skipExtensionProbe: true });
+    updatedRaw.customProviders = ctx.db.getSettings().customProviders;
+    const publicSettings = toPublicSettings(updatedRaw);
     const extensionTemplates = enrichExtensionTemplates(
-      catalog.extensionTemplates || listExtensionTemplates({ customProviders: nextCustomProviders })
+      catalog.extensionTemplates || listExtensionTemplates({ customProviders: updatedRaw.customProviders })
     );
 
     ctx.context.emitEvent({
@@ -764,6 +835,8 @@ export function createCatalogSettingsModule(ctx) {
       scope: "global",
       ...configPayload("", updatedRaw),
       presets: publicSettings.presets,
+      catalogEpoch: catalog.catalogEpoch,
+      providers: catalog.providers,
       customProviders: publicSettings.customProviders,
       extensionTemplates,
     });
@@ -774,6 +847,7 @@ export function createCatalogSettingsModule(ctx) {
       customProviders: publicSettings.customProviders,
       templates: extensionTemplates,
       extensionTemplates,
+      catalogEpoch: catalog.catalogEpoch,
       providers: catalog.providers,
     };
   }
@@ -803,10 +877,11 @@ export function createCatalogSettingsModule(ctx) {
     ctx.flags.catalogLoad = ctx.flags.cachedCatalog = null;
     invalidateProbeCache(targetId);
 
-    const publicSettings = toPublicSettings(updatedRaw);
     const catalog = await ensureCatalog({ refresh: true, skipExtensionProbe: true });
+    updatedRaw.customProviders = ctx.db.getSettings().customProviders;
+    const publicSettings = toPublicSettings(updatedRaw);
     const extensionTemplates = enrichExtensionTemplates(
-      catalog.extensionTemplates || listExtensionTemplates({ customProviders: nextCustomProviders })
+      catalog.extensionTemplates || listExtensionTemplates({ customProviders: updatedRaw.customProviders })
     );
 
     ctx.context.emitEvent({
@@ -814,6 +889,8 @@ export function createCatalogSettingsModule(ctx) {
       scope: "global",
       ...configPayload("", updatedRaw),
       presets: publicSettings.presets,
+      catalogEpoch: catalog.catalogEpoch,
+      providers: catalog.providers,
       customProviders: publicSettings.customProviders,
       extensionTemplates,
     });
@@ -824,6 +901,7 @@ export function createCatalogSettingsModule(ctx) {
       customProviders: publicSettings.customProviders,
       templates: extensionTemplates,
       extensionTemplates,
+      catalogEpoch: catalog.catalogEpoch,
       providers: catalog.providers,
     };
   }

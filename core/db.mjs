@@ -1,5 +1,6 @@
 import fs, { mkdirSync } from "node:fs";
 import * as path from "node:path";
+import { redactSensitiveText } from "./engines/proc-utils.mjs";
 import { canonicalFsPath, child } from "./storage-paths.mjs";
 
 // Suppress Node's ExperimentalWarning for built-in `node:sqlite` without hiding real warnings
@@ -426,6 +427,10 @@ export function openOrchestratorDb(dbPath) {
 
   // Prepared statements for hot paths
   const policyModes = new Set(["passthrough", "direct", "relay", "complex"]);
+  const requestColumns = db.prepare("PRAGMA table_info(runtime_requests)").all().map(row => row.name);
+  if (!requestColumns.includes("logical_key")) db.exec("ALTER TABLE runtime_requests ADD COLUMN logical_key TEXT");
+  if (!requestColumns.includes("schema_json")) db.exec("ALTER TABLE runtime_requests ADD COLUMN schema_json TEXT");
+
   const isNonDispatchMode = mode => mode === "direct" || mode === "passthrough";
   const normalizePolicyMode = value => {
     const raw = String(value || "");
@@ -709,14 +714,17 @@ export function openOrchestratorDb(dbPath) {
   const stmtUpsertRuntimeReq = db.prepare(`
     INSERT INTO runtime_requests (
       id, thread_id, run_id, provider, kind, status, title, description, preview,
-      tool_call_id, options_json, questions_json, multi_select, resolution_json,
+      tool_call_id, options_json, questions_json, multi_select, resolution_json, logical_key, schema_json,
       created_at, updated_at, resolved_at
     ) VALUES (
       ?, ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?
     )
     ON CONFLICT(id) DO UPDATE SET
+      tool_call_id = excluded.tool_call_id,
+      logical_key = excluded.logical_key,
+      schema_json = excluded.schema_json,
       status = excluded.status,
       title = excluded.title,
       description = excluded.description,
@@ -905,6 +913,8 @@ export function openOrchestratorDb(dbPath) {
       description: row.description,
       preview: row.preview,
       toolCallId: row.tool_call_id,
+      logicalKey: row.logical_key || row.tool_call_id || row.id,
+      schema: safeJsonParse(row.schema_json, null),
       options: safeJsonParse(row.options_json, []) || [],
       questions: safeJsonParse(row.questions_json, null),
       multiSelect: Boolean(row.multi_select),
@@ -1471,6 +1481,7 @@ export function openOrchestratorDb(dbPath) {
     const mergedMeta = { ...(prev?.meta || {}), ...(patch.meta || {}) };
 
     const rawItemText = patch.text !== undefined ? patch.text : patch.content;
+    const output = patch.output ?? patch.rawOutput;
     const rawItemError = patch.error !== undefined ? patch.error : patch.lastError;
 
     stmtUpsertTurnItem.run(
@@ -1483,7 +1494,7 @@ export function openOrchestratorDb(dbPath) {
       pickStr(patch.title, prev?.title),
       pickStr(rawItemText, prev?.text),
       pickStr(patch.command, prev?.command),
-      pickStr(patch.output, prev?.output),
+      pickStr(output && typeof output === "object" ? JSON.stringify(output) : output, prev?.output),
       patch.exitCode !== undefined ? patch.exitCode : (prev?.exitCode ?? null),
       pickStr(patch.filePath, prev?.filePath),
       Number(patch.additions ?? prev?.additions ?? 0),
@@ -1645,6 +1656,7 @@ export function openOrchestratorDb(dbPath) {
   }
 
   function upsertRuntimeRequest(patch) {
+    if (patch?.payload && typeof patch.payload === "object") patch = { ...patch.payload, ...patch };
     if (!patch || (!patch.id && !patch.requestId)) {
       throw new Error("upsertRuntimeRequest requires id or requestId");
     }
@@ -1661,12 +1673,12 @@ export function openOrchestratorDb(dbPath) {
           ? now
           : (prev?.resolvedAt ?? null);
 
-    const previewVal =
-      patch.preview !== undefined
-        ? typeof patch.preview === "string"
-          ? patch.preview
-          : JSON.stringify(patch.preview, null, 2)
-        : (prev?.preview ?? "");
+    const preview = patch.preview ?? patch.rawInput ?? patch.input ?? patch.command ?? prev?.preview ?? "";
+    let previewVal;
+    try {
+      previewVal = redactSensitiveText(typeof preview === "string" ? preview : JSON.stringify(preview, (key, value) =>
+        /token|password|secret|api[_-]?key|authorization|cookie|credential/i.test(key) ? "[REDACTED]" : value, 2));
+    } catch { previewVal = "[无法显示预览]"; }
 
     stmtUpsertRuntimeReq.run(
       id,
@@ -1691,6 +1703,8 @@ export function openOrchestratorDb(dbPath) {
         : prev?.resolution
           ? JSON.stringify(prev.resolution)
           : null,
+      String(patch.logicalKey || prev?.logicalKey || patch.toolCallId || id),
+      JSON.stringify(patch.schema ?? patch.requestedSchema ?? prev?.schema ?? null),
       Number(patch.createdAt ?? prev?.createdAt ?? now),
       Number(patch.updatedAt ?? now),
       resolvedAt
@@ -1773,7 +1787,7 @@ export function openOrchestratorDb(dbPath) {
     const params = [Number(sinceSeq) || 0];
 
     if (rootConversationId) {
-      clauses.push(`(root_conversation_id = ? COLLATE NOCASE OR type IN ('settings_updated', 'spec_curation_updated', 'project_config_updated', 'system_update_changed'))`);
+      clauses.push(`(root_conversation_id = ? COLLATE NOCASE OR type IN ('settings_updated', 'providers_updated', 'spec_curation_updated', 'project_config_updated', 'system_update_changed'))`);
       params.push(String(rootConversationId));
     }
     if (threadId) {

@@ -372,6 +372,7 @@ export function createEngineManager({
           } else if (protocol === "cli") {
             handle = runGenericCliTurn({
               ...driverOpts,
+              permissionMode: opts.permissionMode ?? "default",
               providerConfig: extCfg ?? {},
             });
           } else {
@@ -401,8 +402,8 @@ export function createEngineManager({
             cancel: async () => {},
             forceKill: async () => {},
             steer: async () => ({ supported: false }),
-            respondPermission: async () => {},
-            respondQuestion: async () => {},
+            respondPermission: async () => false,
+            respondQuestion: async () => false,
             closed: Promise.resolve(),
             result: Promise.resolve({
               status: "failed",

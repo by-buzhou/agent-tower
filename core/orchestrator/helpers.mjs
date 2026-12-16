@@ -337,6 +337,7 @@ function enrichExtensionTemplates(list = []) {
 
 function sanitizeCustomProviderForPublic(cfg = {}) {
   const clean = sanitizeExtensionProviderConfig(cfg);
+  if (!Array.isArray(cfg.models)) delete clean.models;
   return {
     ...clean,
     name: clean.displayName || clean.id,
@@ -376,3 +377,16 @@ export {
   enrichExtensionTemplates,
   sanitizeCustomProviderForPublic,
 };
+
+export function normalizeDriverRuntimeRequest(threadId, run, kind, payload) {
+  const id = String(payload.requestId || payload.id || makeId("req"));
+  return {
+    id, logicalKey: String(payload.logicalKey || payload.toolCallId || id), threadId, runId: run.id,
+    provider: payload.provider || run.provider, kind, status: "pending",
+    title: payload.title || payload.message || (kind === "user-input" ? "Agent Question" : "Permission Approval Required"),
+    toolCallId: payload.toolCallId || "", description: payload.description || payload.reason || "",
+    preview: payload.preview ?? payload.rawInput ?? payload.input ?? payload.command ?? "",
+    options: payload.options ?? [], questions: payload.questions ?? null, multiSelect: Boolean(payload.multiSelect),
+    schema: payload.schema ?? payload.requestedSchema ?? null,
+  };
+}

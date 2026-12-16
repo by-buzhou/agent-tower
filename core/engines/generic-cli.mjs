@@ -200,6 +200,8 @@ export async function probeCliProvider({
 export function runGenericCliTurn({
   runId,
   threadId,
+  permissionMode = "default",
+  interactionMode = "default",
   provider = "custom-cli",
   providerConfig = {},
   model = "",
@@ -215,9 +217,26 @@ export function runGenericCliTurn({
   cwd = nativePath(cwd || process.env.AGENT_TOWER_DEFAULT_ROOT || ensureMainRoot());
   const rawCommand = providerConfig.command || provider;
   const template = providerConfig.argsTemplate ?? providerConfig.args ?? ["{{prompt}}"];
-  const resumeId = !ephemeral && tokenizeArgsTemplate(template).some(token => token.includes("{{sessionId}}")) ? nativeSessionId : "";
+  const mode = String(permissionMode).trim().toLowerCase();
+  const modes = [mode, String(interactionMode).trim().toLowerCase()];
+  const readOnly = modes.some(m => m === "read-only" || m === "readonly");
+  const planning = readOnly || modes.includes("plan");
+  const full = ["full", "full-access", "yolo", "danger-full-access"].includes(mode);
+  const allowWrites = !planning && (mode === "auto" || full);
+  const supported = Array.isArray(providerConfig.supportedPermissionModes) ? providerConfig.supportedPermissionModes : [];
+  const flagKey = planning ? (supported.includes("read-only") ? "read-only" : "plan") : full ? "full" : mode;
+  const flags = providerConfig.permissionFlags?.[flagKey] ?? [];
+  const modeArgs = (Array.isArray(flags) ? flags : [flags]).filter(flag => typeof flag === "string" && flag.trim());
+  const args = [...tokenizeArgsTemplate(template), ...modeArgs];
+  const writeFlag = /^(?:-y|--(?:yes(?:-always)?|auto-approve|yolo|dangerously-skip-permissions|allow-write|full-access))(?:=|$)/i;
+  const unsupported = readOnly || planning && (!supported.includes(flagKey) || !modeArgs.length || args.some(a => writeFlag.test(a)));
+  const safeArgs = allowWrites ? args : args.filter(arg => !/^--yes-always(?:=|$)/i.test(arg));
+  if (allowWrites && (provider === "aider" || providerConfig.templateId === "aider") && !safeArgs.includes("--yes-always")) {
+    safeArgs.push("--yes-always");
+  }
+  const resumeId = !ephemeral && safeArgs.some(token => token.includes("{{sessionId}}")) ? nativeSessionId : "";
   const selectedModel = model || providerConfig.defaultModel || "";
-  const expandedArgs = expandCliTemplateArgs(template, {
+  const expandedArgs = expandCliTemplateArgs(safeArgs, {
     model: isInheritedModel(selectedModel) ? "" : selectedModel,
     effort: isInheritedEffort(effort) ? "" : effort || "",
     // argv is fixed before the CLI reports whether it actually resumed the requested session.
@@ -257,6 +276,11 @@ export function runGenericCliTurn({
   const result = (async () => {
     let rl;
     try {
+      if (unsupported || (planning && expandedArgs.some(arg => writeFlag.test(arg)))) {
+        const failure = { code: "CLI_MODE_UNSUPPORTED", error: "该 CLI 模板无法安全执行只读任务。", category: "validation_error", isRetryable: false };
+        emit({ type: "error", message: failure.error, ...failure });
+        return { status: "failed", stopReason: "error", ...failure };
+      }
       const resolved = resolveExternalCommand(rawCommand, expandedArgs, providerConfig.candidatePaths ?? providerConfig.extraCandidatePaths);
       proc = spawnNoWindow(resolved.command, resolved.args, {
         cwd,
@@ -421,8 +445,8 @@ export function runGenericCliTurn({
     async steer() {
       return { supported: false };
     },
-    async respondPermission() {},
-    async respondQuestion() {},
+    async respondPermission() { return false; },
+    async respondQuestion() { return false; },
     // Plain CLI output cannot establish whether the process already modified the workspace.
     retrySafe: false,
     result,

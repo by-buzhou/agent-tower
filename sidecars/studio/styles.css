@@ -2766,6 +2766,16 @@ html[data-theme="light"] .set-row .health-mini-badge.warn {
 .ext-row-sub.is-cmd {
   font-family: var(--sw-mono);
 }
+.ext-row-sub.is-cmd,
+.cat-acc-line2.is-extension {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ext-profile-hint {
+  margin-top: 3px;
+  font-family: inherit;
+  line-height: 1.5;
+}
 .ext-row-actions {
   grid-area: actions;
   display: flex;

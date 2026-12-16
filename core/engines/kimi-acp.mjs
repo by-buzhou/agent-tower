@@ -11,6 +11,7 @@ import {
   startRpcProcess,
   buildCleanChildEnv,
   gracefulCancelWithEscalation,
+  buildElicitationContent,
   mapAcpPermissionOutcome,
   resolveKimiBinary,
 } from "./proc-utils.mjs";
@@ -113,7 +114,7 @@ export function runKimiTurn({
       if (foreignSession) return;
       const update = method === "session/update" ? params?.update : params;
       if ((method === "config_option_update" || update?.sessionUpdate === "config_option_update") &&
-          (!params?.sessionId || !boundSessionId || params.sessionId === boundSessionId) && Array.isArray(update?.configOptions)) {
+          boundSessionId && params?.sessionId === boundSessionId && Array.isArray(update?.configOptions)) {
         latestConfigOptions = update.configOptions;
         return;
       }
@@ -227,7 +228,7 @@ export function runKimiTurn({
     },
     async onServerRequest(method, params, rpcId) {
       if (method === "session/request_permission") {
-        if (settled || (params?.sessionId && params.sessionId !== boundSessionId)) return { outcome: { outcome: "cancelled" } };
+        if (settled || cancelRequested || (params?.sessionId && params.sessionId !== boundSessionId)) return { outcome: { outcome: "cancelled" } };
         const options = Array.isArray(params?.options) ? params.options : [];
         if (autoApproveAll) return { outcome: mapAcpPermissionOutcome("approve_once", options) };
         if (!onPermissionRequest) return { outcome: mapAcpPermissionOutcome(undefined, options) };
@@ -236,7 +237,8 @@ export function runKimiTurn({
         return new Promise((resolve) => {
           pendingPermissions.set(reqId, (decision) => {
             pendingPermissions.delete(reqId);
-            resolve({ outcome: mapAcpPermissionOutcome(decision, options) });
+            const { sessionScopeFallback, ...outcome } = mapAcpPermissionOutcome(decision, options);
+            resolve({ outcome });
           });
 
           Promise.resolve()
@@ -265,7 +267,7 @@ export function runKimiTurn({
       }
 
       if (method === "elicitation/create") {
-        if (settled || (params?.sessionId && params.sessionId !== boundSessionId)) return { action: "decline" };
+        if (settled || cancelRequested || (params?.sessionId && params.sessionId !== boundSessionId)) return { action: "decline" };
         if (!onQuestionRequest) {
           return { action: "decline" };
         }
@@ -276,10 +278,8 @@ export function runKimiTurn({
             if (!answers || answers.cancelled || answers.action === "decline") {
               resolve({ action: "decline" });
             } else {
-              resolve({
-                action: "accept",
-                content: answers.content && typeof answers.content === "object" ? answers.content : answers,
-              });
+              const content = buildElicitationContent(answers, params?.requestedSchema);
+              resolve(content ? { action: "accept", content } : { action: "decline" });
             }
           });
 
@@ -290,6 +290,7 @@ export function runKimiTurn({
               threadId,
               provider: "kimi-code",
               message: params?.message || "",
+              questions: params?.questions,
               schema: params?.requestedSchema,
               toolCallId: params?.toolCallId,
             })
@@ -337,34 +338,28 @@ export function runKimiTurn({
 
       // A model change can replace the entire config option set.
       latestConfigOptions ??= Array.isArray(sessionData.configOptions) ? sessionData.configOptions : [];
-      const currentModelOpt = latestConfigOptions.find((o) => o?.id === "model" || o?.category === "model");
-      if (model && !isInheritedModel(model) && currentModelOpt?.currentValue !== model) {
-        try {
-          const before = latestConfigOptions;
-          const modelRes = await rpc.request("session/set_config_option", {
-            sessionId: boundSessionId,
-            configId: currentModelOpt?.id || "model",
-            value: model,
-          });
-          if (latestConfigOptions === before && Array.isArray(modelRes?.configOptions)) {
-            latestConfigOptions = modelRes.configOptions;
-          }
-        } catch (err) {
-          if (!/already/i.test(err?.message || "")) throw err;
+      const setOption = async (configId, value) => {
+        const before = latestConfigOptions;
+        const reply = await rpc.request("session/set_config_option", { sessionId: boundSessionId, configId, value });
+        if (latestConfigOptions === before && Array.isArray(reply?.configOptions)) latestConfigOptions = reply.configOptions;
+        if (reply?.ok === false || latestConfigOptions === before ||
+            latestConfigOptions.find(o => o?.id === configId)?.currentValue !== value) {
+          throw new Error("Kimi 未确认指定配置 " + configId + "，未发送任务。");
         }
+      };
+      const currentModelOpt = latestConfigOptions.find((o) => o?.id === "model" || o?.category === "model");
+      let chosen;
+      if (model && !isInheritedModel(model) && currentModelOpt?.currentValue !== model) {
+        await setOption(currentModelOpt?.id || "model", model);
       }
 
       const thinkingOpt = latestConfigOptions.find((o) => o?.id === "thinking" || o?.category === "thought_level");
       if (effort && !isInheritedEffort(effort) && Array.isArray(thinkingOpt?.options)) {
         const allowed = flattenAcpOptions(thinkingOpt.options)
           .map((o) => o?.value ?? o?.id).filter((v) => typeof v === "string");
-        const chosen = allowed.length ? normalizeEffortForTarget("kimi-code", model, effort, allowed) : undefined;
+        chosen = allowed.length ? normalizeEffortForTarget("kimi-code", model, effort, allowed) : undefined;
         if (chosen && thinkingOpt.currentValue !== chosen) {
-          await rpc.request("session/set_config_option", {
-            sessionId: boundSessionId,
-            configId: thinkingOpt.id,
-            value: chosen,
-          });
+          await setOption(thinkingOpt.id, chosen);
         }
       }
 
@@ -372,15 +367,17 @@ export function runKimiTurn({
       // Note: On session/resume of a plan-mode session, Kimi ACP v2.6.2 may report currentModeId="default"
       // while its internal agent state is already in plan mode, throwing -32603 ("Already in plan mode").
       try {
-        await rpc.request("session/set_config_option", {
-          sessionId: boundSessionId,
-          configId: "mode",
-          value: kimiMode,
-        });
+        await setOption("mode", kimiMode);
       } catch (modeErr) {
         const detail = modeErr?.message || "";
-        const alreadyInRequestedMode = new RegExp(`^already in ${kimiMode} mode\\b`, "i").test(detail);
-        if (!alreadyInRequestedMode && (kimiMode === "plan" || modeErr?.rpcCode === -32602 || modeErr?.rpcCode === -32603)) throw modeErr;
+        const alreadyInRequestedMode = detail.trim().toLowerCase() === `already in ${kimiMode} mode`;
+        if (!alreadyInRequestedMode) throw modeErr;
+      }
+      const finalModel = latestConfigOptions.find(o => o?.id === "model" || o?.category === "model");
+      const finalThinking = latestConfigOptions.find(o => o?.id === "thinking" || o?.category === "thought_level");
+      if ((model && !isInheritedModel(model) && finalModel && finalModel.currentValue !== model) ||
+          (chosen && finalThinking && finalThinking.currentValue !== chosen)) {
+        throw new Error("Kimi 切换模式后模型或思考档位发生变化，未发送任务。");
       }
 
       if (cancelRequested) {
@@ -507,11 +504,15 @@ export function runKimiTurn({
     },
     async respondPermission(reqId, decision) {
       const resolver = pendingPermissions.get(reqId);
-      if (resolver) resolver(decision);
+      if (settled || cancelRequested || !resolver) return false;
+      resolver(decision);
+      return true;
     },
     async respondQuestion(reqId, answers) {
       const resolver = pendingQuestions.get(reqId);
-      if (resolver) resolver(answers);
+      if (settled || cancelRequested || !resolver) return false;
+      resolver(answers);
+      return true;
     },
     result,
     closed,

@@ -86,7 +86,7 @@ export async function handleTwoStageCancel(threadId, incidentRunId) {
 
 export async function respondToRequest(req, payload) {
   try {
-    await rpcCall('respondRuntimeRequest', {
+    const result = await rpcCall('respondRuntimeRequest', {
       requestId: req.id,
       runtimeRequestId: req.id,
       reqId: req.id,
@@ -97,12 +97,13 @@ export async function respondToRequest(req, payload) {
     });
     state.pendingRequests.delete(req.id);
     const t = state.threadsMap.get(req.threadId);
-    if (t && (t.status === 'pending_approval' || t.status === 'waiting_input' || t.status === 'waiting')) {
+    const pending = Array.from(state.pendingRequests.values()).some(r => r.threadId === req.threadId);
+    if (!pending && t && (t.status === 'pending_approval' || t.status === 'waiting_input' || t.status === 'waiting')) {
       t.status = 'running';
     }
     recomputeScopedStats();
     scheduleRender();
-    showToast('已提交响应，任务继续执行', 'success');
+    showToast(pending || result?.thread?.status?.startsWith('waiting') ? '已提交响应，还有请求待处理' : '已提交响应，任务继续执行', 'success');
   } catch (err) {
     showToast(err.message, 'error');
   }

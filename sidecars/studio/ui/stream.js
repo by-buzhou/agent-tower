@@ -6,7 +6,7 @@ import { fileUriToPath, isWorktreeOrTempPath, normalizeProjectPath, projectPathK
 import { applySpecCurationPayload, currentOrchestrationMode, currentProjectConfig, currentProjectKey, emptySpecCuration, getEffectiveConversationId, getHostConversationId, getScopedThreads, isConversationCollaborationEmpty, isNonDispatchMode, isProjectEnabled, isStatusActive, isStatusPendingIntervention, normalizeModeId, normalizeProjectConfig, normalizeStatus, recomputeScopedStats, resetBoardWindowState, state, syncActiveTargetThread } from './state.js';
 import { resetBoardFollow, scheduleRender } from './render.js';
 import { checkAssetUpdate, httpGetJson, isEmbeddedHost, rpcCall, showToast } from './net.js';
-import { WORK_ORDER_CONTINUE_INTENTS, applySessionAndUpdatePayload, normalizeBoardMessage, normalizeCollaborationEdge, normalizeExtensionList, normalizeProvidersCatalog, normalizeQueueItem, normalizeRuntimeRequest, normalizeThread, normalizeTurnItem, normalizeWorktree, upsertLocalThread } from './normalize.js';
+import { WORK_ORDER_CONTINUE_INTENTS, applyProviderSnapshot, applySessionAndUpdatePayload, normalizeBoardMessage, normalizeCollaborationEdge, normalizeQueueItem, normalizeRuntimeRequest, normalizeThread, normalizeTurnItem, normalizeWorktree, upsertLocalThread } from './normalize.js';
 import { applyActiveModePayload, mergeRemotePresets, syncCurrentProjectSpecFromGlobal } from './presets.js';
 import { syncComposerSelects } from './options.js';
 import { refreshWorktreesList } from './worktree-view.js';
@@ -160,17 +160,7 @@ function applyBootstrapSnapshot(data, { requestConvId = getEffectiveConversation
     }
   }
 
-  const rawExtTpls = data.extensionTemplates || settings.extensionTemplates || state.extensionTemplates;
-  const rawCustomProvs = data.customProviders || settings.customProviders || state.customProviders;
-  const normExt = normalizeExtensionList(rawExtTpls, rawCustomProvs);
-  state.extensionTemplates = normExt.templates;
-  state.customProviders = normExt.customProviders;
-
-  if (data.providers) {
-    state.providers = normalizeProvidersCatalog(data.providers, state.customProviders);
-  } else {
-    state.providers = normalizeProvidersCatalog(null, state.customProviders);
-  }
+  applyProviderSnapshot(data);
 
   // 串台快照（其他根会话）只吸收全局摘要，绝不切换 / 覆盖当前项目阵容
   mergeRemotePresets(data, { skipRoster: Boolean(foreignSnapshot) });
@@ -285,7 +275,7 @@ function applySessionCollections(data, worktreeSeq) {
     state.pendingRequests.clear();
     for (const r of data.pendingRequests) {
       const nr = normalizeRuntimeRequest(r);
-      if (nr && nr.status === 'pending') state.pendingRequests.set(nr.id, nr);
+      if (nr && nr.status === 'pending') upsertPendingRequest(nr);
     }
   }
 
@@ -742,6 +732,17 @@ export function ingestStreamPayload(payload) {
 const GLOBAL_STREAM_EVENT_TYPES = new Set(['settings_updated', 'settings.updated', 'providers_updated', 'project_config_updated', 'spec_curation_updated', 'system_update_changed', 'connected', 'heartbeat']);
 const CONFIG_STREAM_EVENT_TYPES = new Set(['settings_updated', 'settings.updated', 'providers_updated', 'project_config_updated']);
 
+function upsertPendingRequest(req) {
+  for (const current of state.pendingRequests.values()) {
+    if (req.runId && current.runId === req.runId && current.kind === req.kind &&
+        (current.logicalKey || current.toolCallId) === req.logicalKey) {
+      req.id = current.id;
+      break;
+    }
+  }
+  state.pendingRequests.set(req.id, req);
+}
+
 function applySingleEvent(evt) {
   if (!evt || typeof evt !== 'object') return;
   if (typeof evt.seq === 'number' && evt.seq > state.latestSeq) {
@@ -911,19 +912,15 @@ function applySingleEvent(evt) {
   }
 
   if (type === 'settings_updated' || type === 'settings.updated' || type === 'providers_updated') {
+    if (Number.isSafeInteger(data.catalogEpoch) && data.catalogEpoch < state.catalogEpoch) return;
     const nextDefault = data.settings?.defaultProjectEnabled ?? data.defaultProjectEnabled;
     if (typeof nextDefault === 'boolean') applyProjectDefault(nextDefault);
     if (applyDefaultModeSettings(data.settings)) followDefaultModeIfUnset();
-    if (data.customProviders === undefined && Array.isArray(data.settings?.customProviders)) data.customProviders = data.settings.customProviders;
-    if (data.customProviders !== undefined || data.extensionTemplates !== undefined) {
-      const normExt = normalizeExtensionList(
-        data.extensionTemplates || state.extensionTemplates,
-        data.customProviders || state.customProviders
-      );
-      state.extensionTemplates = normExt.templates;
-      state.customProviders = normExt.customProviders;
+    applyProviderSnapshot(data);
+    if (type === 'providers_updated') {
+      syncComposerSelects();
+      return;
     }
-    state.providers = normalizeProvidersCatalog(data.providers || state.providers, state.customProviders);
     // v0.3.0：全局事件只携带全局默认模板；当前项目已独立定制阵容时只吸收全局摘要，绝不覆盖本项目成员池
     const cfg = currentProjectConfig();
     const skipRoster = Boolean(state.projectConfig?.rosterCustomized);
@@ -986,7 +983,7 @@ function applySingleEvent(evt) {
   ) {
     const req = normalizeRuntimeRequest(data.request || data);
     if (req) {
-      if (req.status === 'pending') state.pendingRequests.set(req.id, req);
+      if (req.status === 'pending') upsertPendingRequest(req);
       else state.pendingRequests.delete(req.id);
       if (req.threadId && state.threadsMap.has(req.threadId)) {
         const t = state.threadsMap.get(req.threadId);
@@ -1007,7 +1004,10 @@ function applySingleEvent(evt) {
     const tid = threadId || req?.threadId || '';
     if (tid && state.threadsMap.has(tid)) {
       const t = state.threadsMap.get(tid);
-      if (t.status === 'pending_approval' || t.status === 'waiting_input') t.status = 'running';
+      if (t.status === 'pending_approval' || t.status === 'waiting_input') {
+        const pending = Array.from(state.pendingRequests.values()).find(r => r.threadId === tid);
+        t.status = !pending ? 'running' : pending.kind === 'question' ? 'waiting_input' : 'pending_approval';
+      }
       if (data.thread?.livePulse) {
         t.status = normalizeStatus(data.thread.status);
         t.livePulse = data.thread.livePulse;

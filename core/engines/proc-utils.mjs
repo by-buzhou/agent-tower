@@ -11,9 +11,11 @@ function runtimeHome(env) {
   return env.HOME || env.USERPROFILE || (env.HOMEDRIVE && env.HOMEPATH ? env.HOMEDRIVE + env.HOMEPATH : os.homedir());
 }
 
+const privateEngineDir = /(?:^|[\\/])\.(?:dsh|zcode)(?:[\\/]|$)/i;
+
 function runtimePath(env, platform) {
   const key = Object.keys(env).find(name => name.toUpperCase() === "PATH");
-  return String(key ? env[key] || "" : "").split(platform === "win32" ? ";" : ":").filter(Boolean);
+  return String(key ? env[key] || "" : "").split(platform === "win32" ? ";" : ":").filter(dir => dir && !privateEngineDir.test(dir));
 }
 
 function runtimeExecutable(file, platform) {
@@ -107,7 +109,7 @@ export function resolveSystemNodeExe() {
  * Strip Sidecar loader hooks from `NODE_OPTIONS` so child CLI processes (Kimi/Codex/AGY)
  * run in a clean environment unpolluted by parent host loaders.
  */
-const minimalEnvKey = /^(?:PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|USERPROFILE|HOME|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|COMMONPROGRAMFILES(?:\(X86\))?|USERNAME|USER|LOGNAME|SHELL|TERM|COLORTERM|LANG|LC_.*|TZ|SSL_CERT_.*|NODE_EXTRA_CA_CERTS|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|XDG_.*|ELECTRON_RUN_AS_NODE|NODE_NO_WARNINGS|NODE_OPTIONS)$/i;
+const minimalEnvKey = /^(?:PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|USERPROFILE|HOME|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|COMMONPROGRAMFILES(?:\(X86\))?|USERNAME|USER|LOGNAME|SHELL|TERM|COLORTERM|LANG|LC_.*|TZ|SSL_CERT_.*|NODE_EXTRA_CA_CERTS|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|XDG_.*|NODE_NO_WARNINGS|NODE_OPTIONS)$/i;
 
 export function appendNodeRuntimePath(env, nodeCmd, { platform = process.platform } = {}) {
   if (platform === "win32") return env;
@@ -136,26 +138,30 @@ export function appendNodeRuntimePath(env, nodeCmd, { platform = process.platfor
 
 export function buildCleanChildEnv(
   extraEnv = {},
-  { envPolicy = "inherit", allowedEnvKeys = [] } = {},
+  { envPolicy = "inherit", allowedEnvKeys = [], protectedEnv } = {},
   { env: sourceEnv = process.env, platform = process.platform, nodeCmd } = {},
 ) {
   const allowed = Array.isArray(allowedEnvKeys) ? allowedEnvKeys.filter(key => typeof key === "string").map(key => key.toUpperCase()) : [];
   const env = Object.create(null);
   for (const [key, value] of Object.entries(sourceEnv)) {
     const upper = key.toUpperCase();
+    if (upper === "ELECTRON_RUN_AS_NODE" || upper === "ATOM_SHELL_INTERNAL_RUN_AS_NODE") continue;
     if (envPolicy !== "minimal" || minimalEnvKey.test(key) ||
         allowed.some(pattern => pattern.endsWith("_*") ? upper.startsWith(pattern.slice(0, -1)) : upper === pattern)) {
       env[key] = value;
     }
   }
-  for (const [key, value] of Object.entries(extraEnv || {})) {
+  // With a separately resolved runtime only its launcher may enable Electron's Node mode.
+  const overrides = Object.entries(extraEnv || {}).filter(([key]) =>
+    !protectedEnv || !/^(?:ELECTRON_RUN_AS_NODE|ATOM_SHELL_INTERNAL_RUN_AS_NODE)$/i.test(key));
+  for (const [key, value] of [...overrides, ...Object.entries(protectedEnv || {})]) {
     if (platform === "win32") {
-      const existing = Object.keys(env).find(name => name.toUpperCase() === key.toUpperCase());
-      if (existing) delete env[existing];
+      for (const name of Object.keys(env)) if (name.toUpperCase() === key.toUpperCase()) delete env[name];
     }
     env[key] = value;
   }
   for (const key of Object.keys(env)) {
+    if (env.ELECTRON_RUN_AS_NODE === "1" && key.toUpperCase() === "NODE_OPTIONS") delete env[key];
     if (/^(?:ANTIGRAVITY_(?:CSRF_TOKEN|LS_ADDRESS)|AGENT_TOWER_CHILD_PROCESS)$/i.test(key)) delete env[key];
     if (key.toUpperCase() !== "NODE_OPTIONS" || typeof env[key] !== "string" || !/sidecar_sdk/i.test(env[key])) continue;
     const args = env[key].match(/(?:[^\s"]|"(?:\\.|[^"\\])*")+/g) || [];
@@ -226,9 +232,24 @@ export function normalizeTokenLimit(value) {
 
 export function safeEngineError(value, fallback = "Engine request failed") {
   const message = typeof value === "string" ? value : value?.message;
-  const sanitized = redactSensitiveText(message).trim();
-  const safe = safeCatalogText(sanitized);
-  if (safe) return safe;
+  // Mask the entire URL before token redaction can consume a closing JSON quote.
+  const withoutUrls = String(message ?? "")
+    .replace(/\\\//g, "/")
+    .replace(/\b[a-z][a-z\d+.-]*:\/\/(?:\[[a-f\d:.]+\]|[^\s"'<>)\]}])+/gi, "[URL]");
+  const sanitized = redactSensitiveText(withoutUrls).trim()
+    .replace(/(?<![\w.%+-])[\w.%+-]+(?:@|%40)[\w.-]+\.[a-z]{2,}/gi, "[EMAIL]")
+    .replace(/\b[a-z]:[\\/]+users[\\/]+[^\\/"'<>\r\n)\]}]+(?=[\\/])/gi, "~")
+    .replace(/\b[a-z]:[\\/]+users[\\/]+[^\\/"'<>\s)\]}]+/gi, "~")
+    .replace(/\/(?:home|Users)\/[^/"'<>\s)\]}]+|\/root(?=\/|\s|$)/g, "~");
+  if (sanitized && !privateText.test(sanitized) && !/-----BEGIN [\w ]*PRIVATE KEY-----/i.test(sanitized)) {
+    if (sanitized.length <= 500) return sanitized;
+    const codes = sanitized.match(/\b(?:HTTP(?:\/[\d.]+)?\s*)?[45]\d\d\b|-\d{5}\b/gi) ?? [];
+    const fields = [...sanitized.matchAll(/"(type|message)"\s*:\s*"(?:\\.|[^"\\])*/gi)];
+    const key = ["type", "message"].map(name => fields.findLast(m => m[1].toLowerCase() === name)?.[0].slice(0, 120));
+    const summary = [...new Set(codes.slice(0, 3)), ...key].filter(Boolean).join(" ").slice(0, 320);
+    const head = (summary ? summary + " … " : "") + sanitized.slice(0, 88);
+    return head + " … " + sanitized.slice(-(497 - head.length));
+  }
   if (isEngineAuthenticationError(sanitized.replace(/[\w-]+\s*[:=]\s*\[REDACTED\]/g, ""))) {
     return /no api[ _-]?key|api[ _-]?key (?:is )?(?:missing|required|not (?:set|found|configured))/i.test(sanitized)
       ? "Engine authentication failed: no API key configured" : "Engine authentication or authorization failed";
@@ -248,6 +269,7 @@ function compareSemverDesc(a, b) {
 
 function isCommandFile(file) {
   try {
+    if (privateEngineDir.test(file)) return false;
     if (!statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
     if (process.platform !== "win32" && !/\.(mjs|cjs|js|ps1)$/i.test(realCommandPath(file))) accessSync(file, constants.X_OK);
     return true;
@@ -424,37 +446,85 @@ export function flattenAcpOptions(options, inheritedGroup = "") {
   });
 }
 
-const ACP_ALLOW_ONCE = /^(?:approve(?:[-_]once)?|allow(?:[-_]once)?|accept)$/i;
-const ACP_ALLOW_ALWAYS = /^(?:approve|allow)[-_]always$/i;
-const ACP_REJECT = /^(?:reject|deny|decline)(?:[-_]once|[-_]always)?$/i;
-const ACP_NON_APPROVAL = /^(?:cancel(?:led|ed)?|timeout|timed_out|rejected)$/i;
+export function normalizeApprovalDecision(raw) {
+  if (raw?.cancelled || raw?.canceled) return "deny";
+  const value = typeof raw === "string" ? raw : raw?.decision ?? raw?.action ?? raw?.optionId;
+  if (typeof value !== "string") return "deny";
+  const key = value.trim().toLowerCase().replaceAll("-", "_");
+  if (["once", "approve_once", "allow_once", "accept", "approve", "allow"].includes(key)) return "once";
+  if (["session", "approve_session", "allow_session", "allowsession", "acceptforsession"].includes(key)) return "session";
+  if (["always", "approve_always", "allow_always"].includes(key)) return "always";
+  return "deny";
+}
 
 export function mapAcpPermissionOutcome(decision, options = []) {
   const offered = Array.isArray(options) ? options.filter(o => typeof o?.optionId === "string" && o.optionId.trim()) : [];
-  const kindOf = o => o.kind || o.optionId;
+  const reject = /^(?:reject|deny|decline)(?:[-_](?:once|always))?$/i;
+  const kind = o => o.kind || o.optionId;
   const selected = o => ({ outcome: "selected", optionId: o.optionId });
-  const rejected = offered.find(o => ACP_REJECT.test(kindOf(o)) && !/[-_]always$/i.test(kindOf(o))) ??
-    offered.find(o => ACP_REJECT.test(kindOf(o)));
-  const denied = rejected ? selected(rejected) : { outcome: "cancelled" };
-  const reply = typeof decision === "string" ? decision : decision?.decision ?? decision?.action;
-  const action = typeof reply === "string" ? reply.trim() : "";
-  if (decision?.cancelled || ACP_REJECT.test(action) || ACP_NON_APPROVAL.test(action)) return denied;
-
-  const isOnce = ACP_ALLOW_ONCE.test(action);
-  const isAlways = ACP_ALLOW_ALWAYS.test(action);
-  const allowOnce = o => ACP_ALLOW_ONCE.test(kindOf(o)) && !ACP_REJECT.test(o.optionId) && !ACP_NON_APPROVAL.test(o.optionId);
-  const allowAlways = o => ACP_ALLOW_ALWAYS.test(kindOf(o)) && !ACP_REJECT.test(o.optionId) && !ACP_NON_APPROVAL.test(o.optionId);
-  const optionId = decision?.optionId ?? (isOnce || isAlways ? undefined : action);
-  if (optionId) {
-    const option = offered.find(o => o.optionId === optionId);
-    if (option && (allowOnce(option) || !isOnce && allowAlways(option))) return selected(option);
+  const rejections = offered.filter(o => reject.test(kind(o)) && normalizeApprovalDecision(o.optionId) === "deny");
+  const rejection = rejections.find(o => !/always$/i.test(kind(o))) ?? rejections[0];
+  const denied = rejection ? selected(rejection) : { outcome: "cancelled" };
+  const scopeOf = o => {
+    if (reject.test(o.optionId) || /^(cancel(led|ed)?|timeout|timed_out|rejected)$/i.test(o.optionId)) return "deny";
+    const scope = normalizeApprovalDecision(kind(o));
+    const idScope = normalizeApprovalDecision(o.optionId);
+    return idScope !== "deny" && idScope !== scope ? "deny" : scope;
+  };
+  let scope = normalizeApprovalDecision(decision);
+  if (decision?.cancelled || decision?.canceled) return denied;
+  const id = decision?.optionId ?? (typeof decision === "string" && scope === "deny" ? decision : undefined);
+  if (id) {
+    const exact = offered.find(o => o.optionId === id);
+    if (!exact) return denied;
+    const requested = scopeOf(exact);
+    if (typeof decision === "string" || (decision.decision == null && decision.action == null)) scope = requested;
+    if (requested === scope && scope !== "deny") return selected(exact);
+    if (scope === "session" && requested === "once") return { ...selected(exact), sessionScopeFallback: true };
     return denied;
   }
-  if (isOnce || isAlways) {
-    const option = (isAlways ? offered.find(allowAlways) : undefined) ?? offered.find(allowOnce);
-    if (option) return selected(option);
+  if (scope === "deny") return denied;
+  const option = offered.find(o => scopeOf(o) === scope) ?? offered.find(o => scopeOf(o) === "once");
+  if (!option) return denied;
+  return scope === "session" && scopeOf(option) === "once"
+    ? { ...selected(option), sessionScopeFallback: true } : selected(option);
+}
+
+export function buildElicitationContent(answers, schema) {
+  const fields = Object.entries(schema?.properties ?? {});
+  const keyed = fields.some(([key]) => Object.hasOwn(answers ?? {}, key));
+  const source = keyed ? answers : answers?.content ?? answers?.answers ?? answers;
+  const text = typeof answers === "string" ? answers : keyed ? "" : answers?.response || answers?.text || "";
+  if (!fields.length) return source && typeof source === "object" && !Array.isArray(source) ? source : { answers: source };
+  const result = [];
+  for (const [index, [key, field]] of fields.entries()) {
+    let value = Object.hasOwn(source ?? {}, key) ? source[key] : undefined;
+    if (Array.isArray(source) && fields.length > 1) value = source[index];
+    if (value == null && fields.length > 1 && field?.type === "string" && !field.enum && text &&
+        (typeof source === "string" || Array.isArray(source)) &&
+        fields.filter(([, f]) => f?.type === "string" && !f.enum).length === 1) value = text;
+    if (value == null && fields.length === 1) {
+      value = Array.isArray(source) || typeof source !== "object" ? source : text || Object.values(source ?? {})[0];
+    }
+    value = value?.answers ?? value;
+    const values = (Array.isArray(value) ? value : [value]).filter(v => v != null && v !== "");
+    if (!values.length && text && fields.length === 1) values.push(text);
+    if (!values.length) continue;
+    const choices = field?.enum ?? field?.items?.enum;
+    const allowed = Array.isArray(choices) ? values.map(v => choices.find(c => String(c) === String(v))).filter(v => v != null) : values;
+    if (!allowed.length) continue;
+    if (field?.type === "array") value = choices ? allowed : allowed.map(String);
+    else if (field?.type === "integer" || field?.type === "number") {
+      value = Number(allowed[0]);
+      if (!String(allowed[0]).trim() || !Number.isFinite(value) || (field.type === "integer" && !Number.isInteger(value))) continue;
+    } else if (field?.type === "boolean") {
+      if (!/^(true|false|yes|no|1|0)$/i.test(String(allowed[0]))) continue;
+      value = /^(true|yes|1)$/i.test(String(allowed[0]));
+    } else value = choices ? allowed[0] : [...new Set([...allowed, ...(fields.length === 1 && text ? [text] : [])])].join("；");
+    result.push([key, value]);
   }
-  return denied;
+  const content = Object.fromEntries(result);
+  return Array.isArray(schema?.required) && schema.required.some(key => !Object.hasOwn(content, key)) ? null : content;
 }
 
 /**
@@ -610,27 +680,150 @@ function pluginBinary(file) {
 
 const desktopZCodeEntrypoint = /[\\/]resources[\\/]glm[\\/]zcode\.cjs$/i;
 
-export function resolveDshBinary(extraCandidatePaths = [], customCommand = "") {
-  const explicit = String(customCommand || "").trim();
-  if (explicit && explicit !== "dsh" && explicit !== "dsh.exe") {
-    const file = detectCommandOnSystem(explicit).binaryPath;
-    return file ? pluginBinary(file) : unavailableBinary();
+const dshWrapper = /[\\/]resources[\\/]runtime[\\/]cli[\\/]bin[\\/]dsh(?:\.cmd)?$/i;
+const dshEntry = "dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js";
+const registryCache = new WeakMap();
+
+function dshRegistryRoots(query, refresh) {
+  if (refresh) registryCache.delete(query);
+  const cached = registryCache.get(query);
+  if (cached?.until > Date.now()) return cached.roots;
+  const roots = new Set();
+  const deadline = Date.now() + 2500;
+  let failed = false;
+  const reg = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
+  const read = args => {
+    const timeout = deadline - Date.now();
+    if (timeout <= 0) { failed = true; return ""; }
+    try {
+      const result = query(reg, ["query", ...args], { encoding: "utf8", windowsHide: true, shell: false, timeout });
+      if (!result.error && result.status === 0) return result.stdout;
+    } catch {}
+    failed = true;
+    return "";
+  };
+  for (const base of ["HKCU\\Software", "HKLM\\Software", "HKLM\\Software\\WOW6432Node"]) {
+    const key = base + "\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    const data = read([key, "/s", "/f", "DeepSeek Harness", "/d"]);
+    for (let block of data.split(/(?=^HKEY_)/im)) {
+      if (!/DeepSeek[ -]Harness/i.test(block)) continue;
+      const subkey = /^HKEY_[^\r\n]+/im.exec(block)?.[0];
+      if (subkey && !/^\s*InstallLocation\s+REG_/im.test(block)) block = read([subkey]) || block;
+      const attribute = name => new RegExp("^\\s*" + name + "[ \\t]+REG_(?:EXPAND_)?SZ[ \\t]+([^\\r\\n]*)", "im")
+        .exec(block)?.[1]?.trim().replace(/,\s*-?\d+$/, "").replace(/^"|"$/g, "");
+      const location = attribute("InstallLocation");
+      const icon = attribute("DisplayIcon");
+      for (const root of [location, icon && path.dirname(icon)]) {
+        if (root && path.isAbsolute(root)) roots.add(root);
+      }
+    }
   }
+  registryCache.set(query, { roots, until: Date.now() + (failed || !roots.size ? 3000 : 60000) });
+  return roots;
+}
+
+// Only interpret a direct invocation. Never execute a wrapper or pass through its arguments.
+function desktopEntryFromWrapper(file, exe, archive) {
+  const content = commandHeader(file);
+  const match = /^\s*@?(?:exec\s+)?"([^"\r\n]+)"\s+--expose-internals\s+"([^"\r\n]+\.js)"(?:\s+(?:%\*|"\$@"))?\s*$/im.exec(content);
+  if (!match) {
+    if (/\b(?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh)(?:\s|")|--(?:require|import|eval)\b|[&|]\s*\w/i.test(content)) throw new Error("Unsafe DSH wrapper");
+    return null;
+  }
+  // Unknown shell variables cannot be expanded safely. Use the fixed bundled entry instead.
+  if (match.slice(1).some(value => /[$%]/.test(value.replace(/^%~dp0/i, "")))) return null;
+  const expand = value => path.resolve(path.dirname(file), value.replace(/^%~dp0/i, "./").replace(/[\\/]/g, path.sep));
+  const entry = expand(match[2]);
+  const relative = path.relative(archive, entry);
+  if (path.relative(exe, expand(match[1])) || !/^dsh[\\/](?:[@\w.-]+[\\/])*cli\.js$/i.test(relative) ||
+      relative.split(/[\\/]/).includes("..") || path.isAbsolute(relative)) throw new Error("Unsafe DSH entry");
+  return entry;
+}
+
+const desktopExecutables = { win32: "DeepSeek Harness.exe", darwin: "MacOS/DeepSeek Harness", linux: "deepseek-harness" };
+
+export function dshDesktopBinary(candidate, platform = process.platform) {
+  if (!candidate || privateEngineDir.test(candidate) || /\.AppImage$/i.test(candidate)) return null;
+  try {
+    const file = realpathSync(candidate);
+    if (dshWrapper.test(candidate) && (!dshWrapper.test(file) ||
+        realpathSync(path.resolve(candidate).replace(dshWrapper, "")) !== file.replace(dshWrapper, ""))) return null;
+    const wrapper = dshWrapper.test(file);
+    const executable = desktopExecutables[platform];
+    const root = wrapper ? file.replace(dshWrapper, "") : statSync(file).isDirectory() ? file
+      : path.resolve(path.dirname(file), platform === "darwin" ? ".." : ".");
+    if (!statSync(root).isDirectory()) return null;
+    const resources = path.join(root, platform === "darwin" ? "Resources" : "resources");
+    const exe = path.join(root, executable);
+    if (!wrapper && file !== root && path.relative(file, exe)) return null;
+    const archive = path.join(resources, "app.asar");
+    const inside = name => {
+      const relative = path.relative(root, realpathSync(name));
+      return !path.isAbsolute(relative) && !relative.startsWith(".." + path.sep) && statSync(name).isFile();
+    };
+    if (!inside(exe) || !inside(archive) || !runtimeExecutable(exe, platform)) return null;
+    const shim = wrapper ? file : path.join(resources, "runtime/cli/bin", platform === "win32" ? "dsh.cmd" : "dsh");
+    const hasShim = existsSync(shim);
+    if (hasShim && !inside(shim)) return null;
+    const entry = (hasShim && desktopEntryFromWrapper(shim, exe, archive)) || path.join(archive, dshEntry);
+    return { available: true, source: "desktop", command: exe, prefixArgs: ["--expose-internals", entry],
+      env: { ELECTRON_RUN_AS_NODE: "1" }, resolvedPath: hasShim ? shim : exe, fingerprintPaths: hasShim ? [shim, exe, archive] : [exe, archive] };
+  } catch { return null; }
+}
+
+export function resolveDshBinary(extraCandidatePaths = [], customCommand = "", {
+  platform = process.platform, refresh = false, queryRegistry = spawnSync,
+} = {}) {
+  const explicit = String(customCommand || "").trim();
+  const custom = explicit && explicit !== "dsh";
+  const missing = { ...unavailableBinary(), source: custom ? "custom" : "path", fingerprintPaths: [] };
+  const fromFile = file => {
+    if (!file || dshWrapper.test(file) || /\.AppImage$/i.test(file) || !isCommandFile(file)) return missing;
+    const real = realCommandPath(file);
+    if (dshWrapper.test(real) || /\.AppImage$/i.test(real)) return missing;
+    const bin = pluginBinary(file);
+    if (/^cmd(?:\.exe)?$/i.test(path.basename(realCommandPath(bin.command)))) return missing;
+    const npm = /[\\/]@deepseek-ai[\\/]dsh[\\/]/i.test(bin.resolvedPath);
+    return { ...bin, source: custom ? "custom" : npm ? "npm" : "path", fingerprintPaths: [...new Set([file, bin.resolvedPath])] };
+  };
+  if (custom) {
+    const candidate = path.isAbsolute(explicit) || explicit.includes(path.sep) || explicit.includes("/")
+      ? path.resolve(explicit) : detectCommandOnSystem(explicit).binaryPath;
+    const desktop = dshDesktopBinary(candidate, platform);
+    return desktop ? { ...desktop, source: "custom" } : fromFile(candidate);
+  }
+  const home = os.homedir();
+  const roots = platform === "win32"
+    ? [path.join(process.env.LOCALAPPDATA || path.join(home, "AppData/Local"), "Programs/DeepSeek Harness"),
+       path.join(process.env.ProgramFiles || "C:\\Program Files", "DeepSeek Harness")]
+    : platform === "darwin" ? ["/Applications/DeepSeek Harness.app/Contents", path.join(home, "Applications/DeepSeek Harness.app/Contents")]
+    : ["/opt/DeepSeek Harness", "/opt/deepseek-harness", "/usr/lib/deepseek-harness"];
   const candidates = installedCommandCandidates("dsh");
-  const prefixes = process.platform === "win32"
+  for (const file of [...extraCandidatePaths, ...roots, ...candidates.filter(file => existsSync(file))]) {
+    const desktop = dshDesktopBinary(file, platform);
+    if (desktop) return desktop;
+  }
+  if (platform === "win32") {
+    for (const root of dshRegistryRoots(queryRegistry, refresh)) {
+      const desktop = dshDesktopBinary(root, platform);
+      if (desktop) return desktop;
+    }
+  }
+  const prefixes = platform === "win32"
     ? [process.env.npm_config_prefix, process.env.APPDATA && path.join(process.env.APPDATA, "npm")]
-    : [process.env.npm_config_prefix, path.join(os.homedir(), ".npm-global"), "/opt/homebrew", "/usr/local"];
+    : [process.env.npm_config_prefix, path.join(home, ".npm-global"), "/opt/homebrew", "/usr/local"];
   const npmEntries = prefixes.filter(Boolean).map(prefix => path.join(prefix,
-    process.platform === "win32" ? "node_modules" : "lib/node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"));
+    platform === "win32" ? "node_modules" : "lib/node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"));
   for (const file of [...extraCandidatePaths, ...npmEntries, ...candidates]) {
-    if (!file || !isCommandFile(file)) continue;
-    if (process.platform === "linux" &&
+    if (!file || /\.AppImage$/i.test(file) || !isCommandFile(file) || dshWrapper.test(file) ||
+        dshWrapper.test(realCommandPath(file)) || /\.AppImage$/i.test(realCommandPath(file))) continue;
+    if (platform === "linux" &&
         !/[\\/]@deepseek-ai[\\/]dsh[\\/]/i.test(file) &&
         !/[\\/]@deepseek-ai[\\/]dsh[\\/]/i.test(realCommandPath(file)) &&
         !/^#![\s\S]*@deepseek-ai\/dsh\/lib\/bin\.js\b/.test(commandHeader(file))) continue;
-    return pluginBinary(file);
+    try { return fromFile(file); } catch {}
   }
-  return unavailableBinary();
+  return missing;
 }
 
 function zcodeDesktopBinary(file, discoveryOnly) {
@@ -640,6 +833,7 @@ function zcodeDesktopBinary(file, discoveryOnly) {
   const bin = useBundled
     ? { command: bundled, prefixArgs: [file], env: { ELECTRON_RUN_AS_NODE: "1" }, resolvedPath: file, available: true }
     : pluginBinary(file);
+  bin.fingerprintPaths = [file, bundled, path.resolve(path.dirname(file), "../app.asar")].filter(name => name && existsSync(name));
   if (discoveryOnly) return bin;
   const config = path.resolve(path.dirname(file), "../config/provider/zcode-builtin.json");
   try {
@@ -679,12 +873,16 @@ export function resolveZCodeBinary(extraCandidatePaths = [], customCommand = "",
       const bundled = header.match(/["'](\/[^"'\r\n]+\/resources\/glm\/zcode\.cjs)["']/i)?.[1];
       if (bundled && isCommandFile(bundled)) {
         const bin = zcodeDesktopBinary(bundled, discoveryOnly);
-        if (bin.available) return bin;
+        if (bin.available) return { ...bin, source: override ? "custom" : "desktop", fingerprintPaths: [candidate, ...bin.fingerprintPaths] };
       }
     }
     try {
-      const bin = desktopZCodeEntrypoint.test(file) ? zcodeDesktopBinary(file, discoveryOnly) : pluginBinary(candidate);
-      if (bin.available) return bin;
+      let bin = desktopZCodeEntrypoint.test(file) ? zcodeDesktopBinary(file, discoveryOnly) : pluginBinary(candidate);
+      if (!bin.fingerprintPaths && desktopZCodeEntrypoint.test(bin.resolvedPath)) {
+        bin = zcodeDesktopBinary(bin.resolvedPath, discoveryOnly);
+      }
+      if (bin.available) return { ...bin, source: override ? "custom" : desktopZCodeEntrypoint.test(bin.resolvedPath) ? "desktop" : "path",
+        fingerprintPaths: [...new Set([candidate, ...(bin.fingerprintPaths ?? [bin.resolvedPath])])] };
     } catch (err) {
       if (override) throw err;
     }
@@ -1117,6 +1315,10 @@ export function classifyEngineError(error = "", rpcCode) {
   const text = typeof error === "object" && error ? [error.message, error.code, error.status].filter(Boolean).join(" ") : String(error);
   const explicit = typeof error === "object" && error ? error : {};
   const code = rpcCode ?? explicit.rpcCode ?? explicit.status;
+  if (Number(code) === 400 || Number(explicit.status) === 400 ||
+      /(?:^|\bHTTP(?:\/[\d.]+)?\s+|\bstatus(?:Code)?["'\s:=]+)400\b|\b400\s+bad request|MissingSessionID|invalid[ _-]request/i.test(text)) {
+    return { category: "validation_error", isRetryable: false };
+  }
   if (/insufficient.quota|\bbilling\b|credit balance|monthly limit|quota (?:has been )?(?:exceeded|exhausted)/i.test(text)) {
     return { category: "quota_exhausted", isRetryable: false };
   }

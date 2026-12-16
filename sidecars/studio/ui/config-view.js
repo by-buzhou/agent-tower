@@ -7,7 +7,7 @@ import { isUserInteractingWithin, setText } from './dom-guards.js';
 import { CUSTOM_MODEL_PROMPT_VALUE, GLOBAL_SETTINGS_PANES, MEMBER_DRAFT_KEY, MEMBER_GROUPS, MEMBER_GROUP_IDS, MODE_PROFILE_GROUPS, MODE_PROFILE_IDS, MODE_PROFILE_LABELS, ORCHESTRATION_MODE_META, PRESET_FIELD_LABELS, PROJECT_SETTINGS_PANES, ROLE_SHORT_TITLES, SETTINGS_PANES, SETTINGS_SCOPES, SETTINGS_SCOPE_DEFAULT_PANE, SPEC_CURATION_CHANGE_LABELS, actionableSpecProposal, applySpecCurationPayload, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, currentSpecCuration, getEffectiveConversationId, getEffectiveCwd, isCuratorBlockedProvider, isModeStageEnabled, isProjectEnabled, isProjectSpecEnabled, isStatusActive, listPoolMembers, modeEnabledMembers, modeGroupProfile, modeProfileIssues, normalizeModeId, normalizeProjectConfig, normalizeSpecArchive, orchestrationModeMeta, preferredCuratorMember, presetDisplayLabel, settingsPaneKey, settingsScopeOf, specCurationWorkspace, state } from './state.js';
 import { scheduleRender } from './render.js';
 import { armOrConfirm, copyPlainText, describeRpcError, relayToHostConversation, rpcCall, showToast } from './net.js';
-import { isSystemUpdateTransitionState, normalizeExtensionList, normalizeModelTokenLimit, normalizeProviderId, normalizeProvidersCatalog } from './normalize.js';
+import { applyProviderSnapshot, extensionArgsText, isSystemUpdateTransitionState, normalizeModelTokenLimit, normalizeProviderId } from './normalize.js';
 import { SPEC_KIND_LABELS, SPEC_WARNING_LABELS, engClass, formatCtx, formatModelDisplay, formatSpecBytes, roleTitle } from './widgets.js';
 import { applyCuratorLocks, commitGlobalMemberDraft, commitMemberDraft, ensurePresetsSaved, isValidCustomPresetKey, markGlobalModeProfileDirty, markGlobalPresetDirty, markModeProfileDirty, markPresetDirty, mergeRemotePresets, newCustomPresetBase, queueGlobalPresetDelete, queuePresetDelete, roleForMemberGroup, suggestCustomPresetKey, syncCurrentProjectSpecFromGlobal, syncGlobalSavePillVisibility, syncSavePillVisibility } from './presets.js';
 import { presetOptions, presetTrigger, reconcileModelSelection, remapPermissionOnProviderChange, syncComposerSelects } from './options.js';
@@ -20,27 +20,37 @@ import { refreshWorktreesList } from './worktree-view.js';
  * ======================================================================== */
 export async function refreshExtensionProviders(silent = false) {
   const load = state.extensionTemplatesLoad;
+  const scanToken = load.scanToken = (load.scanToken || 0) + 1;
+  let success = false;
   try {
-    const res = await rpcCall('listExtensionProviders', {});
+    const previous = state.providers;
+    const res = await rpcCall('listExtensionProviders', { refresh: !silent });
+    if (scanToken !== load.scanToken || previous !== state.providers || res?.catalogEpoch < state.catalogEpoch) return false; // 扫描期间已收到更新的目录或删除回执
     const rawTpls = Array.isArray(res)
       ? res
       : res?.templates || res?.extensionTemplates || res?.builtinTemplates || state.extensionTemplates;
-    const rawCustom = res?.customProviders || res?.savedProviders || state.customProviders;
-    const norm = normalizeExtensionList(rawTpls, rawCustom);
-    state.extensionTemplates = norm.templates;
-    state.customProviders = norm.customProviders;
-    state.providers = normalizeProvidersCatalog(state.providers, state.customProviders);
-    load.loaded = true;
-    load.failed = false;
+    applyProviderSnapshot({ catalogEpoch: res?.catalogEpoch, extensionTemplates: rawTpls, customProviders: res?.customProviders ?? res?.savedProviders, providers: res?.providers });
+    success = true;
     syncComposerSelects();
     scheduleRender();
-    if (!silent) showToast('已刷新本地 CLI 扩展探测状态', 'success');
+    if (!silent) showToast('已扫描本地 CLI 安装，模型列表未重新探测', 'success');
     return true;
   } catch (err) {
-    load.failed = true;
-    if (!silent) showToast(err.message, 'error');
+    if (scanToken === load.scanToken && !silent) showToast(err.message, 'error');
     return false;
+  } finally {
+    if (scanToken === load.scanToken) {
+      load.loaded = success;
+      load.failed = !success;
+    }
   }
+}
+
+export async function applyExtensionSave(saved) {
+  if (!saved?.customProviders) return refreshExtensionProviders(true);
+  applyProviderSnapshot(saved);
+  syncComposerSelects();
+  scheduleRender();
 }
 
 /**
@@ -60,10 +70,10 @@ export function parseArgsInput(str) {
   const s = String(str || '').trim();
   if (!s) return [];
   const tokens = [];
-  const regex = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  const regex = /"((?:[^"]|"")*)"|'([^']*)'|(\S+)/g;
   let m;
   while ((m = regex.exec(s)) !== null) {
-    tokens.push(m[1] ?? m[2] ?? m[3]);
+    tokens.push(m[1]?.replaceAll('""', '"') ?? m[2] ?? m[3]);
   }
   return tokens;
 }
@@ -120,11 +130,26 @@ function normalizeProbedModels(rawModels, efforts) {
         contextWindow: normalizeModelTokenLimit(m.contextWindow ?? m.maxContextTokens),
         ...(maxOut ? { maxOutputTokens: maxOut } : {}),
         efforts: modelEfforts,
+        ...(m.enabled === false ? { enabled: false } : {}),
         ...(m.defaultEffort ? { defaultEffort: String(m.defaultEffort) } : {}),
         ...(m.isDefault !== undefined ? { isDefault: Boolean(m.isDefault) } : {}),
       };
     })
     .filter(Boolean);
+}
+
+export function retainModelChoices(id, result) {
+  const saved = state.customProviders.find(p => p.id === id);
+  if (!saved || !result?.models?.length) return result;
+  const disabled = new Set(saved.models.filter(m => m.enabled === false).map(m => m.id));
+  const models = result.models.map(m => {
+    const key = typeof m === 'string' ? m : m.id || m.slug;
+    if (!disabled.has(key)) return m;
+    return typeof m === 'string' ? { id: key, enabled: false } : { ...m, enabled: false };
+  });
+  const enabled = models.filter(m => m.enabled !== false).map(m => typeof m === 'string' ? m : m.id || m.slug);
+  const defaultModel = [saved.defaultModel, result.defaultModel].find(key => key && enabled.includes(key)) || enabled[0];
+  return { ...result, models, defaultModel };
 }
 
 export async function quickEnableTemplateProvider(tplId) {
@@ -142,15 +167,16 @@ export async function quickEnableTemplateProvider(tplId) {
 
   try {
     const probeRes = await rpcCall('probeExtensionProvider', {
+      force: true,
       id: tpl.id,
       protocol,
       driverKind,
       command: tpl.command,
       args: tpl.args || [],
-      argsTemplate: tpl.argsTemplate || undefined,
+      argsTemplate: extensionArgsText(tpl),
       envPolicy,
       cwd: getEffectiveCwd() || undefined,
-    }).catch((err) => ({ ok: false, error: err?.message || String(err) }));
+    }).then(res => retainModelChoices(tpl.id, res)).catch((err) => ({ ok: false, error: err?.message || String(err) }));
 
     if (probeRes && probeRes.ok !== false && probeRes.reachable !== false && !probeRes.error) {
       defaultModel = probeRes.defaultModel;
@@ -173,7 +199,7 @@ export async function quickEnableTemplateProvider(tplId) {
       driverKind,
       command: tpl.command,
       args: tpl.args || [],
-      argsTemplate: tpl.argsTemplate || undefined,
+      argsTemplate: extensionArgsText(tpl),
       envPolicy,
       ephemeralSupport,
       defaultModel,
@@ -181,12 +207,7 @@ export async function quickEnableTemplateProvider(tplId) {
       efforts,
       enabled: true,
     });
-    await refreshExtensionProviders(true);
-    if (saved?.providers) {
-      state.providers = normalizeProvidersCatalog(saved.providers, state.customProviders);
-    }
-    syncComposerSelects();
-    scheduleRender();
+    await applyExtensionSave(saved);
     if (probedLive) {
       showToast(`已启用扩展平台 ${tpl.name}（握手同步 ${models.length} 款模型）`, 'success');
     } else {
@@ -209,12 +230,12 @@ export async function toggleExtensionEnvPolicy(extId) {
   const nextPolicy = current === 'minimal' ? 'inherit' : 'minimal';
   const name = src.name || src.displayName || id;
   try {
-    await rpcCall('saveExtensionProvider', {
+    const saved = await rpcCall('saveExtensionProvider', {
       id,
       envPolicy: nextPolicy,
       ...(custom ? {} : { command: src.command || id, enabled: false }),
     });
-    await refreshExtensionProviders(true);
+    await applyExtensionSave(saved);
     showToast(`已将「${name}」环境策略切换为${nextPolicy === 'minimal' ? '极简隔离' : '继承系统'}`, 'success');
     return true;
   } catch (err) {
@@ -226,13 +247,12 @@ export async function toggleExtensionEnvPolicy(extId) {
 export async function removeOrDisableExtension(extId) {
   if (!extId) return;
   try {
-    await rpcCall('removeExtensionProvider', { id: extId });
+    const removed = await rpcCall('removeExtensionProvider', { id: extId });
     document.getElementById('ext-modal-backdrop').hidden = true;
-    state.customProviders = state.customProviders.filter((c) => c.id !== extId);
-    const tpl = state.extensionTemplates.find((t) => t.id === extId);
-    if (tpl) tpl.enabled = false;
-    const caps = await rpcCall('getCapabilities', { refresh: true }).catch(() => null);
-    state.providers = normalizeProvidersCatalog(caps?.providers || null, state.customProviders);
+    applyProviderSnapshot({
+      ...removed,
+      customProviders: removed?.customProviders ?? state.customProviders.filter(c => c.id !== extId),
+    });
     syncComposerSelects();
     scheduleRender();
     showToast(`已停用扩展平台 ${extId}`, 'success');
@@ -1180,8 +1200,9 @@ function renderCatalogProviderHtml(p, usage) {
   const defEffort = p.configDefaultEffort || defModel?.defaultEffort || '';
   const seats = MEMBER_GROUP_IDS.flatMap((g) => listPoolMembers(g)).filter((p) => normalizeProviderId(p.provider) === id).length;
   const line2 = [
+    p.isExtension ? extensionProbeSummary(p) : '',
     defName ? `默认 ${defName}${defEffort ? ' · ' + defEffort : ''}` : '',
-    p.probedAt > 0 ? `探测于 ${formatTimeShort(p.probedAt)}` : '',
+    !p.isExtension && p.probedAt > 0 ? `探测于 ${formatTimeShort(p.probedAt)}` : '',
     seats ? `${seats} 席在用` : '',
   ].filter(Boolean).join(' · ');
 
@@ -1212,7 +1233,7 @@ function renderCatalogProviderHtml(p, usage) {
             ${p.installed === false ? '<span class="cat-meta-tag is-warn">未检测到</span>' : ''}
             <span class="cat-count num">${p.models.length} 款</span>
           </span>
-          ${line2 ? `<span class="cat-acc-line2">${escapeHtml(line2)}</span>` : ''}
+          ${line2 ? `<span class="cat-acc-line2${p.isExtension ? ' is-extension' : ''}" title="${escapeHtml(line2)}">${escapeHtml(line2)}</span>` : ''}
         </span>
       </button></h3>
       <div class="cat-acc-body"><div class="cat-acc-inner">${modelsHtml}</div></div>
@@ -1713,8 +1734,20 @@ function renderGlobalRosterTemplateSection() {
 }
 
 function extCommandPreview(ext) {
-  const args = ext.argsTemplate || (Array.isArray(ext.args) ? ext.args.join(' ') : '');
-  return `${ext.command || ext.id} ${args}`.trim();
+  return `${ext.command || ext.id} ${extensionArgsText(ext)}`.trim();
+}
+export function extensionProbeSummary(ext) {
+  const source = { desktop: '桌面版', npm: 'PATH', path: 'PATH', custom: '自定义命令' }[ext.binarySource];
+  const ts = Number(ext.probedAt || ext.updatedAt);
+  return [
+    source || ext.binarySource,
+    extCommandPreview(ext),
+    ts > 0 ? `探测于 ${new Date(ts).toLocaleString('zh-CN', { hour12: false })}` : '',
+    ext.probeError || ext.probeStale ? '探测失败，沿用上次快照' : '',
+  ].filter(Boolean).join(' · ');
+}
+export function dshProfileHint(id) {
+  return id === 'dsh' ? 'DSH ACP 使用独立的 acp 配置，CLI 禁止直连桌面 desktop 配置。在客户端修改模型后，请同步至 acp 再重新探测。' : '';
 }
 function renderExtensionHub() {
   const grid = document.getElementById('extension-hub-grid');
@@ -1757,7 +1790,8 @@ export function applyExtLibState() {
 export function renderExtRowHtml(ext) {
   const id = escapeHtml(ext.id);
   const name = ext.name || ext.id;
-  const cmd = extCommandPreview(ext);
+  const summary = extensionProbeSummary(ext);
+  const hint = dshProfileHint(ext.id);
   const envPolicy = ext.envPolicy === 'minimal' ? 'minimal' : 'inherit';
   const stateTag = ext.enabled ? '<span class="ext-state is-enabled">已启用</span>'
     : `<span class="ext-state is-detected">${ext.detected ? '本机已检测' : '已配置'}</span>`;
@@ -1772,7 +1806,7 @@ export function renderExtRowHtml(ext) {
     : '';
   return `<div class="ext-row${ext.enabled ? ' is-enabled' : ''}">
       <div class="ext-row-top"><span class="ext-row-name">${escapeHtml(name)}</span><span class="ext-proto-tag">${escapeHtml((ext.protocol || 'acp').toUpperCase())}</span>${stateTag}${histBadge}</div>
-      <div class="ext-row-sub is-cmd" title="${escapeHtml(ext.binaryPath || cmd)}">${escapeHtml(cmd)}</div>
+      <div class="ext-row-sub is-cmd" title="${escapeHtml(ext.binaryPath || summary)}">${escapeHtml(summary)}${hint ? `<div class="ext-profile-hint">${escapeHtml(hint)}</div>` : ''}</div>
       <div class="ext-row-actions">${envBtn}${primary}<button type="button" class="set-mini-btn" data-ext-edit="${id}" data-fk="ext-edit:${id}" aria-label="${escapeHtml(`配置 ${name}`)}">配置</button></div>
     </div>`;
 }

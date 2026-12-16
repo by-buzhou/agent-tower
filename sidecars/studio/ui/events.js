@@ -6,7 +6,7 @@ import { deriveInteractionMode, normalizePermissionForProvider } from './permiss
 import { BOARD_PAGE_SIZES, EMPTY_MEMBER_FALLBACK, applyThreadToComposerConfig, boardLimitFor, currentOrchestrationMode, getEffectiveConversationId, getEffectiveCwd, fallbackGroupPreset, isProjectEnabled, isStatusActive, preferredGroupPreset, state, storeBoardPageSize } from './state.js';
 import { resetBoardFollow, scheduleRender, scrollMainToBottom, updateJumpLatestButtonVisibility } from './render.js';
 import { copyPlainText, isEmbeddedHost, rpcCall, showToast } from './net.js';
-import { groupThreadWorkOrders, normalizeProvidersCatalog, normalizeThread, presetDispatchRoute, shortMemberName } from './normalize.js';
+import { applyProviderSnapshot, groupThreadWorkOrders, normalizeThread, presetDispatchRoute, shortMemberName } from './normalize.js';
 import { saveAllGlobalRolePresets, saveAllRolePresets } from './presets.js';
 import { isComposerNativeHostTarget, populateLinkedSelectTrio, reconcileModelSelection, remapPermissionOnProviderChange, syncComposerSelects } from './options.js';
 import { cancelCustomModelModal, confirmCustomModelModal, handleModelSelectChange } from './custom-model.js';
@@ -434,14 +434,30 @@ export function bindGlobalEvents() {
       void respondToRequest(req, { decision: 'reject', approved: false, reason });
     } else if (action === 'answer') {
       const card = btn.closest('.request-card');
-      const checked = Array.from(card?.querySelectorAll(`input[name="qopt_${CSS.escape(reqId)}"]:checked`) || []).map((i) => i.value);
-      const freeText = card?.querySelector(`[data-req-input="${CSS.escape(reqId)}"]`)?.value.trim() || '';
-      const answerText = [...checked, freeText].filter(Boolean).join('；');
-      if (!answerText) {
+      const groups = Array.from(card?.querySelectorAll('[data-question-key]') || []);
+      const entries = [];
+      const texts = [];
+      for (const group of groups) {
+        const values = Array.from(group.querySelectorAll('input:checked'), input => input.value);
+        const free = group.querySelector('.req-free-input')?.value.trim();
+        const key = group.dataset.questionKey;
+        if (Array.isArray(req.schema?.required) && req.schema.required.includes(key) && !values.length && !free) {
+          showToast('请填写所有必答项', 'error');
+          return;
+        }
+        if (free) texts.push(free);
+        if (free && (groups.length > 1 || values.length || req.provider === 'codex' || req.provider === 'claude-code')) values.push(free);
+        if (!values.length) continue;
+        const answer = req.provider === 'codex' ? { answers: values } : req.provider === 'claude-code' ? values.join('；') : values;
+        entries.push([key, answer]);
+      }
+      const text = texts.join('；');
+      if (!entries.length && !text) {
         showToast('请选择至少一个选项或填写补充说明', 'error');
         return;
       }
-      void respondToRequest(req, { decision: 'answer', answers: checked, text: answerText, response: answerText });
+      void respondToRequest(req, { decision: 'answer', ...(entries.length ? { answers: Object.fromEntries(entries) } : {}),
+        ...(text && !entries.length ? { text, response: text } : {}) });
     }
   };
   document.getElementById('global-requests-banner')?.addEventListener('click', handleRequestCardClick);
@@ -921,20 +937,33 @@ export function bindGlobalEvents() {
 
   document.getElementById('btn-save-presets')?.addEventListener('click', () => void saveAllRolePresets(true));
   document.getElementById('btn-save-global-presets')?.addEventListener('click', () => void saveAllGlobalRolePresets(true));
-  document.getElementById('btn-reload-capabilities')?.addEventListener('click', async () => {
+  document.getElementById('btn-reload-capabilities')?.addEventListener('click', reloadCapabilities);
+
+  async function reloadCapabilities() {
     const btn = document.getElementById('btn-reload-capabilities');
     if (btn) {
       btn.disabled = true;
       btn.textContent = '探测中…';
     }
     try {
-      const caps = await rpcCall('getCapabilities', { refresh: true });
-      if (caps?.providers) {
-        state.providers = normalizeProvidersCatalog(caps.providers, state.customProviders);
+      const previous = state.providers;
+      let caps = await rpcCall('getCapabilities', { refresh: true });
+      if (previous !== state.providers) {
+        // 重探和设置事件交错时只读一次最新目录，避免用旧回执覆盖删除，也不重复启动探针。
+        const current = state.providers;
+        caps = await rpcCall('getCapabilities', {});
+        if (current !== state.providers) return;
+      }
+      if (caps?.providers || caps?.customProviders || caps?.settings?.customProviders) {
+        applyProviderSnapshot(caps);
         syncComposerSelects();
         scheduleRender();
         const totalModels = state.providers.reduce((sum, p) => sum + (p.models?.length || 0), 0);
-        showToast(`已重新探测并同步 ${state.providers.length} 个引擎共 ${totalModels} 款模型`, 'success');
+        if (caps.refreshWarnings?.length || [...state.providers, ...state.customProviders].some(p => p.probeError || p.probeStale)) {
+          showToast('部分扩展探测失败，已保留这些扩展的旧模型快照', 'info');
+        } else {
+          showToast(`已重新探测并同步 ${state.providers.length} 个引擎共 ${totalModels} 款模型`, 'success');
+        }
       } else {
         showToast('引擎目录探测完成');
       }
@@ -946,7 +975,7 @@ export function bindGlobalEvents() {
         btn.textContent = '↻ 重新探测';
       }
     }
-  });
+  }
 
   // 11. 底部紧凑 Composer & 配置 Popover 交互
   document.getElementById('btn-composer-cfg-pill')?.addEventListener('click', (e) => {
