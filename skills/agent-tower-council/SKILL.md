@@ -15,7 +15,7 @@ description: >-
 
 - 议题逐字一致（用户原话或客观问题），禁倾向、预设结论或拆视角。brief 可附客观提示。
 - 仅经 `readPaths` 传客观代码路径（**严禁传 `.agent-tower/councils/**`**）。
-- 强制只读（Codex `readOnly: true`，其他外部引擎 `plan`，原生 `swarm` 在 `brief` 声明只读）。
+- 按成员预设权限运行，默认不改仓库文件（原生 `swarm` 在 `brief` 声明不改仓库文件）。
 
 ## 3. 混编并发与完赛点名
 
