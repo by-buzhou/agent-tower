@@ -126,8 +126,32 @@ export function createOrchestrator({
     return fn(params || {});
   }
 
+  const IDLE_COMPACT_COOLDOWN_MS = 5 * 60 * 1000;
+  const runIdleCompact = () => {
+    if (ctx.flags.shuttingDown || ctx.flags.dbClosed) return;
+    try { ctx.worktrees.compactIdleProjects({ cooldownMs: IDLE_COMPACT_COOLDOWN_MS }); } catch {}
+  };
+  const idleCompactTimer = setInterval(runIdleCompact, 10 * 60 * 1000);
+  idleCompactTimer.unref?.();
+  let idleCompactLazyTimer = null;
+  function onRunSettledCompact(event) {
+    if (ctx.flags.shuttingDown || event?.type !== "run_completed" || idleCompactLazyTimer) return;
+    idleCompactLazyTimer = setTimeout(() => {
+      idleCompactLazyTimer = null;
+      runIdleCompact();
+    }, 1000);
+    idleCompactLazyTimer.unref?.();
+  }
+  ctx.bus.on("event", onRunSettledCompact);
+
   async function shutdown() {
     ctx.flags.shuttingDown = true;
+    clearInterval(idleCompactTimer);
+    if (idleCompactLazyTimer) {
+      clearTimeout(idleCompactLazyTimer);
+      idleCompactLazyTimer = null;
+    }
+    ctx.bus.off("event", onRunSettledCompact);
     ctx.updates.close();
     ctx.specs.stopAutoCuration();
     ctx.watchdog.close();
@@ -156,6 +180,7 @@ export function createOrchestrator({
     engineManager: ctx.engineManager,
     updateHostContext: ctx.context.updateHostContext,
     hasActiveRuns: () => ctx.activeRuns.size > 0 || ctx.pendingTurnStartLocks.size > 0,
+    compactIdleProjects: (opts) => ctx.worktrees.compactIdleProjects(opts),
     setStudioUrl(url) {
       ctx.flags.currentStudioUrl = url;
     },

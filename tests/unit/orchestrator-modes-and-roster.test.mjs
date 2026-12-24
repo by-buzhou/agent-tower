@@ -148,7 +148,7 @@ test("40 RPC 路由与实例隔离，异常路径不启动引擎", () => withPro
   try {
     const names = [...Object.keys(rpcReturns), ...Object.keys(rpcRejects)];
     assert.equal(names.length, 40);
-    const facade = ["hasActiveRuns", "setStudioUrl", "getStudioUrl", "resolveConversationRoot", "matchesEventConversation", "subscribe", "handleRpc", "shutdown"];
+    const facade = ["hasActiveRuns", "compactIdleProjects", "setStudioUrl", "getStudioUrl", "resolveConversationRoot", "matchesEventConversation", "subscribe", "handleRpc", "shutdown"];
     assert.deepEqual(Object.keys(o).sort(), [...names, ...facade, "version", "db", "engineManager"].sort());
     assert.equal(o.version, VERSION);
     assert.equal(o.cancelThread, o.cancelTask);
@@ -161,6 +161,7 @@ test("40 RPC 路由与实例隔离，异常路径不启动引擎", () => withPro
     await o.setConversationPolicy({ conversationId: "contract", workspace: cwd, orchestrationMode: "complex" });
     for (const [method, [params, expected]] of Object.entries(rpcRejects)) await assert.rejects(o.handleRpc(method, params), expected, method);
     await assert.rejects(o.handleRpc("notARoute"), { code: "METHOD_NOT_FOUND" });
+    await assert.rejects(o.handleRpc("compactIdleProjects"), { code: "METHOD_NOT_FOUND" });
     await assert.rejects(o.handleRpc("systemUpdate"), { code: "INVALID_SYSTEM_UPDATE_ACTION" });
   } finally { await o.shutdown(); }
   const loads = [0, 0];

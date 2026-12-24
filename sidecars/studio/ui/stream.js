@@ -349,6 +349,7 @@ export function connectRealtimeStream() {
     es.onopen = () => {
       clearTimeout(openGuard);
       if (state.sse !== es) return;
+      pollErrorCount = 0;
       const recovered = !state.bootstrapLoaded || state.connMode === 'offline';
       state.connMode = 'sse';
       stopPolling();
@@ -403,6 +404,8 @@ function startFallbackPolling(initialDelayMs = 250) {
   scheduleNextPoll(initialDelayMs);
 }
 
+let pollErrorCount = 0;
+
 function scheduleNextPoll(delayMs) {
   if (state.sse) return;
   clearTimeout(state.pollTimer);
@@ -410,6 +413,11 @@ function scheduleNextPoll(delayMs) {
     if (state.sse || state.pollInFlight) return;
     state.pollInFlight = true;
     let nextDelay = hasAnyActiveRun() ? 250 : 1200;
+    const epoch = state.conversationEpoch;
+    const convId = getEffectiveConversationId();
+    const workspaceParam = isEmbeddedHost() ? (state.workspace || undefined) : undefined;
+    const stale = () => epoch !== state.conversationEpoch || convId !== getEffectiveConversationId() || state.sse ||
+      (isEmbeddedHost() && workspaceParam !== (state.workspace || undefined));
     try {
       // 每次轮询检测宿主会话 ID 是否发生切换（仅比对真实 sidecar 锁定 ID；网页 URL 参数不参与，避免锁死手动切换）
       const liveHostConv = getHostConversationId();
@@ -419,12 +427,7 @@ function scheduleNextPoll(delayMs) {
         if (!state.sse) scheduleNextPoll(250);
         return;
       }
-      const convId = getEffectiveConversationId();
       if (!convId) return;
-      const epoch = state.conversationEpoch;
-      const workspaceParam = isEmbeddedHost()
-        ? (state.workspace || undefined)
-        : (!convId && state.workspace ? state.workspace : undefined);
       const res = await httpGetJson('api/events', {
         sinceSeq: state.latestSeq,
         conversationId: convId || undefined,
@@ -432,8 +435,8 @@ function scheduleNextPoll(delayMs) {
         // 看板水位回传：后端签名未变时省略 boardMessages / collaborationEdges 大数组（boardUnchanged: true）
         boardSig: state.boardSig || undefined,
       });
-      if (epoch !== state.conversationEpoch || convId !== getEffectiveConversationId() || state.sse ||
-          (isEmbeddedHost() && workspaceParam !== (state.workspace || undefined))) return;
+      if (stale()) return;
+      pollErrorCount = 0;
       const recovered = !state.bootstrapLoaded || state.connMode === 'offline';
       state.connMode = 'poll';
       ingestStreamPayload(res);
@@ -441,16 +444,18 @@ function scheduleNextPoll(delayMs) {
       // 首屏 Bootstrap 失败后轮询首次拉通，或刚从离线恢复：立即幂等补拉一次完整快照
       if (recovered) void recoverBootstrap();
     } catch {
+      if (stale()) return;
+      pollErrorCount += 1;
       const wasOnline = state.connMode === 'sse' || state.connMode === 'poll';
       state.connMode = 'offline';
       if (wasOnline && !isEmbeddedHost()) {
         showToast('与编排守护进程的连接已断开；若后台守护进程刚升级重启，请从插件侧栏重新复制访问链接', 'error');
       }
-      nextDelay = 2000;
+      nextDelay = Math.min(6000, 2000 * pollErrorCount);
       scheduleRender();
     } finally {
       state.pollInFlight = false;
-      if (!state.sse) scheduleNextPoll(nextDelay);
+      if (!state.sse) scheduleNextPoll(stale() ? 250 : nextDelay);
     }
   }, delayMs);
 }
@@ -580,7 +585,11 @@ export function reconcileThreadDigest(threadDigest) {
     }
     if (!isStatusActive(thread.status)) thread.livePulse = null;
     if (Object.hasOwn(digest, 'currentRun')) {
-      thread.currentRun = normalizeThread({ id, currentRun: digest.currentRun }, thread).currentRun;
+      const current = normalizeThread({ id, currentRun: digest.currentRun }, thread).currentRun;
+      if (current?.id && current.id === thread.currentRun?.id && !Object.hasOwn(digest.currentRun, 'prompt')) {
+        current.prompt = thread.currentRun.prompt;
+      }
+      thread.currentRun = current;
     }
     if (digest.orderCount !== undefined) thread.orderCount = Math.max(0, Number(digest.orderCount) || 0);
   }
@@ -1193,14 +1202,22 @@ function applySingleEvent(evt) {
   ) {
     finishActiveReasoningItems(thread);
     const curRunId = String(data.runId || thread.activeRunId || '');
-    const tcId = String(data.toolCallId || data.itemId || data.id || `tc_${thread.items.length}`);
+    const tcId = String(data.itemId || data.toolCallId || data.id || `tc_${thread.items.length}`);
     const idx = thread.items.findIndex((it) => it.id === tcId);
-    const incoming = normalizeTurnItem({ ...data, id: tcId, runId: curRunId, type: data.type === 'tool_call' ? 'tool_call' : data.kind || 'tool_call' });
+    const incoming = normalizeTurnItem({ ...data, id: tcId, runId: curRunId, output: data.output ?? data.outputDelta,
+      type: data.type === 'tool_call' ? 'tool_call' : data.kind || 'tool_call' });
+    const prev = thread.items[idx];
+    const priorOutput = prev?.output || '';
+    // readThread 的完整快照可能先于轮询到达，仅拼接快照尚未包含的增量。
+    const offset = data.outputOffset ?? priorOutput.length;
+    if (data.outputTruncated || data.diffTruncated || data.input?.inputTruncated ||
+        offset > priorOutput.length || prev?.meta?.toolPreview) {
+      incoming.meta = { ...incoming.meta, toolPreview: true };
+    }
     if (idx >= 0) {
-      const prev = thread.items[idx];
       const mergedOutput = data.outputDelta
-        ? (prev.output || '') + String(data.outputDelta)
-        : incoming.output || prev.output || '';
+        ? priorOutput + String(data.outputDelta).slice(Math.max(0, priorOutput.length - offset))
+        : data.outputTruncated && priorOutput.startsWith(incoming.output) ? priorOutput : incoming.output || priorOutput;
       thread.items[idx] = {
         ...prev,
         ...incoming,
@@ -1208,7 +1225,8 @@ function applySingleEvent(evt) {
         command: incoming.command || prev.command,
         filePath: incoming.filePath || prev.filePath,
         output: mergedOutput,
-        diff: incoming.diff || prev.diff,
+        diff: data.diffTruncated && prev.diff?.startsWith(incoming.diff) ? prev.diff : incoming.diff || prev.diff,
+        rawInput: incoming.rawInput?.inputTruncated && prev.rawInput ? prev.rawInput : incoming.rawInput ?? prev.rawInput,
         additions: incoming.additions || prev.additions,
         deletions: incoming.deletions || prev.deletions,
         exitCode: incoming.exitCode !== null ? incoming.exitCode : prev.exitCode,
@@ -1383,6 +1401,7 @@ export function hasAnyActiveRun() {
 export async function resetForConversation(nextConvId) {
   for (const note of document.querySelectorAll?.('.worktree-preparation') || []) note.remove();
   state.conversationEpoch++;
+  pollErrorCount = 0;
   state.bootstrapSeq++;
   state.archivedThreadIds.clear();
   state.hydratingThreadIds = new Set();
@@ -1476,15 +1495,24 @@ export async function hydrateNativeDetails(threadId, items) {
   for (const item of items) {
     if (epoch !== state.conversationEpoch) return;
     const mirror = item.meta?.nativeMirror;
-    if (!mirror?.slimmed || nativeDetailReads.has(item) ||
-        !(item.type === 'reasoning' || mirror.outputTruncated || mirror.inputTruncated)) continue;
+    const nativePreview = mirror?.slimmed && (item.type === 'reasoning' || mirror.outputTruncated || mirror.inputTruncated);
+    if (nativeDetailReads.has(item) || !(nativePreview || item.meta?.toolPreview)) continue;
     nativeDetailReads.add(item);
     try {
       const { item: full } = await rpcCall('readThread', { threadId, itemId: item.id, maxCharsPerItem: Number.MAX_SAFE_INTEGER });
       if (epoch !== state.conversationEpoch) return;
       if (full?.id === item.id && state.threadsMap.get(threadId)?.items.includes(item)) {
         if (item.type === 'reasoning') item.text = full.text;
-        else Object.assign(item, { output: full.output, rawInput: full.rawInput });
+        else {
+          Object.assign(item, { output: full.output, rawInput: full.rawInput });
+          if (item.meta?.toolPreview) {
+            const normalized = normalizeTurnItem(full);
+            item.diff = normalized.diff;
+            item.command = normalized.command || item.command;
+            item.filePath = normalized.filePath || item.filePath;
+            delete item.meta.toolPreview;
+          }
+        }
         scheduleRender();
       }
     } catch {

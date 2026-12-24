@@ -21,6 +21,7 @@ import { constants, createReadStream, readFileSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { userWorkspaceHints } from '../../core/engines/agy-native.mjs';
 import { isAbsolute, join } from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import { fileUriToPath, isWorktreeOrTempPath, pathToFileUri, projectPathKey } from './ui/format.js';
@@ -156,9 +157,15 @@ app.page('/favicon.ico', () => new Response('', { status: 204, headers: NO_STORE
 app.api(
   '/api/bootstrap',
   async (data) => {
+    const reqStore = sidecarRequestStorage.getStore();
+    if (reqStore?.signal?.aborted || reqStore?.isClientGone?.()) throw clientDisconnectedError();
     const query = enrichWithHostEnv(data);
     const qs = buildQueryString(query);
-    const payload = await daemonGet(qs ? `/api/bootstrap?${qs}` : '/api/bootstrap');
+    const payload = await daemonGet(qs ? `/api/bootstrap?${qs}` : '/api/bootstrap', {
+      timeoutMs: 7500,
+      ...(reqStore?.signal ? { signal: reqStore.signal } : {}),
+    });
+    if (reqStore?.signal?.aborted || reqStore?.isClientGone?.()) throw clientDisconnectedError();
     return new Response(JSON.stringify({ ...unwrapDaemonReadPayload(payload), frontendAssetHash: frontendAssetHash() }), {
       status: 200,
       contentType: 'application/json; charset=utf-8',
@@ -171,9 +178,15 @@ app.api(
 app.api(
   '/api/events',
   async (data) => {
+    const reqStore = sidecarRequestStorage.getStore();
+    if (reqStore?.signal?.aborted || reqStore?.isClientGone?.()) throw clientDisconnectedError();
     const query = enrichWithHostEnv(data);
     const qs = buildQueryString(query);
-    const payload = await daemonGet(qs ? `/api/events?${qs}` : '/api/events');
+    const payload = await daemonGet(qs ? `/api/events?${qs}` : '/api/events', {
+      timeoutMs: 4500,
+      ...(reqStore?.signal ? { signal: reqStore.signal } : {}),
+    });
+    if (reqStore?.signal?.aborted || reqStore?.isClientGone?.()) throw clientDisconnectedError();
     return new Response(JSON.stringify({ ...unwrapDaemonReadPayload(payload), frontendAssetHash: frontendAssetHash() }), {
       status: 200,
       contentType: 'application/json; charset=utf-8',
@@ -420,12 +433,122 @@ function attachResponseDiagnostics(req, res) {
   });
 }
 
+const NON_SSE_STALL_MS = 10_000;
+const sidecarRequestStorage = new AsyncLocalStorage();
+
+function clientDisconnectedError() {
+  return Object.assign(new Error('Sidecar client disconnected'), { name: 'AbortError', code: 'ABORT_ERR' });
+}
+
+/** 非 SSE 请求的客户端断连取消与非阻塞写出保护：不影响 SSE 长连接，也不截断仍在计算的慢 POST RPC。 */
+function attachNonSseLifecycle(req, res, next) {
+  const controller = new AbortController();
+  let clientGone = false;
+  let writeTimer = null;
+  let backpressureTimer = null;
+  let requestTimer = null;
+  let postFinishTimer = null;
+
+  const clearTimers = () => {
+    clearTimeout(writeTimer);
+    clearTimeout(backpressureTimer);
+    clearTimeout(requestTimer);
+    clearTimeout(postFinishTimer);
+  };
+  const forceClose = () => {
+    controller.abort();
+    if (!res.destroyed) {
+      try { res.destroy(); } catch {}
+    }
+  };
+  const socketStalledAfterFinish = () => Boolean(res.socket &&
+    (res.socket.readableEnded || res.socket.writableNeedDrain || res.socket.writableLength > 0));
+
+  res.on('error', () => {});
+  req.on('error', () => {});
+  res.once('close', () => {
+    if (!res.writableFinished) {
+      clientGone = true;
+      controller.abort();
+      if (!res.destroyed) { try { res.destroy(); } catch {} }
+    }
+    clearTimers();
+  });
+  res.once('finish', () => {
+    clearTimeout(writeTimer);
+    clearTimeout(backpressureTimer);
+    clearTimeout(requestTimer);
+    if (clientGone || controller.signal.aborted) {
+      if (!res.destroyed) { try { res.destroy(); } catch {} }
+      return;
+    }
+    if (socketStalledAfterFinish()) {
+      postFinishTimer = setTimeout(() => {
+        if (!res.destroyed && socketStalledAfterFinish()) res.destroy();
+      }, 1000);
+      postFinishTimer.unref?.();
+    }
+  });
+
+  const armWriteTimer = () => {
+    if (writeTimer || res.writableFinished || res.destroyed) return;
+    writeTimer = setTimeout(() => {
+      if (!res.writableFinished) forceClose();
+    }, NON_SSE_STALL_MS);
+    writeTimer.unref?.();
+  };
+  const origWrite = res.write.bind(res);
+  const origEnd = res.end.bind(res);
+  res.write = (chunk, encoding, cb) => {
+    armWriteTimer();
+    const ok = origWrite(chunk, encoding, cb);
+    if (!ok && !backpressureTimer && !res.writableFinished && !res.destroyed) {
+      backpressureTimer = setTimeout(() => {
+        if (!res.destroyed && (res.writableNeedDrain || !res.writableFinished)) forceClose();
+      }, NON_SSE_STALL_MS);
+      backpressureTimer.unref?.();
+    }
+    return ok;
+  };
+  res.end = (...args) => {
+    armWriteTimer();
+    return origEnd(...args);
+  };
+
+  // GET 轮询 / 静态路由 10s 内必然 finish；慢 POST RPC 由进入写出阶段的 writeTimer / backpressureTimer 兜底。
+  if (req.method === 'GET') {
+    requestTimer = setTimeout(() => {
+      if (!res.writableFinished) forceClose();
+    }, NON_SSE_STALL_MS);
+    requestTimer.unref?.();
+  }
+
+  sidecarRequestStorage.run({
+    signal: controller.signal,
+    isClientGone: () => clientGone,
+  }, () => {
+    // SDK 在 req.on('end') 中调用路由。尾包可能来自下一次 socket 读，届时已离开 run()。
+    if (req.method === 'GET') req.emit = AsyncLocalStorage.bind(req.emit);
+    next();
+  });
+}
+
 function attachSseStreamRoute(server) {
   const existingListeners = server.listeners('request');
   server.removeAllListeners('request');
 
   server.on('request', (req, res) => {
     attachResponseDiagnostics(req, res);
+    if (!(req.method === 'GET' && req.url?.split('?', 1)[0] === '/api/stream')) {
+      attachNonSseLifecycle(req, res, () => {
+        if (serveUnregisteredUiModule(req, res)) return;
+        for (const listener of existingListeners) {
+          listener.call(server, req, res);
+        }
+      });
+      return;
+    }
+
     if (serveUnregisteredUiModule(req, res)) return;
 
     if (req.method === 'GET' && req.url?.split('?', 1)[0] === '/api/stream') {

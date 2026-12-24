@@ -1481,7 +1481,7 @@ export function openOrchestratorDb(dbPath) {
     const mergedMeta = { ...(prev?.meta || {}), ...(patch.meta || {}) };
 
     const rawItemText = patch.text !== undefined ? patch.text : patch.content;
-    const output = patch.output ?? patch.rawOutput;
+    const output = patch.output ?? patch.rawOutput ?? (patch.outputDelta ? (prev?.output || "") + patch.outputDelta : undefined);
     const rawItemError = patch.error !== undefined ? patch.error : patch.lastError;
 
     stmtUpsertTurnItem.run(

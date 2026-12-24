@@ -297,6 +297,8 @@ export function openProjectStore(controlDir, specifiedRoot) {
     withProjectStoreReads,
     listProjectThreads: (root, opts) => projectStore(root)?.listThreads({ limit: Infinity, includeQueue: false, ...opts }) || [],
     isProjectStoreBusy: (root, opts) => projectStore(root)?.isStoreBusy(opts) ?? false,
+    // Only stores already open in this process; background maintenance must never open new databases.
+    listOpenedProjectRoots: () => [...projects.keys()],
     inspectProjectArchivedHistory: (root, opts) => projectStore(root)?.inspectArchivedHistory(opts) ?? { ...UNINSPECTED_ARCHIVE },
     openExistingProjectDb: root => existingProjectStore(root).reason,
     planProjectArchivedHistory: (root, opts) => projectStore(root)?.planArchivedHistory(opts),

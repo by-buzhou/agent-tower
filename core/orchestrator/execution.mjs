@@ -18,6 +18,58 @@ import {
 } from "./helpers.mjs";
 
 const MESSAGE_SEGMENT_BREAK_EVENTS = new Set(["tool_call", "command_execution", "file_change", "todo_list"]);
+const TOOL_SIGNAL_MAX_CHARS = 4096;
+
+function toolSignalEnd(text, start = 0) {
+  const end = start + TOOL_SIGNAL_MAX_CHARS;
+  if (end >= text.length) return text.length;
+  return /[\uD800-\uDBFF]/.test(text[end - 1]) ? end - 1 : end;
+}
+
+function boundedToolSignalInput(input) {
+  if (input === undefined || input === null) return input;
+  let serialized;
+  try {
+    serialized = JSON.stringify(input);
+    if (!serialized || Buffer.byteLength(serialized) <= TOOL_SIGNAL_MAX_CHARS) return input;
+  } catch { serialized = JSON.stringify(String(input)); }
+  // preview 嵌入第二层 JSON 时，原有的引号和反斜杠都会再次转义。
+  const result = { inputTruncated: true, preview: "" };
+  let remaining = TOOL_SIGNAL_MAX_CHARS - Buffer.byteLength(JSON.stringify(result));
+  let end = 0;
+  for (const char of serialized) {
+    remaining -= char === '"' || char === '\\' ? 2 : Buffer.byteLength(char);
+    if (remaining < 0) break;
+    end += char.length;
+  }
+  result.preview = serialized.slice(0, end);
+  return result;
+}
+
+function boundedToolSignalText(value) {
+  if (value === undefined || value === null) return {};
+  const text = typeof value === "string" ? value : String(value);
+  return text.length > TOOL_SIGNAL_MAX_CHARS
+    ? { value: text.slice(0, toolSignalEnd(text)), truncated: true }
+    : { value: text };
+}
+
+function buildToolCallSignalFields(evt, storedOutput) {
+  const diff = boundedToolSignalText(evt.diff);
+  const common = {
+    input: boundedToolSignalInput(evt.input ?? evt.rawInput),
+    ...(diff.value !== undefined ? { diff: diff.value } : {}),
+    ...(diff.truncated ? { diffTruncated: true } : {}),
+    ...(evt.locations !== undefined ? { locations: evt.locations } : {}),
+  };
+  if (evt.outputDelta != null && String(evt.outputDelta)) return common;
+  const out = boundedToolSignalText(storedOutput);
+  return {
+    ...common,
+    ...(out.value !== undefined ? { output: out.value } : {}),
+    ...(out.truncated ? { outputTruncated: true } : {}),
+  };
+}
 
 export function createExecutionModule(ctx) {
   const builtInRunTurn = ctx.engineManager.runTurn;
@@ -653,6 +705,7 @@ export function createExecutionModule(ctx) {
         const rawToolId = evt.toolCallId || evt.itemId || evt.id || "tool";
         const itemId = rawToolId.startsWith("item_") && itemIds.attemptKey === runId
           ? rawToolId : `item_tool_${itemIds.attemptKey}_${rawToolId}`;
+        const delta = String(evt.outputDelta ?? "");
         const item = ctx.db.upsertTurnItem({
           id: itemId,
           threadId,
@@ -665,6 +718,7 @@ export function createExecutionModule(ctx) {
           toolCallId: rawToolId,
           rawInput: evt.rawInput ?? evt.input,
           output: evt.output ?? evt.rawOutput,
+          outputDelta: delta,
           diff: evt.diff,
           locations: evt.locations,
           meta: {
@@ -673,7 +727,7 @@ export function createExecutionModule(ctx) {
             durationMs: evt.durationMs ?? null,
           },
         });
-        ctx.context.emitEvent({
+        const signal = {
           type: "tool_call",
           threadId,
           runId,
@@ -683,16 +737,19 @@ export function createExecutionModule(ctx) {
           toolName: evt.toolName || evt.name || "tool",
           name: evt.name || evt.toolName || "tool",
           kind: evt.kind || "other",
-          title: evt.title || evt.toolName || "Tool Call",
+          title: boundedToolSignalText(evt.title || evt.toolName || "Tool Call").value,
           status: evt.status || "in_progress",
-          input: evt.input ?? evt.rawInput,
-          output: item.output,
-          outputDelta: evt.outputDelta,
-          diff: evt.diff,
-          locations: evt.locations,
+          ...buildToolCallSignalFields(evt, item.output),
           exitCode: evt.exitCode,
           durationMs: evt.durationMs,
-        });
+        };
+        // 增量必须无损。只分帧增量本身，累计输出仍只写一次 turn_items。
+        if (!delta) ctx.context.emitEvent(signal);
+        for (let start = 0; start < delta.length;) {
+          const end = toolSignalEnd(delta, start);
+          ctx.context.emitEvent({ ...signal, outputOffset: item.output.length - delta.length + start, outputDelta: delta.slice(start, end) });
+          start = end;
+        }
         break;
       }
       case "todo_list": {

@@ -51,6 +51,19 @@ function slimMcpCurrentRun(run) {
   return { ...rest, promptChars: String(prompt || "").length };
 }
 
+const DIGEST_RUN_FIELDS = Object.freeze([
+  "id", "status", "title", "taskId", "inputIntent", "usage", "usageReported",
+  "timings", "preparationStage", "checkpoint", "startedAt", "completedAt", "createdAt",
+  "updatedAt", "durationMs", "provider", "model", "effort", "error", "stopReason",
+]);
+
+function slimDigestCurrentRun(run) {
+  if (!run || typeof run !== "object") return null;
+  const slim = {};
+  for (const key of DIGEST_RUN_FIELDS) slim[key] = run[key];
+  return slim;
+}
+
 function slimMcpQueue(queue = []) {
   return (Array.isArray(queue) ? queue : []).map(entry => {
     const text = String(entry?.text ?? entry?.message ?? "");
@@ -1065,7 +1078,7 @@ export function createQueriesModule(ctx) {
         usage: t.usage,
         usageReported: Boolean(t.usageReported),
         cumulativeUsage: t.cumulativeUsage || t.usage,
-        currentRun: t.currentRun || null,
+        currentRun: slimDigestCurrentRun(t.currentRun),
         livePulse: t.livePulse ?? null,
         orderCount: t.orderCount || 0,
         startedAt: t.startedAt || 0,

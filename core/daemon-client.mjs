@@ -276,8 +276,16 @@ export function readDaemonLease(dataDir) {
   } finally { if (fd !== undefined) closeSync(fd); }
 }
 
-function httpJsonRequest({ host = '127.0.0.1', port, path, method = 'GET', token = '', body, timeoutMs = 0, expected = PLUGIN_VERSION }) {
+function makeAbortError() {
+  return Object.assign(new Error('Daemon request aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
+}
+
+function httpJsonRequest({ host = '127.0.0.1', port, path, method = 'GET', token = '', body, timeoutMs = 0, expected = PLUGIN_VERSION, signal }) {
   return new Promise((resolveReq, rejectReq) => {
+    if (signal?.aborted) {
+      rejectReq(makeAbortError());
+      return;
+    }
     const bodyBuf =
       body !== undefined ? Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8') : null;
 
@@ -326,16 +334,34 @@ function httpJsonRequest({ host = '127.0.0.1', port, path, method = 'GET', token
       }
     );
 
+    req.on('error', rejectReq);
+    let timeout = null;
+    const onAbort = () => {
+      const error = makeAbortError();
+      try { req.destroy(error); } catch {}
+      rejectReq(error);
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+    }
+    req.once('close', () => {
+      if (timeout) clearTimeout(timeout);
+      signal?.removeEventListener('abort', onAbort);
+    });
+
     if (timeoutMs > 0) {
-      const timeout = setTimeout(() => {
+      timeout = setTimeout(() => {
         const error = new Error(`Daemon request timed out after ${timeoutMs}ms`);
         error.code = 'ETIMEDOUT';
-        req.destroy(error);
+        try { req.destroy(error); } catch {}
+        rejectReq(error);
       }, timeoutMs);
-      req.once('close', () => clearTimeout(timeout));
     }
 
-    req.on('error', rejectReq);
     if (bodyBuf) req.write(bodyBuf);
     req.end();
   });
@@ -616,17 +642,41 @@ function isTransientConnError(err) {
   return code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EPIPE' || code === 'UND_ERR_SOCKET' || code === 'ETIMEDOUT' || code === 'ECONNABORTED';
 }
 
+function isAbortedRequestError(err, signal) {
+  return Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR');
+}
+
+function isRetryableGetConnError(err) {
+  return isTransientConnError(err) && String(err?.code || '') !== 'ETIMEDOUT' && !isAbortedRequestError(err);
+}
+
+// Health probes may be shared. A disconnected reader must stop waiting without cancelling other readers' startup.
+async function waitForHealth(task, signal) {
+  if (!signal) return task;
+  const { promise, reject } = Promise.withResolvers();
+  const abort = () => reject(makeAbortError());
+  signal.addEventListener('abort', abort, { once: true });
+  if (signal.aborted) abort();
+  try { return await Promise.race([task, promise]); }
+  finally { signal.removeEventListener('abort', abort); }
+}
+
 async function requestWithHealth(dataDir, request, retryConnectionError, pinnedOwner) {
   for (let attempt = 0; ; attempt++) {
-    const lease = pinnedOwner || await ensureDaemon({ dataDir });
-    if (pinnedOwner && (!sameDaemon(lease, readDaemonLease(dataDir)) || !await verifyDaemonLeaseOwner(lease))) throw Error("Daemon owner changed during maintenance");
+    if (request.signal?.aborted) throw makeAbortError();
+    const lease = pinnedOwner || await waitForHealth(ensureDaemon({ dataDir }), request.signal);
+    if (request.signal?.aborted) throw makeAbortError();
+    if (pinnedOwner && (!sameDaemon(lease, readDaemonLease(dataDir)) || !await waitForHealth(verifyDaemonLeaseOwner(lease), request.signal))) throw Error("Daemon owner changed during maintenance");
+    if (request.signal?.aborted) throw makeAbortError();
     try {
       const response = await httpJsonRequest({ ...request, host: lease.host, port: lease.port, token: lease.token,
         expected: expectedVersion(lease.dataDir) });
+      if (request.signal?.aborted) throw makeAbortError();
       if ([401, 403, 503].includes(response.statusCode)) invalidateHealth(lease);
       if (response.statusCode === 503 && attempt === 0) continue;
       return response;
     } catch (err) {
+      if (isAbortedRequestError(err, request.signal)) throw err;
       if (isTransientConnError(err)) invalidateHealth(lease);
       if (attempt !== 0 || !retryConnectionError(err)) throw err;
     }
@@ -639,7 +689,7 @@ async function requestWithHealth(dataDir, request, retryConnectionError, pinnedO
  */
 export async function daemonRpc(method, params = {}, opts = {}) {
   const dataDir = opts.dataDir ? resolve(opts.dataDir) : undefined;
-  const req = { path: '/rpc', method: 'POST', body: { method, params }, timeoutMs: opts.timeoutMs ?? 0 };
+  const req = { path: '/rpc', method: 'POST', body: { method, params }, timeoutMs: opts.timeoutMs ?? 0, signal: opts.signal };
   const response = await requestWithHealth(dataDir, req, err => err?.code === 'ECONNREFUSED', opts.pinnedOwner);
 
   const payload = response.data;
@@ -663,8 +713,8 @@ export async function daemonRpc(method, params = {}, opts = {}) {
 export async function daemonGet(pathAndQuery, opts = {}) {
   const dataDir = opts.dataDir ? resolve(opts.dataDir) : undefined;
   const cleanPath = String(pathAndQuery || '/').startsWith('/') ? String(pathAndQuery) : `/${pathAndQuery}`;
-  const req = { path: cleanPath, method: 'GET', timeoutMs: opts.timeoutMs ?? 15_000 };
-  const response = await requestWithHealth(dataDir, req, isTransientConnError);
+  const req = { path: cleanPath, method: 'GET', timeoutMs: opts.timeoutMs ?? 15_000, signal: opts.signal };
+  const response = await requestWithHealth(dataDir, req, isRetryableGetConnError, opts.pinnedOwner);
 
   const payload = response.data;
   if (response.statusCode >= 400 || payload?.ok === false) {

@@ -328,6 +328,192 @@ test("深度重建受空闲与磁盘门禁约束，并回收低水位库的页�
     } finally { raw.close(); }
   }));
 
+test("tool_call 信号有界写入 events 而 turn_items 完整保留输出与输入", () => withProjectSandbox("tool-signal", async dir => {
+  const repo = project(dir, "repo");
+  const o = orchestrator(dir, repo);
+  const conv = "tool-signal-root";
+  const bigOutput = "O".repeat(180_000);
+  const bigDiff = "+".repeat(12_000);
+  const bigInput = { command: "run --payload=" + '\\"'.repeat(6000) };
+  const bigDelta = "D".repeat(4095) + "🚀" + "尾".repeat(4903);
+  let streamDeltas = "", streamFullSum = 0, streamExpectedFull = "";
+  try {
+    o.db.saveSettings({ defaultProjectEnabled: true, defaultOrchestrationMode: "complex" });
+    await o.setConversationPolicy({ conversationId: conv, workspace: repo, orchestrationMode: "complex" });
+    const sawDriver = Promise.withResolvers();
+    o.engineManager.runTurn = (options) => {
+      const emit = options.onEvent;
+      let cumulative = "";
+      for (let i = 0; i < 40; i++) {
+        const delta = `chunk-${i}:` + "x".repeat(4000);
+        cumulative += delta;
+        streamDeltas += delta;
+        streamFullSum += cumulative.length;
+        emit({ type: "tool_call", toolCallId: "stream_tc", kind: "execute", title: "npm build", status: "in_progress", outputDelta: delta, output: cumulative });
+      }
+      streamExpectedFull = cumulative;
+      emit({ type: "tool_call", toolCallId: "big_delta_tc", status: "in_progress", outputDelta: bigDelta, output: bigDelta });
+      for (const outputDelta of ["首帧", "续帧"]) emit({ type: "tool_call", toolCallId: "only_delta", outputDelta });
+      emit({ type: "tool_call", toolCallId: "final_tc", kind: "edit", status: "completed", output: bigOutput, diff: bigDiff, input: bigInput });
+      emit({ type: "tool_call", toolCallId: "exact_tc", status: "completed", output: "y".repeat(4096), diff: "z".repeat(4096), input: { path: "a.txt" } });
+      emit({ type: "tool_call", toolCallId: "small_tc", status: "completed", output: "short out", diff: "small diff", input: { command: "ls" } });
+      sawDriver.resolve();
+      return { result: Promise.resolve({ status: "completed", assistantText: "工具全部完成" }) };
+    };
+    const delegated = await o.delegateTask({
+      conversationId: conv, cwd: repo, workspace: repo, presetKey: "executor_codex", task: "触发大工具输出", mode: "async",
+    });
+    assert.ok(delegated.runId, JSON.stringify(delegated));
+    await sawDriver.promise;
+    await o.getTaskStatus({ taskId: delegated.taskId, wait: true, timeoutMs: 5000 });
+    assert.equal(o.db.getRun(delegated.runId).status, "completed");
+
+    const items = o.db.listTurnItems({ threadId: delegated.threadId, runId: delegated.runId, limit: 200 });
+    const itemByTool = rawId => items.find(it => it.id.endsWith(`_${rawId}`));
+    assert.equal(itemByTool("stream_tc").output, streamExpectedFull);
+    assert.equal(itemByTool("final_tc").output, bigOutput);
+    assert.equal(itemByTool("final_tc").diff, bigDiff);
+    assert.deepEqual(itemByTool("final_tc").rawInput, bigInput);
+    assert.equal(itemByTool("big_delta_tc").output, bigDelta);
+    assert.equal(itemByTool("only_delta").output, "首帧续帧");
+
+    const toolEvents = o.db.listEvents({ sinceSeq: 0, threadId: delegated.threadId, limit: 2000 }).filter(e => e.type === "tool_call");
+    const byTool = rawId => toolEvents.filter(e => e.toolCallId === rawId);
+    const streamEvents = byTool("stream_tc");
+    assert.equal(streamEvents.length, 40);
+    for (const e of streamEvents) {
+      assert.equal("output" in e, false, "携带 outputDelta 的信号不得重复携带累计 output");
+      assert.ok(typeof e.outputDelta === "string" && e.outputDelta.length <= 4096);
+    }
+    assert.equal(streamEvents.map(e => e.outputDelta).join(""), streamDeltas);
+    const chunks = byTool("big_delta_tc");
+    assert.ok(chunks.every(e => !("output" in e) && e.outputDelta.length <= 4096 && e.outputDelta.isWellFormed()));
+    assert.equal(chunks.map(e => e.outputDelta).join("").length, bigDelta.length);
+    assert.equal(chunks.map(e => e.outputDelta).join(""), bigDelta);
+    assert.deepEqual(chunks.map(e => e.outputOffset), [0, 4095, 8191]);
+
+    const finalEvt = byTool("final_tc")[0];
+    assert.equal(finalEvt.output.length, 4096);
+    assert.equal(finalEvt.outputTruncated, true);
+    assert.equal(finalEvt.diff.length, 4096);
+    assert.equal(finalEvt.diffTruncated, true);
+    assert.equal(finalEvt.input.inputTruncated, true);
+    assert.ok(Buffer.byteLength(JSON.stringify(finalEvt.input), "utf8") <= 4096);
+    assert.notDeepEqual(finalEvt.input, bigInput);
+
+    const exactEvt = byTool("exact_tc")[0];
+    assert.equal(exactEvt.output, "y".repeat(4096));
+    assert.equal(exactEvt.diff, "z".repeat(4096));
+    assert.equal(exactEvt.outputTruncated, undefined);
+    assert.equal(exactEvt.diffTruncated, undefined);
+    assert.deepEqual(exactEvt.input, { path: "a.txt" });
+    const smallEvt = byTool("small_tc")[0];
+    assert.equal(smallEvt.output, "short out");
+    assert.equal(smallEvt.diff, "small diff");
+    assert.deepEqual(smallEvt.input, { command: "ls" });
+
+    const totalEventBytes = toolEvents.reduce((sum, e) => sum + Buffer.byteLength(JSON.stringify(e)), 0);
+    assert.ok(streamFullSum > 2_000_000, `累计全量帧应产生二次方级体量，实际 ${streamFullSum}`);
+    assert.ok(totalEventBytes < streamFullSum / 10, `events 信号必须有界，累计 ${totalEventBytes} vs ${streamFullSum}`);
+  } finally { await o.shutdown(); }
+}));
+
+test("后台空闲增量压实守双高水位、忙碌跳过、忽略 autoVacuum=0 且不打开未接管库", () =>
+  withProjectSandbox("bg-compact", async dir => {
+    const home = workspace(dir, "home"), o = orchestrator(dir, home);
+    const idleRoot = workspace(dir, "idle-over"), belowRoot = workspace(dir, "below-wm");
+    const busyRoot = workspace(dir, "busy-queued"), legacyRoot = workspace(dir, "legacy-av0");
+    const unopenedRoot = workspace(dir, "unopened-proj");
+    try {
+      for (const [root, id] of [[idleRoot, "t-idle"], [belowRoot, "t-below"], [busyRoot, "t-busy"], [legacyRoot, "t-legacy"]]) {
+        if (root === legacyRoot) {
+          fs.mkdirSync(path.dirname(dbFile(root)), { recursive: true });
+          sql(dbFile(root), raw => raw.exec("PRAGMA auto_vacuum=NONE; CREATE TABLE legacy_marker(x)"));
+        }
+        o.db.upsertThread({ id, workspace: root, status: "completed" });
+      }
+      for (const root of [idleRoot, busyRoot, legacyRoot]) freePages(dbFile(root));
+      o.db.upsertRun({ id: "run-queued", threadId: "t-busy", status: "queued" });
+
+      // 磁盘上已有库但本进程从未打开：后台巡检绝不触碰。
+      const otherStore = openProjectStore(path.join(dir, "other-control"), unopenedRoot);
+      otherStore.upsertThread({ id: "t-other", workspace: unopenedRoot, status: "completed" });
+      otherStore.close();
+      freePages(dbFile(unopenedRoot));
+      const unopenedFile = dbFile(unopenedRoot);
+      const unopenedSizeBefore = fs.statSync(unopenedFile).size;
+      const unopenedMtimeBefore = fs.statSync(unopenedFile).mtimeMs;
+
+      assert.ok(o.db.inspectProjectDb(idleRoot, small).overWatermark);
+      assert.equal(o.db.inspectProjectDb(idleRoot, small).autoVacuum, 2);
+      assert.ok(o.db.inspectProjectDb(busyRoot, small).overWatermark, "忙碌库前置同样超双高水位，验证是空闲门禁拦截");
+      assert.equal(o.db.inspectProjectDb(legacyRoot, small).autoVacuum, 0);
+      assert.ok(o.db.inspectProjectDb(legacyRoot, small).overWatermark, "遗留库前置同样超水位，验证是 autoVacuum 门禁拦截");
+      assert.equal(o.db.listOpenedProjectRoots().some(r => fsPathKey(r) === fsPathKey(unopenedRoot)), false);
+
+      const opts = { ...small, availableDiskBytes: 1024 * MiB, cooldownMs: 0 };
+      const forRoot = (list, root) => list.find(r => fsPathKey(r.root) === fsPathKey(root));
+      assert.equal(forRoot(o.compactIdleProjects(), idleRoot).skippedReason, "below_watermark");
+      // Git 工作树也可以位于项目目录以外。合入持锁时，关联项目不能被判定为空闲。
+      const linked = workspace(dir, "external-worktree");
+      o.db.upsertThread({ id: "t-idle", workspace: idleRoot, worktreePath: linked });
+      const entered = Promise.withResolvers(), release = Promise.withResolvers();
+      const waitForPathClosed = o.engineManager.waitForPathClosed;
+      o.engineManager.waitForPathClosed = () => { entered.resolve(); return release.promise; };
+      const merging = assert.rejects(o.integrateWorktree({ threadId: "t-idle", workspace: idleRoot }), /stop fixture/);
+      try {
+        await within(entered.promise, 2000, "worktree operation lock");
+        assert.equal(forRoot(o.compactIdleProjects(opts), idleRoot).skippedReason, "active_tasks");
+      } finally {
+        release.reject(Error("stop fixture"));
+        o.engineManager.waitForPathClosed = waitForPathClosed;
+        await merging;
+      }
+      const lowDisk = forRoot(o.compactIdleProjects({ ...opts, availableDiskBytes: 1 }), idleRoot);
+      assert.equal(lowDisk.skippedReason, "low_disk_space");
+      assert.equal(lowDisk.vacuumed, false);
+      const receipts = o.compactIdleProjects(opts);
+
+      const idleRec = forRoot(receipts, idleRoot);
+      assert.equal(idleRec.attempted, true);
+      assert.equal(idleRec.vacuumed, true, JSON.stringify(idleRec));
+      assert.equal(idleRec.vacuumMode, "incremental");
+      assert.equal(idleRec.skippedReason, "");
+      assert.ok(idleRec.freelistAfter < idleRec.freelistBefore && idleRec.freedBytes > 0);
+      assert.equal(o.db.getThread("t-idle").id, "t-idle");
+      const expectedReservePages = Math.ceil(small.reserveFreeBytes / o.db.inspectProjectDb(idleRoot).pageSize);
+      assert.ok(o.db.inspectProjectDb(idleRoot).freelistCount <= expectedReservePages + 2);
+
+      assert.equal(forRoot(receipts, belowRoot).skippedReason, "below_watermark");
+      assert.equal(forRoot(receipts, belowRoot).attempted, false);
+      assert.equal(forRoot(receipts, busyRoot).skippedReason, "active_tasks");
+      assert.equal(forRoot(receipts, busyRoot).attempted, false);
+      assert.equal(forRoot(receipts, legacyRoot).skippedReason, "auto_vacuum");
+      assert.equal(forRoot(receipts, legacyRoot).attempted, false);
+      assert.equal(o.db.inspectProjectDb(legacyRoot).autoVacuum, 0, "autoVacuum=0 遗留库不得被后台重建升级");
+
+      assert.equal(forRoot(receipts, unopenedRoot), undefined);
+      assert.equal(o.db.listOpenedProjectRoots().some(r => fsPathKey(r) === fsPathKey(unopenedRoot)), false);
+      assert.equal(fs.statSync(unopenedFile).size, unopenedSizeBefore);
+      assert.equal(fs.statSync(unopenedFile).mtimeMs, unopenedMtimeBefore);
+
+      // 每项目冷却：刚压实过的项目在冷却期内跳过。
+      const cooled = o.compactIdleProjects({ ...opts, cooldownMs: 5 * 60 * 1000 });
+      assert.equal(forRoot(cooled, idleRoot).skippedReason, "cooldown");
+      assert.equal(forRoot(cooled, idleRoot).attempted, false);
+
+      // 排队解除后恢复空闲，可在冷却外安全增量回收。
+      o.db.upsertRun({ id: "run-queued", threadId: "t-busy", status: "cancelled" });
+      const afterIdle = o.compactIdleProjects(opts);
+      const busyAfter = forRoot(afterIdle, busyRoot);
+      assert.equal(busyAfter.attempted, true, JSON.stringify(busyAfter));
+      assert.equal(busyAfter.vacuumed, true);
+      assert.equal(busyAfter.vacuumMode, "incremental");
+      assert.ok(busyAfter.freelistAfter < busyAfter.freelistBefore);
+      assert.equal(o.db.inspectProjectDb(legacyRoot).autoVacuum, 0);
+    } finally { await o.shutdown(); }
+  }));
+
 const workspaceKey = root => fsPathKey(root).replaceAll("\\", "/");
 // Remove only the columns and indexes added by the migration, keeping the real table constraints.
 function seedLegacyDatabase(file, workspace) {

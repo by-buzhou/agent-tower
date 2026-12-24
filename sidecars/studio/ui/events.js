@@ -588,7 +588,7 @@ export function bindGlobalEvents() {
     if (!key) return;
     if (det.open && !state.expandedTraces.has(key) && key.endsWith(':trace')) {
       const thread = state.threadsMap.get(state.detailDrawerThreadId);
-      if (thread?.isNativeHost) {
+      if (thread) {
         const order = groupThreadWorkOrders(thread).find(o =>
           key === `${thread.id}:order_${o.key}:trace` || key === `${thread.id}:hist_${o.key}:trace`);
         if (order) void hydrateNativeDetails(thread.id, order.processItems);

@@ -19,7 +19,7 @@ import * as actions from "../../sidecars/studio/ui/actions.js";
 import * as widgets from "../../sidecars/studio/ui/widgets.js";
 import * as modals from "../../sidecars/studio/ui/modals.js";
 import { bindGlobalEvents } from "../../sidecars/studio/ui/events.js";
-import { rpcCall } from "../../sidecars/studio/ui/net.js";
+import { httpGetJson, rpcCall } from "../../sidecars/studio/ui/net.js";
 import { presetOptions, reconcileModelSelection } from "../../sidecars/studio/ui/options.js";
 
 const studioDir = path.join(repoRoot, "sidecars", "studio");
@@ -804,4 +804,162 @@ test("扩展加载合并并发请求，失败不循环拉取，手动刷新可�
   assert.ok(await C.ensureExtensionProvidersLoaded());
   assert.ok(await C.refreshExtensionProviders(false));
   assert.deepEqual(rpcLog.filter(r => r.method === "listExtensionProviders").map(r => !!r.params.refresh), [false, false, true]);
+});
+
+test("工具首帧、已水合的工具和结束预览共用同一条完整输出", () => {
+  const thread = seedThread({ items: [], hydrated: true });
+  const send = fields => stream.ingestStreamPayload({ type: "tool_call", threadId: thread.id,
+    runId: "run-1", itemId: "item_tool_run-1_tc", toolCallId: "tc", kind: "execute", ...fields });
+  const first = "首".repeat(4096);
+  send({ outputDelta: first });
+  assert.equal(thread.items[0].output.length, first.length);
+  send({ outputDelta: "末尾" });
+  send({ status: "completed", output: first, outputTruncated: true });
+  assert.equal(thread.items[0].output.slice(-2), "末尾");
+  thread.items = [N.normalizeTurnItem({ id: "item_tool_run-1_tc", type: "tool_call", output: "已有", runId: "run-1" })];
+  send({ outputDelta: "追加" });
+  assert.deepEqual(thread.items.map(i => i.output), ["已有追加"]);
+  send({ outputDelta: "追加", outputOffset: 2 });
+  assert.equal(thread.items[0].output, "已有追加", "快照已经包含的轮询增量不能重复拼接");
+});
+
+test("单帧大工具输出和补丁在展开详情时回读原件", async () => {
+  const thread = seedThread({ items: [], hydrated: true });
+  const id = "item_tool_run-1_large";
+  stream.ingestStreamPayload({ type: "tool_call", threadId: thread.id, runId: "run-1", itemId: id, toolCallId: "large",
+    status: "completed", output: "头", outputTruncated: true, diff: "+", diffTruncated: true });
+  rpcHandler = (method, params) => ({ item: { id: params.itemId, output: "头尾", diff: "+修改", rawInput: { path: "x" } } });
+  await stream.hydrateNativeDetails(thread.id, thread.items);
+  assert.equal(thread.items[0].output, "头尾");
+  assert.equal(thread.items[0].diff, "+修改");
+  assert.equal(lastRpc("readThread").itemId, id);
+});
+
+test("同轮瘦摘要保留工单提示词，换轮和清空不沿用", () => {
+  const thread = seedThread({ items: [], recentRuns: [], currentRun: { id: "run-1", prompt: "原始任务", status: "running" } });
+  const update = currentRun => stream.reconcileThreadDigest([{ id: thread.id, currentRun }]);
+  update({ id: "run-1", status: "running", timings: { totalMs: 12 } });
+  assert.equal(N.groupThreadWorkOrders(thread).at(-1).promptItem?.text, "原始任务");
+  assert.equal(thread.currentRun.timings.totalMs, 12);
+  update({ id: "run-2", status: "running" });
+  assert.equal(thread.currentRun.prompt, "");
+  update(null);
+  assert.equal(thread.currentRun, null);
+});
+
+test("httpGetJson 在 !res.ok、json 超时与竞速超时时取消响应流，成功不取消", async () => {
+  const origFetch = window.sidecar.fetch;
+  const keepAlive = nativeSetTimeout(() => {}, 5000);
+  let cancels = 0, lateCancels = 0, successCancels = 0;
+  try {
+    window.sidecar.fetch = async () => ({
+      ok: false, status: 503, body: { cancel: () => { cancels++; } }, json: async () => ({}),
+    });
+    await assert.rejects(httpGetJson("api/events", {}, { timeoutMs: 1000 }), err => err?.status === 503);
+    assert.equal(cancels, 1, "!res.ok 必须取消响应体");
+
+    window.sidecar.fetch = async () => ({
+      ok: true, status: 200, body: { cancel: () => { cancels++; return Promise.resolve(); } }, json: () => new Promise(() => {}),
+    });
+    await assert.rejects(httpGetJson("api/events", {}, { timeoutMs: 30 }), err => err?.code === "REQUEST_TIMEOUT");
+    assert.equal(cancels, 2, "res.json() 超时必须取消响应体");
+
+    window.sidecar.fetch = async () => ({
+      ok: true, body: { cancel: () => new Promise(() => {}) }, json: () => new Promise(() => {}),
+    });
+    await assert.rejects(Promise.race([
+      httpGetJson("api/events", {}, { timeoutMs: 20 }),
+      new Promise(resolve => setTimeout(resolve, 300)),
+    ]), err => err?.code === "REQUEST_TIMEOUT", "挂起的 cancel 不得阻塞硬超时");
+
+    window.sidecar.fetch = () => new Promise(resolve => {
+      nativeSetTimeout(() => resolve({
+        ok: true, status: 200, body: { cancel: () => { lateCancels++; return Promise.resolve(); } }, json: async () => ({}),
+      }), 60);
+    });
+    await assert.rejects(httpGetJson("api/events", {}, { timeoutMs: 20 }), err => err?.code === "REQUEST_TIMEOUT");
+    await new Promise(r => nativeSetTimeout(r, 100));
+    assert.equal(lateCancels, 1, "竞速超时后才到达的响应也必须取消响应体");
+    window.sidecar.fetch = (_, { signal }) => new Promise(resolve => {
+      signal.addEventListener("abort", () => resolve({
+        ok: true, body: { cancel: () => { lateCancels++; } }, json: async () => ({}),
+      }), { once: true });
+    });
+    await assert.rejects(httpGetJson("api/events", {}, { timeoutMs: 20 }), err => err?.code === "REQUEST_TIMEOUT");
+    assert.equal(lateCancels, 2, "abort 同步唤醒的迟到响应仍须取消");
+
+    window.sidecar.fetch = async () => ({
+      ok: true, status: 200, body: { cancel: () => { successCancels++; } }, json: async () => ({ ok: true }),
+    });
+    assert.deepEqual(await httpGetJson("api/events", {}, { timeoutMs: 1000 }), { ok: true });
+    assert.equal(successCancels, 0, "正常读完的响应不得取消");
+  } finally {
+    clearTimeout(keepAlive);
+    window.sidecar.fetch = origFetch;
+  }
+});
+
+test("轮询连续失败按 2000→4000→6000 有界退避，成功清零并恢复 250/1200 节奏", async t => {
+  const timers = new Map();
+  let seq = 0;
+  t.mock.method(globalThis, "setTimeout", (fn, ms) => { const id = ++seq; timers.set(id, { fn, ms }); return id; });
+  t.mock.method(globalThis, "clearTimeout", (id) => { timers.delete(id); });
+  let failMode = true, hasActive = false;
+  getHandler = async (url) => {
+    if (String(url).startsWith("api/bootstrap")) {
+      return { threads: [], activeRuns: [], pendingRequests: [], worktrees: [], boardMessages: [], rootConversationId: ROOT, workspace: state.workspace };
+    }
+    if (failMode) throw new Error("simulated poll failure");
+    return {
+      events: [], latestSeq: state.latestSeq, nextSeq: state.latestSeq, hasActiveRuns: hasActive,
+      rootConversationId: ROOT, boardUnchanged: true, boardSig: state.boardSig || "sig", workspace: state.workspace,
+    };
+  };
+  const stepPoll = async () => {
+    await flush();
+    const entries = [...timers.entries()];
+    assert.equal(entries.length, 1, `应只剩一个轮询定时器，实际 ${entries.map(([, v]) => v.ms).join(",")}`);
+    const [id, entry] = entries[0];
+    timers.delete(id);
+    await entry.fn();
+    await flush();
+    await flush();
+    const next = [...timers.values()];
+    assert.equal(next.length, 1, `步进后应只剩一个轮询定时器，实际 ${next.map(v => v.ms).join(",")}`);
+    return next[0].ms;
+  };
+  try {
+    state.latestAssetHash = "";
+    state.loadedAssetHash = "";
+    assert.equal(state.activeConversationId, ROOT);
+    assert.equal(state.sse, null);
+    stream.connectRealtimeStream();
+    assert.equal([...timers.values()][0].ms, 250, "内嵌首轮轮询 250ms");
+    assert.equal(await stepPoll(), 2000);
+    assert.equal(await stepPoll(), 4000);
+    assert.equal(await stepPoll(), 6000);
+    assert.equal(await stepPoll(), 6000, "连续失败退避封顶 6000ms");
+
+    failMode = false;
+    hasActive = false;
+    assert.equal(await stepPoll(), 1200, "成功后清零并立即恢复空闲 1200ms 节奏");
+    assert.equal(state.connMode, "poll");
+
+    failMode = true;
+    assert.equal(await stepPoll(), 2000, "成功清零后再次失败从 2000ms 重新退避");
+
+    failMode = false;
+    hasActive = true;
+    assert.equal(await stepPoll(), 250, "成功且活跃时恢复 250ms 节奏");
+    getHandler = async () => { state.conversationEpoch++; throw new Error("旧会话迟到的失败"); };
+    assert.equal(await stepPoll(), 250);
+    assert.equal(state.connMode, "poll");
+  } finally {
+    timers.clear();
+    t.mock.restoreAll();
+    state.pollTimer = null;
+    state.pollInFlight = false;
+    state.sse = null;
+    state.connMode = "poll";
+  }
 });

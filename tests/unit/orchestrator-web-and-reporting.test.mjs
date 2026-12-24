@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
+import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
@@ -12,10 +14,12 @@ import {
   readNativeSwarmSnapshot, resolveConversationRoot, resolveTranscriptPath,
 } from "../../core/engines/agy-native.mjs";
 import { createOrchestrator } from "../../core/orchestrator.mjs";
+import { PLUGIN_VERSION, STUDIO_PROTOCOL_REVISION, daemonGet } from "../../core/daemon-client.mjs";
 import { assemblePlanPrompt, assembleSpecPrompt, readProjectSpecs } from "../../core/spec-context.mjs";
 import { ensureStorageIgnoreRules } from "../../core/storage-paths.mjs";
 import { git, offlineCatalog, project as initProject } from "../helpers/fixtures.mjs";
 import { runsRoot, withProjectSandbox } from "../helpers/sandbox.mjs";
+import { within } from "../helpers/process.mjs";
 
 const cases = [];
 const domainTest = (name, fn) => cases.push({ name, fn, sequential: /^(小规模看板|Studio 启动|plans )/.test(name) });
@@ -366,6 +370,211 @@ domainTest("relay 规范预算保留强命中并仅在 targetPaths 命中时附 
   assert.ok(Buffer.byteLength(pointers[0]) + 1 <= 120);
   const readOnly = assembleSpecPrompt({ ...options, selection: { readPaths: ["src/core/engine.mjs"] } }).full;
   assert.doesNotMatch(readOnly.prompt, /\[EVOLUTION MATCHES\]/);
+}));
+
+domainTest("getEvents 的 threadDigest.currentRun 瘦身省略大字段且完整快照保留 prompt", () => withProjectSandbox("digest-slim-run", async dir => {
+  const cwd = project(dir, "repo");
+  const o = openTower(dir, cwd);
+  const bigPrompt = "需求正文".repeat(8000);
+  try {
+    await o.setConversationPolicy({ conversationId: "root", workspace: cwd, orchestrationMode: "relay" });
+    o.db.upsertThread({ id: "thr-slim", workspace: cwd, rootConversationId: "root", provider: "codex", status: "running", activeRunId: "run-slim" });
+    o.db.upsertRun({
+      id: "run-slim", threadId: "thr-slim", status: "running", provider: "codex", prompt: bigPrompt,
+      meta: { title: "瘦身标题", taskId: "task-slim", inputIntent: "delegate", timings: { totalMs: 4321 }, usageReported: true, bigBlob: "m".repeat(20_000) },
+    });
+    o.db.upsertThread({ id: "thr-norun", workspace: cwd, rootConversationId: "root", provider: "codex", status: "completed" });
+
+    const boot = await o.getBootstrap({ conversationId: "root", workspace: cwd });
+    assert.equal(boot.threads.find(t => t.id === "thr-slim").currentRun.prompt, bigPrompt);
+    const full = await o.readThread({ threadId: "thr-slim" });
+    assert.equal(full.thread.currentRun.prompt, bigPrompt);
+
+    const origRollups = o.db.summarizeThreadRunRollups;
+    o.db.summarizeThreadRunRollups = (threads) => {
+      const map = origRollups(threads);
+      for (const r of map.values()) {
+        if (r?.currentRun) Object.assign(r.currentRun, {
+          assistantText: "A".repeat(30_000), reasoningText: "R".repeat(30_000), meta: { blob: "B".repeat(30_000) },
+        });
+      }
+      return map;
+    };
+    try {
+      const ev = await o.getEvents({ conversationId: "root", workspace: cwd, sinceSeq: 0 });
+      const digest = ev.threadDigest.find(d => d.id === "thr-slim");
+      assert.ok(digest?.currentRun);
+      for (const key of ["prompt", "assistantText", "reasoningText", "meta"]) assert.equal(key in digest.currentRun, false, key);
+      assert.deepEqual(Object.keys(digest.currentRun).sort(), [
+        "id", "status", "title", "taskId", "inputIntent", "usage", "usageReported",
+        "timings", "preparationStage", "checkpoint", "startedAt", "completedAt", "createdAt",
+        "updatedAt", "durationMs", "provider", "model", "effort", "error", "stopReason",
+      ].sort());
+      assert.equal(digest.currentRun.id, "run-slim");
+      assert.equal(digest.currentRun.status, "running");
+      assert.equal(digest.currentRun.title, "瘦身标题");
+      assert.equal(digest.currentRun.taskId, "task-slim");
+      assert.equal(digest.currentRun.timings.totalMs, 4321);
+      assert.equal(digest.currentRun.provider, "codex");
+      assert.ok(digest.currentRun.usage && typeof digest.currentRun.usage === "object");
+      assert.equal(ev.threadDigest.find(d => d.id === "thr-norun").currentRun, null);
+    } finally { o.db.summarizeThreadRunRollups = origRollups; }
+  } finally { await o.shutdown(); }
+}));
+
+domainTest("Sidecar 六个延迟 end 的请求各自传递断连，互不取消", async () => {
+  // SDK 只传 data 给 handler。先等服务端收到 headers 再写尾包，确保 end 跨越 HTTP 解析回调。
+  const fixture = "data:text/javascript," + encodeURIComponent(`
+    import http from "node:http";
+    export const routes = new Map(), signals = [], started = Promise.withResolvers();
+    export const server = http.createServer((req, res) => {
+      req.on("end", async () => {
+        try { await routes.get(req.url)({}); res.end("ok"); } catch { res.end("closed"); }
+      });
+      req.resume();
+    });
+    export class SidecarApp {
+      config = {};
+      page() {}
+      api(path, handler) { routes.set(path, handler); }
+      run() { return server; }
+    }
+    export class Response {}
+    export const CLIENT_STARTED_AT = Date.now(), PLUGIN_VERSION = "test";
+    export const createSidecarRequestMonitor = () => ({ observe() {} }), resolveHostAppDataDir = () => "";
+    export const ensureDaemon = async () => {}, daemonRpc = async () => {}, openDaemonStream = async () => {}, peekDaemonHealth = async () => {};
+    export async function daemonGet(path, { signal }) {
+      signals.push(signal);
+      if (signals.length === 6) started.resolve();
+      if (signal) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      return {};
+    }`);
+  const { server, signals, started } = await import(fixture);
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "sidecar_sdk" || specifier === "../../core/daemon-client.mjs") return { url: fixture, shortCircuit: true };
+      return next(specifier, context);
+    },
+  });
+  try { await import("../../sidecars/studio/main.mjs"); } finally { hook.deregister(); }
+  const clients = [];
+  try {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    for (let i = 0; i < 6; i++) {
+      const headers = Promise.withResolvers();
+      server.once("request", headers.resolve);
+      const client = http.request({ host: "127.0.0.1", port: server.address().port, agent: false,
+        path: i % 2 ? "/api/bootstrap" : "/api/events", headers: { "Content-Length": 1 } });
+      clients.push(client);
+      client.on("error", () => {});
+      client.flushHeaders();
+      await within(headers.promise, 2000, "request headers");
+      client.end("x");
+    }
+    await within(started.promise, 2000, "six daemon reads");
+    assert.equal(new Set(signals).size, 6);
+    const aborted = signals.map(signal => new Promise(resolve => signal.addEventListener("abort", resolve, { once: true })));
+    clients[0].destroy();
+    await within(Promise.race(aborted), 2000, "first disconnect");
+    assert.equal(signals.filter(s => s.aborted).length, 1);
+    for (const client of clients) client.destroy();
+    await within(Promise.all(aborted), 2000, "all disconnects");
+  } finally {
+    for (const client of clients) client.destroy();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+domainTest("daemonGet 透传 signal 立即取消不重试，ETIMEDOUT 不重试而断连重试一次", () => withProjectSandbox("daemon-get-cancel", async dir => {
+  const dataDir = path.join(dir, "control");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const startedAt = 1_700_000_000_000;
+  const hits = { abort: 0, timeout: 0, flaky: 0 };
+  const probing = Promise.withResolvers();
+  const healthy = Promise.withResolvers();
+  let notifyAbortHit, notifyServerClosed;
+  const abortHit = new Promise(r => { notifyAbortHit = r; });
+  const serverClosed = new Promise(r => { notifyServerClosed = r; });
+  const server = http.createServer((req, res) => {
+    const pathname = String(req.url || "").split("?", 1)[0];
+    if (pathname === "/healthz") {
+      probing.resolve();
+      healthy.promise.then(() => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, version: PLUGIN_VERSION, pid: process.pid, startedAt, studioProtocolRevision: STUDIO_PROTOCOL_REVISION }));
+      });
+      return;
+    }
+    if (pathname === "/slow-abort") {
+      hits.abort++;
+      res.once("close", () => notifyServerClosed());
+      notifyAbortHit();
+      return;
+    }
+    if (pathname === "/slow-timeout") {
+      hits.timeout++;
+      return;
+    }
+    if (pathname === "/flaky") {
+      hits.flaky++;
+      if (hits.flaky === 1) { req.socket.destroy(); return; }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: { pong: true } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end("{}");
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  fs.writeFileSync(path.join(dataDir, "daemon-lease.json"), JSON.stringify({
+    host: "127.0.0.1", port: server.address().port, pid: process.pid, startedAt, token: "fixture-token",
+  }));
+  try {
+    const cold = new AbortController();
+    const cancelled = assert.rejects(daemonGet("/slow-abort", { dataDir, signal: cold.signal }), { name: "AbortError" });
+    await within(probing.promise, 3000, "health probe");
+    cold.abort();
+    try { await within(cancelled, 500, "abort during shared health probe"); }
+    finally { healthy.resolve(); await cancelled; }
+    assert.equal(hits.abort, 0);
+    const ac = new AbortController();
+    const aborted = assert.rejects(
+      daemonGet("/slow-abort", { dataDir, timeoutMs: 10_000, signal: ac.signal }),
+      err => err?.name === "AbortError" || err?.code === "ABORT_ERR",
+    );
+    await within(abortHit, 3000, "daemon abort request");
+    const abortStart = Date.now();
+    ac.abort();
+    await aborted;
+    assert.ok(Date.now() - abortStart < 2000, "signal 中止必须立即拒绝");
+    await Promise.race([
+      serverClosed,
+      new Promise((_, reject) => {
+        const timer = setTimeout(() => reject(new Error("中止后服务端 socket 未及时关闭")), 2000);
+        timer.unref?.();
+      }),
+    ]);
+    assert.equal(hits.abort, 1, "中止后不得重试");
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(daemonGet("/slow-abort", { dataDir, timeoutMs: 2000, signal: preAborted.signal }),
+      err => err?.name === "AbortError" || err?.code === "ABORT_ERR");
+    assert.equal(hits.abort, 1, "预先中止的 signal 不应发出请求");
+
+    const timeoutStart = Date.now();
+    await assert.rejects(daemonGet("/slow-timeout", { dataDir, timeoutMs: 120 }), err => err?.code === "ETIMEDOUT");
+    assert.equal(hits.timeout, 1, "ETIMEDOUT 不得二次重试叠成双倍超时");
+    assert.ok(Date.now() - timeoutStart < 2500);
+
+    const flaky = await daemonGet("/flaky", { dataDir, timeoutMs: 2000 });
+    assert.deepEqual(flaky, { pong: true });
+    assert.equal(hits.flaky, 2, "ECONNRESET 断连仍应重试一次并成功");
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
+  }
 }));
 
 test("Web 与汇报领域契约", async t => {

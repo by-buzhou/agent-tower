@@ -73,15 +73,28 @@ export async function httpGetJson(relPath, query = {}, opts = {}) {
   const timeoutMs = requested > 0 ? requested : cleanPath === 'api/bootstrap' ? BOOTSTRAP_TIMEOUT_MS : GET_TIMEOUT_MS;
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   let timer;
+  let expired = false;
   // 宿主 sidecar.fetch 未必透传 signal：用竞速 Promise 兜底保证硬截止，同时尽力 abort 底层请求
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      try { controller?.abort(); } catch {}
+      expired = true;
       reject(timeoutError(`GET ${cleanPath}`, timeoutMs));
+      try { controller?.abort(); } catch {}
     }, timeoutMs);
   });
+  let res;
+  const cancelBody = (target) => {
+    try {
+      return Promise.resolve(target?.body?.cancel?.()).catch(() => {});
+    } catch {
+      return Promise.resolve();
+    }
+  };
   try {
-    const res = await Promise.race([apiFetch(url, { method: 'GET', ...(controller ? { signal: controller.signal } : {}) }), deadline]);
+    const fetchTask = Promise.resolve(apiFetch(url, { method: 'GET', ...(controller ? { signal: controller.signal } : {}) }));
+    // 若 fetch 在硬超时后才返回响应，主动取消晚到的响应流，避免半读 socket 悬挂。
+    void fetchTask.then((lateRes) => { if (expired) return cancelBody(lateRes); }, () => {});
+    res = await Promise.race([fetchTask, deadline]);
     if (!res.ok) {
       const err = new Error(`GET ${cleanPath} 失败 (${res.status})`);
       err.status = res.status;
@@ -93,6 +106,8 @@ export async function httpGetJson(relPath, query = {}, opts = {}) {
     }
     return body;
   } catch (err) {
+    // 宿主桥接的 cancel 也可能一直不返回，不能让清理阻塞轮询的 finally。
+    void cancelBody(res);
     if (err?.name === 'AbortError' || err?.name === 'TimeoutError') throw timeoutError(`GET ${cleanPath}`, timeoutMs);
     throw err;
   } finally {

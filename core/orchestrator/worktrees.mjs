@@ -609,6 +609,8 @@ export function createWorktreesModule(ctx) {
   // Only these five runtime areas are measured or cleaned; spec/, spec-archive/, councils/ and plans/ are permanent documents.
   const CACHE_AREAS = [["tmp", "tmp"], ["testRuns", "test-runs"], ["logs", "logs"], ["conversations", "conversations"], ["worktrees", "worktrees"]];
   const cacheCleanLocks = new Set();
+  const idleCompactLocks = new Set();
+  const lastIdleCompactAt = new Map();
   const LOG_RECLAIM_TRUNCATE = ["daemon.log", "tower.log"];
   const LOG_RECLAIM_DELETE = ["daemon.log.1", "tower.log.1"];
   const LOG_PRESERVE = new Set(["publish-stage.json", "publish-receipt.json"]);
@@ -959,13 +961,93 @@ export function createWorktreesModule(ctx) {
 
   function projectWorktreeOperation(projectRoot, liveWorktrees = []) {
     const managed = path.join(projectRoot, ".agent-tower", "worktrees");
+    // 后台压实不跑 git worktree list，外置工作树须从当前项目库核对绑定。
     return [...ctx.worktreeOperations.keys()].some(root => containsOrEqual(managed, root) ||
-      liveWorktrees.some(w => sameKey(w.path, root)));
+      liveWorktrees.some(w => sameKey(w.path, root)) ||
+      ctx.db.listProjectThreads(projectRoot, { boundPath: root, boundWorktreeId: cacheWorktreeId(root),
+        includeArchived: true, includeQueue: false, limit: 1 }).length > 0);
   }
 
   function isProjectIdle(projectRoot, liveWorktrees) {
     return !projectWorktreeOperation(projectRoot, liveWorktrees) &&
       !ctx.db.isProjectStoreBusy(projectRoot, { lockedThreadIds: lockedThreadIds() });
+  }
+
+  function backgroundCompactThresholds(options = {}) {
+    const out = {};
+    for (const key of ["minFreeBytes", "minFreeRatio", "reserveFreeBytes", "availableDiskBytes"]) {
+      const value = Number(options[key]);
+      if (options[key] !== undefined && Number.isFinite(value) && value >= 0) out[key] = value;
+    }
+    return out;
+  }
+
+  // Background-only non-rebuilding compaction: already-open stores, per-project lock, idle + autoVacuum=2 + dual watermark.
+  function compactIdleProjects(options = {}) {
+    const rawCooldown = Number(options.cooldownMs);
+    const cooldownMs = Number.isFinite(rawCooldown) && rawCooldown >= 0 ? rawCooldown : 5 * 60 * 1000;
+    const now = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
+    const thresholds = backgroundCompactThresholds(options);
+    const receipts = [];
+    for (const root of ctx.db.listOpenedProjectRoots()) {
+      const key = projectPathKey(root);
+      const base = { root, attempted: false, skippedReason: "", vacuumed: false, vacuumMode: "", freedBytes: 0, physicalFreedBytes: 0 };
+      if (ctx.flags.shuttingDown || ctx.flags.dbClosed) {
+        receipts.push({ ...base, skippedReason: "shutting_down" });
+        continue;
+      }
+      if (idleCompactLocks.has(key) || cacheCleanLocks.has(key)) {
+        receipts.push({ ...base, skippedReason: "clean_lock" });
+        continue;
+      }
+      if (cooldownMs > 0 && now - (lastIdleCompactAt.get(key) || 0) < cooldownMs) {
+        receipts.push({ ...base, skippedReason: "cooldown" });
+        continue;
+      }
+      if (!isProjectIdle(root, [])) {
+        receipts.push({ ...base, skippedReason: "active_tasks" });
+        continue;
+      }
+      const inspectGate = () => {
+        const storage = ctx.db.inspectProjectDb(root, thresholds);
+        if (!storage || storage.autoVacuum !== 2) return { skip: "auto_vacuum" };
+        if (storage.overWatermark !== true) return { skip: "below_watermark" };
+        return { storage };
+      };
+      const initialGate = inspectGate();
+      if (initialGate.skip) {
+        receipts.push({ ...base, skippedReason: initialGate.skip });
+        continue;
+      }
+      idleCompactLocks.add(key);
+      try {
+        if (!isProjectIdle(root, []) || cacheCleanLocks.has(key)) {
+          receipts.push({ ...base, skippedReason: "active_tasks" });
+          continue;
+        }
+        const lockedGate = inspectGate();
+        if (lockedGate.skip) {
+          receipts.push({ ...base, skippedReason: lockedGate.skip });
+          continue;
+        }
+        lastIdleCompactAt.set(key, now);
+        const result = ctx.db.compactProjectDb(root, { ...thresholds, allowPhysicalVacuum: true, isIdle: true });
+        receipts.push({
+          ...base,
+          attempted: true,
+          skippedReason: result.vacuumSkippedReason || "",
+          vacuumed: Boolean(result.vacuumed),
+          vacuumMode: result.vacuumMode || "",
+          freedBytes: result.freedBytes || 0,
+          physicalFreedBytes: result.physicalFreedBytes || 0,
+          freelistBefore: lockedGate.storage.freelistCount,
+          freelistAfter: result.after?.freelistCount ?? lockedGate.storage.freelistCount,
+        });
+      } finally {
+        idleCompactLocks.delete(key);
+      }
+    }
+    return receipts;
   }
 
   const mirrorAppDataDir = () => resolveDefaultAppDataDir(ctx.hostContext.appDataDir, ctx.hostSync.buildHostEnvForDriver());
@@ -1353,6 +1435,7 @@ export function createWorktreesModule(ctx) {
     getRuntimeCacheStatus,
     getWorktreeDiff,
     integrateWorktree,
+    compactIdleProjects,
     hasUnintegratedWorktree,
     listWorktrees,
     resolveWorktreeTargetPath,
