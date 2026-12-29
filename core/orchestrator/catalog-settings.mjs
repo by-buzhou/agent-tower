@@ -41,6 +41,7 @@ export function createCatalogSettingsModule(ctx) {
       defaultSpecEnabled: rawSettings.defaultSpecEnabled === true,
       defaultExternalSessionVisible: rawSettings.defaultExternalSessionVisible === true,
       autoCheckUpdates: rawSettings.autoCheckUpdates !== false,
+      backgroundExternalWait: rawSettings.backgroundExternalWait === true,
       presetRevision: rawSettings.presetRevision || 0,
       memberPool: rawSettings.memberPool || {},
       modeProfiles: rawSettings.modeProfiles || {},

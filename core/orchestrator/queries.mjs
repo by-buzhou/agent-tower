@@ -1056,7 +1056,7 @@ export function createQueriesModule(ctx) {
       modeProfiles,
       presetRevision,
       projectConfig,
-      settings: { defaultProjectEnabled: settings.defaultProjectEnabled, defaultExternalSessionVisible: settings.defaultExternalSessionVisible, autoCheckUpdates: settings.autoCheckUpdates },
+      settings: { defaultProjectEnabled: settings.defaultProjectEnabled, defaultExternalSessionVisible: settings.defaultExternalSessionVisible, autoCheckUpdates: settings.autoCheckUpdates, backgroundExternalWait: settings.backgroundExternalWait === true },
       healthIncidents: unresolvedConversation ? [] : (await ctx.health.listHealthIncidents(scope)).incidents,
       events,
       latestSeq,

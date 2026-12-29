@@ -212,6 +212,7 @@ specTest("原生宿主未 isSettled 阻断，收尾后触发且不串轮次", ()
   const calls = driver(o, options => completed(options.prompt.includes("[ROLE: SPEC CURATOR]") ? none : "done"));
   try {
     await o.setConversationPolicy({ ...params, orchestrationMode: "complex" });
+    o.db.saveSettings({ scope: "project", workspace: root, modeProfiles: { complex: { curator: { preferredKey: null } } } });
     await o.specCuration({ ...params, action: "setAuto", autoTrigger: true });
     await o.getBootstrap(params);
     await o.delegateTask({ ...params, presetKey: "executor_codex", task: "inspect", mode: "wait" });
@@ -222,6 +223,7 @@ specTest("原生宿主未 isSettled 阻断，收尾后触发且不串轮次", ()
     await within(auto, 3000, "settled host auto-curation");
     assert.equal(calls.length, 2);
     assert.match(calls[1].prompt, /SPEC CURATOR/);
+    assert.equal(o.db.getSettings(root).modeProfiles.complex.curator.preferredKey, null);
     await o.getConversationPolicy({ ...params, syncHostPlaybook: true });
     await o.delegateTask({ ...params, presetKey: "executor_codex", task: "second turn", mode: "wait" });
     await o.getBootstrap(params);

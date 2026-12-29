@@ -20,6 +20,7 @@ import {
   normalizePermissionMode,
   normalizeInteractionMode,
   shouldHideExternalSession,
+  buildExternalWaitHint,
 } from "./helpers.mjs";
 
 const HANDOFF_DIGEST_BYTES = 2048;
@@ -124,6 +125,14 @@ export function createTurnsModule(ctx) {
   }
 
   async function resolveContinuationTarget(thread, params) {
+    const target = await resolveContinuationRoute(thread, params);
+    if (!params.reviewSpec?.readOnly) return target;
+    // 只读终审重试可换模型，但不能继承预设的写权限或在出队时重新绑定它。
+    assertReadOnlySupport(target.provider, "read-only");
+    return { ...target, permissionMode: "read-only", interactionMode: "default", nextPresetKey: "" };
+  }
+
+  async function resolveContinuationRoute(thread, params) {
     const root = ctx.scopePolicy.threadPolicyRoot(thread);
     const policy = ctx.scopePolicy.readConversationPolicy(root);
     const orchestrationMode = policy.orchestrationMode;
@@ -224,7 +233,7 @@ export function createTurnsModule(ctx) {
 
     const resolved = await resolveContinuationTarget(thread, {
       presetKey, provider, model, target, modelSelection, effort, permissionMode, interactionMode,
-      executionIntent, allowDisabledPreset,
+      executionIntent, allowDisabledPreset, reviewSpec,
     });
     const { provider: nextProvider, model: nextModel, effort: nextEffort, permissionMode: nextPerm, role: nextRole,
       interactionMode: nextInter, nextPresetKey, routing } = liveModes
@@ -359,6 +368,7 @@ export function createTurnsModule(ctx) {
     const followThreadPreset = Boolean(
       thread.presetKey &&
       !thread.isNativeHost &&
+      !params.reviewSpec?.readOnly &&
       !hasExplicitRoute(params) &&
       params.effort == null &&
       params.permissionMode == null &&
@@ -452,9 +462,11 @@ export function createTurnsModule(ctx) {
     }
     const selection = await resolveContinuationTarget(thread, params);
     if (!thread.isNativeHost) {
-      const nativeHandoff = ctx.dispatch.createNativeHostHandoff({ params, resolved: selection,
-        rootConversationId: ctx.scopePolicy.threadPolicyRoot(thread), role: thread.role, brief: text,
-        cwd: thread.worktreePath || thread.cwd, repoRoot: thread.meta?.projectRoot || thread.workspace });
+      const handoffOptions = { params, resolved: selection, rootConversationId: ctx.scopePolicy.threadPolicyRoot(thread),
+        cwd: thread.worktreePath || thread.cwd, repoRoot: thread.meta?.projectRoot || thread.workspace };
+      const nativeHandoff = params.reviewSpec
+        ? ctx.review.createNativeReviewHandoff(handoffOptions, params.reviewSpec)
+        : ctx.dispatch.createNativeHostHandoff({ ...handoffOptions, role: thread.role, brief: text });
       if (nativeHandoff) return nativeHandoff;
     }
     thread = ctx.db.getThread(thread.id, { includeQueue: true });
@@ -613,6 +625,9 @@ export function createTurnsModule(ctx) {
       };
     }
 
+    const followThread = launched.thread || thread;
+    // task_status on the original task may intentionally return its first successful report.
+    const followTaskId = thread.id;
     return {
       action: "started",
       threadId: thread.id,
@@ -620,6 +635,12 @@ export function createTurnsModule(ctx) {
       status: "running",
       thread: launched.thread,
       activeMode: launched.activeMode || ctx.scopePolicy.getActiveModeSummary(ctx.scopePolicy.threadPolicyRoot(thread)),
+      ...(!followThread.isNativeHost && !followThread.meta?.isNativeHost
+        ? buildExternalWaitHint([followTaskId], {
+          enabled: ctx.db.getSettings(followThread.workspace || followThread.cwd).backgroundExternalWait === true,
+          dataDir: ctx.dataDir,
+        })
+        : {}),
     };
   }
 

@@ -2,11 +2,14 @@
  * AgentTower Studio — 看板视图与时间线详情 (`ui/board-view.js`)
 
  */
-import { escapeHtml, formatDurationMs, formatTimeShort, renderMarkdownSafe, stripAnsi } from './format.js';
-import { STATUS_LABELS, currentOrchestrationMode, getHostConversationId, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isStatusActive, isStatusPendingIntervention, modeRosterSummary, normalizeStatus, orchestrationModeMeta, shouldShowPassthroughGuide, state } from './state.js';
-import { scrollMainToBottom, updateJumpLatestButtonVisibility } from './render.js';
-import { agentPastelColor, groupThreadWorkOrders, normalizeInjectedSpecs, shortMemberName } from './normalize.js';
-import { formatModelDisplay, renderSpecBadgeHtml, renderThreadHealthBadgeHtml, renderThreadModeBadgesHtml, resolveInjectedSpecs, setTimelineHtml } from './widgets.js';
+import { escapeHtml, formatCompactNumber, formatDurationMs, formatTimeShort, renderMarkdownSafe, stripAnsi } from './format.js';
+import { STATUS_LABELS, actionableSpecProposal, currentSpecCuration, getEffectiveCwd, getHostConversationId, getScopedRequests, getScopedThreads, getScopedWorktreeHistory, getScopedWorktrees, isConversationCollaborationEmpty, isProjectSpecEnabled, isStatusActive, isStatusPendingIntervention, normalizeStatus, shouldShowPassthroughGuide, state } from './state.js';
+import { scheduleRender, scrollMainToBottom, updateJumpLatestButtonVisibility } from './render.js';
+import { agentPastelColor, groupThreadWorkOrders, normalizeInjectedSpecs, shortMemberName, threadCancelCapability } from './normalize.js';
+import { engClass, formatModelDisplay, formatProviderBadge, formatThreadElapsed, renderCheckpointCardHtml, renderLivePulseStripHtml, renderRunTimingsBarHtml, renderRuntimeRequestCard, renderSpecBadgeHtml, renderThreadHealthBadgeHtml, renderThreadModeBadgesHtml, resolveInjectedSpecs, setTimelineHtml } from './widgets.js';
+import { refreshLiveElapsedLabels } from './members-view.js';
+import { classifyLiveWorktrees, renderWorktreeDetailPageHtml, renderWorktreeFilesAndDiffsHtml, worktreeOwnerLabel, worktreeStats } from './worktree-view.js';
+import { acceptOpenIncidents } from './stream.js';
 
 /* ---------- Tab 1: 看板 (Board) ---------- */
 // v0.2.10.2 单帖 HTML 记忆缓存（LRU 512）：完结帖按稳定键复用，Tab 往返 / 轮询重绘零重复 renderMarkdownSafe
@@ -60,10 +63,14 @@ function renderBoardPostHtmlCached(p, latest) {
   return { html, key };
 }
 
+function protocolMemberName(t) {
+  return String(t?.memberName || t?.meta?.memberName || '').trim().toLowerCase();
+}
+
 function getScopedBoardMessages(threads) {
   if (!Array.isArray(state.boardMessages) || state.boardMessages.length === 0) return [];
   const scopedIds = new Set(threads.map((t) => t.id));
-  const scopedNames = new Set(threads.map((t) => shortMemberName(t).toLowerCase()));
+  const scopedNames = new Set(threads.map(protocolMemberName).filter(Boolean));
   const activeRoot = state.rootConversationId || state.activeConversationId || getHostConversationId();
 
   return state.boardMessages.filter((m) => {
@@ -90,7 +97,8 @@ export function buildBoardPosts(threads) {
   const byId = new Map(threads.map((t) => [t.id, t]));
   const byNameLower = new Map();
   for (const t of threads) {
-    byNameLower.set(shortMemberName(t).toLowerCase(), t);
+    const rawName = protocolMemberName(t);
+    if (rawName) byNameLower.set(rawName, t);
   }
 
   const scopedMsgs = getScopedBoardMessages(threads);
@@ -139,6 +147,16 @@ export function buildBoardPosts(threads) {
     const authorLower = String(m.agent || '').toLowerCase();
     const isDispatch = m.source === 'orchestrator-dispatch' ||
       (m.source === 'native-swarm' && ['coordinator', 'commander', 'user', '你'].includes(authorLower) && targets.length > 0);
+    const authorThread = protocolMemberName(matchedThread) === authorLower ? matchedThread : byNameLower.get(authorLower);
+    const authorDisplay = ['coordinator', 'commander'].includes(authorLower)
+      ? '主会话'
+      : (authorThread ? shortMemberName(authorThread) : m.agent);
+    const targetDisplay = targets.map((x) => {
+      const targetKey = String(x || '').toLowerCase();
+      if (['coordinator', 'commander'].includes(targetKey)) return '@主会话';
+      const targetThread = protocolMemberName(matchedThread) === targetKey ? matchedThread : byNameLower.get(targetKey);
+      return `@${targetThread ? shortMemberName(targetThread) : x}`;
+    }).join(' ');
 
     posts.push({
       postId: `bm_${m.source}_${m.seq}_${m.agent}`,
@@ -158,8 +176,9 @@ export function buildBoardPosts(threads) {
       },
       isUser: false,
       isDispatch,
-      authorName: m.agent,
-      targetName,
+      authorName: authorDisplay,
+      authorRaw: m.agent,
+      targetName: targetDisplay || targetName,
       targetNamesLower: targets.map((x) => String(x || '').toLowerCase()),
       inputIntent: '',
       ts: m.ts || 0,
@@ -199,6 +218,7 @@ export function buildBoardPosts(threads) {
         thread: t,
         isUser: false,
         authorName: authorShort,
+        authorRaw: protocolMemberName(t),
         targetName: parentShort ? `@${parentShort}` : '',
         ts: t.startedAt || t.createdAt || t.updatedAt,
         bodyText: fallbackBody,
@@ -233,6 +253,7 @@ export function buildBoardPosts(threads) {
           thread: t,
           isUser: false,
           authorName: authorShort,
+          authorRaw: protocolMemberName(t),
           targetName: parentShort ? `@${parentShort}` : '',
           ts: curTurn.ts,
           bodyText: curTurn.assistantTexts.join('\n\n'),
@@ -290,8 +311,9 @@ export function buildBoardPosts(threads) {
           isUser: true,
           isDispatch: true,
           authorName: parentShort || '你',
+          authorRaw: protocolMemberName(parentThread),
           targetName: `@${authorShort}`,
-          targetNamesLower: [authorShort.toLowerCase()],
+          targetNamesLower: [protocolMemberName(t)],
           inputIntent: item.inputIntent || '',
           ts: item.createdAt || t.createdAt,
           bodyText: item.text || '',
@@ -348,52 +370,11 @@ export function buildBoardPosts(threads) {
  * ① 当前模式与已启用阵容速览 ② 活跃 / 排队成员（复用 data-open-member 打开详情）③ 待处理审批与活跃 Worktree 快照。
  * 窄栏下由 CSS 隐藏（DOM 保留、零横向占用）；内容不变时 innerHTML 护栏自动跳过重写。
  */
-export function renderBoardSideRail(scopedThreads = getScopedThreads()) {
+export function renderBoardSideRail() {
   const rail = document.getElementById('board-side-rail');
   if (!rail) return;
-  const mode = currentOrchestrationMode();
-  const meta = orchestrationModeMeta(mode);
-  const roster = modeRosterSummary(mode);
-  const active = scopedThreads.filter((t) => isStatusActive(t.status) || isStatusPendingIntervention(t)).slice(0, 8);
-  const requests = getScopedRequests();
-  const worktrees = getScopedWorktrees().slice(0, 6);
-  const memberHtml = active.length
-    ? active.map((t) => {
-      const st = normalizeStatus(t.status);
-      return `<button type="button" class="rail-member" data-open-member="${escapeHtml(t.id)}" title="${escapeHtml(`${shortMemberName(t)} · ${formatModelDisplay(t.model) || ''}`)}">
-          <span class="rail-dot is-${escapeHtml(st)}" aria-hidden="true"></span>
-          <span class="rail-member-name">${escapeHtml(shortMemberName(t))}</span>
-          <span class="rail-member-status">${escapeHtml(STATUS_LABELS[st] || st)}</span>
-        </button>`;
-    }).join('')
-    : '<p class="rail-empty">暂无活跃或排队成员</p>';
-  const reqHtml = requests.length
-    ? requests.slice(0, 4).map((r) => {
-      const t = state.threadsMap.get(r.threadId);
-      return `<button type="button" class="rail-item" ${t ? `data-open-member="${escapeHtml(t.id)}"` : ''} title="${escapeHtml(r.title)}"><span class="rail-item-kind">${r.kind === 'question' ? '提问' : '审批'}</span><span class="rail-item-text">${escapeHtml(r.title)}</span></button>`;
-    }).join('')
-    : '<p class="rail-empty">暂无待处理审批</p>';
-  const wtHtml = worktrees.length
-    ? worktrees.map((w) => `<button type="button" class="rail-item" data-rail-worktree="${escapeHtml(w.id)}" title="${escapeHtml(w.path || w.branch)}"><span class="rail-item-text mono">${escapeHtml(w.branch)}</span><span class="rail-item-meta num">${w.filesCount ? `${w.filesCount} 文件` : ''}${w.additions || w.deletions ? ` +${w.additions}/-${w.deletions}` : ''}</span></button>`).join('')
-    : '<p class="rail-empty">暂无活跃 Worktree</p>';
-  rail.innerHTML = `<section class="rail-card" data-rail="mode">
-      <div class="rail-card-head"><span class="rail-title">当前模式</span><span class="rail-mode-badge ${escapeHtml(meta.cls.split(' ')[0])}">${escapeHtml(meta.name)}</span></div>
-      <p class="rail-sub">${escapeHtml(meta.desc)}</p>
-      ${roster ? `<p class="rail-roster">${escapeHtml(roster)}</p>` : ''}
-      ${mode === 'direct' || mode === 'passthrough' ? '' : `<button type="button" class="ghost-xs-btn rail-link" data-rail-goto-roster="${escapeHtml(mode)}">配置阵容 →</button>`}
-    </section>
-    <section class="rail-card" data-rail="members">
-      <div class="rail-card-head"><span class="rail-title">活跃 / 排队成员</span><span class="rail-count num">${active.length}</span></div>
-      <div class="rail-list">${memberHtml}</div>
-    </section>
-    <section class="rail-card" data-rail="approvals">
-      <div class="rail-card-head"><span class="rail-title">待处理审批</span><span class="rail-count num${requests.length ? ' is-hot' : ''}">${requests.length}</span></div>
-      <div class="rail-list">${reqHtml}</div>
-    </section>
-    <section class="rail-card" data-rail="worktrees">
-      <div class="rail-card-head"><span class="rail-title">活跃 Worktree</span><span class="rail-count num">${getScopedWorktrees().length}</span></div>
-      <div class="rail-list">${wtHtml}</div>
-    </section>`;
+  rail.hidden = true;
+  rail.innerHTML = '';
 }
 
 /** 当前搜索词与成员筛选下的看板帖子（窗口切片前的完整序列）。 */
@@ -404,20 +385,22 @@ export function getFilteredBoardPosts(scopedThreads = getScopedThreads()) {
   if (state.boardMemberFilters.size > 0) {
     for (const key of state.boardMemberFilters) {
       const t = state.threadsMap.get(key);
-      if (t) selectedNamesLower.add(shortMemberName(t).toLowerCase());
-      else selectedNamesLower.add(String(key).toLowerCase());
+      if (t) {
+        if (protocolMemberName(t)) selectedNamesLower.add(protocolMemberName(t));
+      } else selectedNamesLower.add(String(key).toLowerCase());
     }
   }
   return allPosts.filter((p) => {
+    if (state.boardConclusionsOnly && (p.isUser || p.isDispatch || !String(p.bodyText || '').trim())) return false;
     if (state.boardMemberFilters.size > 0) {
       const matchId = state.boardMemberFilters.has(p.thread.id);
-      const matchName = selectedNamesLower.has(String(p.authorName || '').toLowerCase());
+      const matchName = selectedNamesLower.has(String(p.authorRaw || '').toLowerCase());
       const matchTarget = Array.isArray(p.targetNamesLower) &&
         p.targetNamesLower.some((name) => selectedNamesLower.has(name) || name === 'all');
       if (!matchId && !matchName && !matchTarget) return false;
     }
     if (q) {
-      const hay = `${p.authorName} ${p.targetName} ${p.bodyText} ${p.thread.model} ${p.thread.provider}`.toLowerCase();
+      const hay = `${p.authorName} ${p.authorRaw || ''} ${p.targetName} ${p.targetNamesLower?.join(' ') || ''} ${p.bodyText} ${p.thread.model} ${p.thread.provider}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -450,12 +433,12 @@ function renderBoardMemberChipsHtml(scopedThreads) {
   if (scopedThreads.length > BOARD_MEMBER_CHIPS_FOLD_AT && !state.boardChipsExpanded) {
     // getScopedThreads 已按「待介入 → 活跃 → 最近更新」排序：取前 16 位，另补已选中的筛选胶囊
     shown = scopedThreads.filter((t, i) => i < BOARD_MEMBER_CHIPS_SHOWN || state.boardMemberFilters.has(t.id) ||
-      state.boardMemberFilters.has(shortMemberName(t).toLowerCase()));
+      state.boardMemberFilters.has(protocolMemberName(t)));
   }
   const chips = shown
     .map((t) => {
       const label = shortMemberName(t);
-      const active = state.boardMemberFilters.size === 0 || state.boardMemberFilters.has(t.id) || state.boardMemberFilters.has(label.toLowerCase());
+      const active = state.boardMemberFilters.size === 0 || state.boardMemberFilters.has(t.id) || state.boardMemberFilters.has(protocolMemberName(t));
       return `<button type="button" class="member-filter-chip ${active ? '' : 'dim'}" data-chip-thread="${escapeHtml(t.id)}" data-chip-name="${escapeHtml(label)}">${escapeHtml(label)}</button>`;
     })
     .join('');
@@ -483,7 +466,8 @@ function renderPassthroughGuide() {
   const showGuide = shouldShowPassthroughGuide();
   if (guide) guide.hidden = !showGuide;
   if (defaultCard) defaultCard.hidden = showGuide;
-  if (!showGuide || !guide) return;
+  if (!guide) return;
+  if (!showGuide) return;
   const switching = state.modeSwitching;
   guide.querySelectorAll('[data-passthrough-enable]').forEach((btn) => {
     btn.disabled = Boolean(switching);
@@ -494,37 +478,29 @@ function renderPassthroughGuide() {
 }
 
 export function renderBoardView() {
+  if (state.activeView !== 'board' || state.collabTab !== 'record') return;
   const scopedThreads = getScopedThreads();
-  renderBoardSideRail(scopedThreads);
-  const isEmpty = isConversationCollaborationEmpty(scopedThreads, state.boardMessages);
-  const emptyBox = document.getElementById('board-empty-state');
+  renderBoardSideRail();
   const toolbarEl = document.getElementById('board-toolbar');
   const feedEl = document.getElementById('board-feed');
   const jumpEl = document.getElementById('btn-jump-latest');
 
-  if (isEmpty) {
-    if (emptyBox) emptyBox.hidden = false;
-    renderPassthroughGuide();
-    if (toolbarEl) toolbarEl.hidden = true;
-    if (feedEl) {
-      feedEl.hidden = true;
-      feedEl.__atBoardHtml = '';
-      feedEl.innerHTML = '';
-    }
-    if (jumpEl) jumpEl.hidden = true;
-    return;
-  }
-
-  if (emptyBox) emptyBox.hidden = true;
   if (toolbarEl) toolbarEl.hidden = false;
   if (feedEl) feedEl.hidden = false;
 
   const filterDot = document.getElementById('board-filter-dot');
-  const hasFilter = Boolean(state.boardSearch.trim()) || state.boardMemberFilters.size > 0;
+  const hasFilter = Boolean(state.boardSearch.trim()) || state.boardMemberFilters.size > 0 || Boolean(state.boardConclusionsOnly);
   if (filterDot) filterDot.hidden = !hasFilter;
 
   const filterPanel = document.getElementById('board-filters-panel');
   if (filterPanel) filterPanel.hidden = !state.boardFiltersOpen;
+  const conclusionBtn = document.getElementById('btn-board-conclusions');
+  if (conclusionBtn) {
+    conclusionBtn.classList.toggle('active', Boolean(state.boardConclusionsOnly));
+    conclusionBtn.setAttribute('aria-pressed', String(Boolean(state.boardConclusionsOnly)));
+  }
+  const conclusionChk = document.getElementById('chk-board-conclusions');
+  if (conclusionChk) conclusionChk.checked = Boolean(state.boardConclusionsOnly);
 
   const followChk = document.getElementById('chk-board-follow');
   if (followChk) followChk.checked = state.boardFollow;
@@ -539,7 +515,8 @@ export function renderBoardView() {
   if (filteredPosts.length === 0) {
     renderBoardWindowBar(0, 0);
     feedEl.__atBoardHtml = '';
-    feedEl.innerHTML = `<div class="empty-stage-box"><p>当前搜索或成员筛选条件下暂无匹配消息。</p></div>`;
+    feedEl.innerHTML = `<div class="empty-stage-box"><p>${isConversationCollaborationEmpty(scopedThreads, state.boardMessages) ? '当前对话还没有协作动态。' : '当前搜索或成员筛选条件下暂无匹配消息。'}</p></div>`;
+    if (jumpEl) jumpEl.hidden = true;
     return;
   }
 
@@ -684,7 +661,7 @@ export function resolveBoardTurnDurationMs(post, reasoningDurationMs = 0) {
 export function renderBoardPostHtml(p, latest) {
   const t = p.thread;
   const isCommandPost = Boolean(p.isUser || p.isDispatch);
-  const authorLow = String(p.authorName || '').toLowerCase();
+  const authorLow = String(p.authorRaw || p.authorName || '').toLowerCase();
   const initials = p.isUser
     ? '你'
     : p.isDispatch && ['coordinator', 'commander'].includes(authorLow)
@@ -695,7 +672,7 @@ export function renderBoardPostHtml(p, latest) {
 
   const targetHtml = p.targetName ? `<span class="post-to-arrow">→ ${escapeHtml(p.targetName)}</span>` : '';
   const dispatchTag = p.isDispatch && !p.isUser ? '<span class="post-dispatch-tag">派单指令</span>' : '';
-  const steerTag = p.inputIntent === 'steer' ? '<span class="post-model-faint">⚡ Steer</span>' : '';
+  const steerTag = p.inputIntent === 'steer' ? '<span class="post-model-faint">Steer</span>' : '';
   const postModelLabel = formatModelDisplay(t.model, t.effectiveModel || t.meta?.effectiveModel || '', t.modelDisplayName);
   const modelShort = !isCommandPost && postModelLabel ? `<span class="post-model-faint">${escapeHtml(postModelLabel)}</span>` : '';
 
@@ -848,4 +825,601 @@ function renderTraceDetailHtml(post) {
   }
 
   return `<div class="post-trace-detail">${chunks.join('')}</div>`;
+}
+
+/* ========================================================================
+ * 当前任务工作台：唯一待处理中心、语义工单分组、任务详情与按需发送入口
+ * ======================================================================== */
+function cleanOneLine(text, max = 140) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function currentTaskOrders(t) {
+  const orders = groupThreadWorkOrders(t);
+  return { orders, currentOrder: orders.at(-1) || null, orderCount: Math.max(orders.length, Number(t?.orderCount) || 0) };
+}
+
+function taskOrderTitle(t, currentOrder) {
+  const raw = String(t.title || '').trim();
+  const prompt = String(currentOrder?.promptItem?.text || '').trim();
+  const fallback = raw && !['未命名任务线程', 'New Session', 'Agent Task'].includes(raw) ? raw : (prompt || shortMemberName(t));
+  return cleanOneLine(fallback, 90);
+}
+
+function taskProgressSummary(t, currentOrder) {
+  const conclusion = currentOrder?.conclusionItems?.at(-1)?.text;
+  if (conclusion) return cleanOneLine(conclusion, 150);
+  const error = currentOrder?.errorItems?.at(-1)?.error || currentOrder?.errorItems?.at(-1)?.text || t.error;
+  if (error) return cleanOneLine(`异常：${error}`, 150);
+  const notes = currentOrder?.intermediateNotes || [];
+  if (notes.length) return cleanOneLine(notes.at(-1).text, 150);
+  const tools = (currentOrder?.processItems || []).filter((it) => ['tool_call', 'command_execution', 'file_change'].includes(it.type));
+  const lastTool = tools.at(-1);
+  if (lastTool) return cleanOneLine(lastTool.command || lastTool.filePath || lastTool.title || '执行工具中', 150);
+  return cleanOneLine(t.summary || (isStatusActive(t.status) ? '正在启动并推进任务…' : (STATUS_LABELS[normalizeStatus(t.status)] || t.status)), 150);
+}
+
+function taskCurrentUsage(t, currentOrder) {
+  const usage = currentOrder?.isCurrent !== false && t.currentRun?.usage ? t.currentRun.usage : (currentOrder?.usage || t.usage || {});
+  const total = Number(usage?.totalTokens) || 0;
+  const reported = currentOrder?.isCurrent !== false && t.currentRun
+    ? Boolean(t.currentRun.usageReported || total > 0)
+    : Boolean(t.usageReported || currentOrder?.usageReported || total > 0);
+  return isStatusActive(t.status) && !reported ? '—' : formatCompactNumber(total);
+}
+
+function worktreesForTaskThread(t, worktrees = getScopedWorktrees()) {
+  return worktrees.filter((w) => (w.threadId && w.threadId === t.id) || (t.worktreePath && w.path === t.worktreePath) || (t.worktreeId && w.id === t.worktreeId));
+}
+
+function taskMatchesQuery(t, title, summary) {
+  const q = String(state.boardSearch || '').trim().toLowerCase();
+  if (!q) return true;
+  return `${title} ${shortMemberName(t)} ${summary} ${t.branch || ''} ${t.model || ''}`.toLowerCase().includes(q);
+}
+
+export function getPendingWorkItems() {
+  const items = [];
+  for (const req of getScopedRequests()) {
+    const t = req.threadId ? state.threadsMap.get(req.threadId) : null;
+    const label = t ? shortMemberName(t) : '协作成员';
+    items.push({
+      key: `req:${req.id}`,
+      kind: 'request',
+      threadId: req.threadId || '',
+      title: req.kind === 'question' ? '提问待回答' : '权限审批',
+      summary: `${label} · ${cleanOneLine(req.title || (req.kind === 'question' ? '请补充任务决策' : '敏感操作待批准'), 70)}`,
+      ref: req,
+    });
+  }
+  for (const inc of acceptOpenIncidents(state.healthIncidents)) {
+    const t = inc.threadId ? state.threadsMap.get(inc.threadId) : null;
+    items.push({
+      key: `inc:${inc.id}`,
+      kind: 'incident',
+      threadId: inc.threadId || '',
+      title: '健康告警',
+      summary: `${t ? `${shortMemberName(t)} · ` : ''}${cleanOneLine(inc.title || inc.detail || '运行监控告警', 70)}`,
+      ref: inc,
+    });
+  }
+  const proposal = isProjectSpecEnabled() ? actionableSpecProposal(currentSpecCuration()) : null;
+  if (proposal && !state.conversationUnbound) {
+    items.push({
+      key: `spec:${proposal.id || 'pending'}`,
+      kind: 'spec',
+      threadId: '',
+      title: '规范维护提醒',
+      summary: `规范维护提案待确认（${proposal.changes?.length || 0} 处变更）`,
+      ref: proposal,
+    });
+  }
+  return items;
+}
+
+export function getCurrentWorkbenchModel() {
+  const allScoped = getScopedThreads();
+  const scopedThreads = allScoped.filter((t) => !t.isNativeHost || Boolean(t.parentThreadId));
+  const incidentThreadIds = new Set(acceptOpenIncidents(state.healthIncidents).map((i) => i.threadId).filter(Boolean));
+  const activeTasks = [];
+  const completedTasks = [];
+  for (const t of scopedThreads) {
+    const st = normalizeStatus(t.status);
+    if (isStatusActive(t.status) || isStatusPendingIntervention(t) || st === 'failed' || st === 'interrupted' || incidentThreadIds.has(t.id)) activeTasks.push(t);
+    else completedTasks.push(t);
+  }
+  const liveGroups = classifyLiveWorktrees(getScopedWorktrees());
+  const queueEntries = [];
+  for (const t of allScoped) {
+    (Array.isArray(t.queue) ? t.queue : []).forEach((item, idx) => queueEntries.push({ thread: t, item, idx, size: t.queue.length }));
+  }
+  const pendingItems = getPendingWorkItems();
+  return {
+    scopedThreads: allScoped,
+    taskThreads: scopedThreads,
+    activeTasks,
+    completedTasks,
+    pendingWorktrees: liveGroups.pending,
+    activeWorktrees: liveGroups.active,
+    pendingItems,
+    queueEntries,
+    queueCount: queueEntries.length,
+  };
+}
+
+function healthIncidentItemHtml(inc) {
+  const LIVE_KINDS = new Set(['suspected_stall', 'budget_warning', 'ceiling_warning']);
+  const sev = inc.severity === 'error' ? 'sev-error' : inc.severity === 'info' ? 'sev-info' : 'sev-warning';
+  const thread = inc.threadId ? state.threadsMap.get(inc.threadId) : null;
+  const kind = [inc.type, inc.kind, inc.state, inc.healthState].map((v) => String(v || '')).find((v) => LIVE_KINDS.has(v)) || '';
+  const pulse = thread?.livePulse;
+  const runId = String(inc.runId || thread?.activeRunId || thread?.currentRun?.id || '');
+  const canOperate = Boolean(thread && !thread.isNativeHost && isStatusActive(thread.status) && kind && runId && runId === thread.activeRunId);
+  const stopLabel = thread && state.interruptTracker.get(thread.id)?.escalated ? '强制终止' : '优雅停止';
+  return `<div class="watchdog-incident-card pending-incident-card ${sev}" data-incident-id="${escapeHtml(inc.id)}">
+    <div class="watchdog-inc-main">
+      <div class="watchdog-inc-title">健康告警 · ${escapeHtml(inc.title || '子任务健康告警')}</div>
+      ${inc.detail ? `<div class="watchdog-inc-detail">${escapeHtml(inc.detail)}</div>` : ''}
+    </div>
+    <div class="watchdog-inc-actions">
+      ${canOperate && kind !== 'ceiling_warning' && !pulse?.atHardCeiling ? `<button type="button" class="ghost-xs-btn" data-inc-action="extend" data-inc-id="${escapeHtml(inc.id)}" data-inc-thread="${escapeHtml(thread.id)}" data-inc-run="${escapeHtml(runId)}">+15 分钟续期</button>` : ''}
+      ${canOperate && pulse?.supportsNativeSteer === true ? `<button type="button" class="ghost-xs-btn" data-inc-action="nudge" data-inc-thread="${escapeHtml(thread.id)}" data-inc-run="${escapeHtml(runId)}">轻推一次</button>` : ''}
+      ${canOperate ? `<button type="button" class="ghost-xs-btn danger-txt" data-inc-action="stop" data-inc-thread="${escapeHtml(thread.id)}" data-inc-run="${escapeHtml(runId)}"${state.cancelInFlight.has(thread.id) || state.interruptTracker.get(thread.id)?.escalated === false ? ' disabled' : ''}>${stopLabel}</button>` : ''}
+      ${thread ? `<button type="button" class="ghost-xs-btn" data-inc-action="locate" data-inc-thread="${escapeHtml(thread.id)}">定位任务</button>` : ''}
+      <button type="button" class="ghost-xs-btn" data-inc-action="dismiss" data-inc-id="${escapeHtml(inc.id)}">忽略</button>
+    </div>
+  </div>`;
+}
+
+function pendingItemCardsHtml(items, surface = 'center') {
+  const parts = [];
+  let cardIdx = 0;
+  for (const item of items) {
+    if (item.kind === 'request') {
+      parts.push(`<div class="pending-item-card pending-request-item" data-pending-key="${escapeHtml(item.key)}">${renderRuntimeRequestCard(item.ref, `${surface}_${cardIdx++}`)}</div>`);
+    } else if (item.kind === 'incident') {
+      parts.push(`<div class="pending-item-card" data-pending-key="${escapeHtml(item.key)}">${healthIncidentItemHtml(item.ref)}</div>`);
+    } else if (item.kind === 'spec') {
+      parts.push(`<div class="pending-item-card spec-pending-card" data-pending-key="${escapeHtml(item.key)}">
+        <div class="req-header">规范维护提案待确认</div>
+        <p class="pending-card-desc">维护官已整理 ${item.ref.changes?.length || 0} 处规范更新建议，确认前不会写入项目规范文件。</p>
+        <div class="req-btn-row"><button type="button" class="hdr-primary-btn" data-goto-spec-proposal="1">前往确认提案 ›</button></div>
+      </div>`);
+    }
+  }
+  return parts.join('');
+}
+
+// 同一提问可能同时出现在宽屏队列和任务详情。按请求、题目与选项值保存，队列换位不改变答案。
+export function rememberPendingAnswer(event) {
+  const card = event.target.closest?.('.request-card[data-req-id]');
+  if (!card) return;
+  const answers = new Map();
+  for (const group of card.querySelectorAll('[data-question-key]')) {
+    answers.set(group.dataset.questionKey, {
+      values: [...group.querySelectorAll('input:checked')].map(input => input.value),
+      text: group.querySelector('.req-free-input')?.value || '',
+    });
+  }
+  state.pendingFormDrafts.set(card.dataset.reqId, answers);
+  restorePendingForms(document, card);
+}
+
+export function restorePendingForms(root, source) {
+  if (!state.pendingFormDrafts.size) return;
+  for (const card of root.querySelectorAll('.request-card[data-req-id]')) {
+    const answers = state.pendingFormDrafts.get(card.dataset.reqId);
+    if (!answers || card === source) continue;
+    for (const group of card.querySelectorAll('[data-question-key]')) {
+      const saved = answers.get(group.dataset.questionKey);
+      if (!saved) continue;
+      for (const input of group.querySelectorAll('input')) {
+        if (input.type === 'text') {
+          if (input.value !== saved.text) input.value = saved.text;
+        } else input.checked = saved.values.includes(input.value);
+      }
+    }
+  }
+}
+
+function replaceCurrentRootHtml(root, html) {
+  if (!root || root.__atCurrentHtml === html) return;
+  const openPersist = new Map();
+  let focusSnap = null;
+  try {
+    root.querySelectorAll?.('details[data-persist-key]')?.forEach((d) => openPersist.set(d.getAttribute('data-persist-key'), d.open));
+    const ae = document.activeElement;
+    const card = ae && root.contains(ae) ? ae.closest?.('.request-card[data-req-id]') : null;
+    if (card) {
+      const inputs = [...card.querySelectorAll('input, textarea')];
+      focusSnap = { reqId: card.dataset.reqId, inDetail: Boolean(card.closest('[data-task-detail]')), idx: inputs.indexOf(ae), start: ae.selectionStart, end: ae.selectionEnd };
+    }
+  } catch {}
+  root.innerHTML = html;
+  root.__atCurrentHtml = html;
+  restorePendingForms(root);
+  try {
+    root.querySelectorAll?.('details[data-persist-key]')?.forEach((d) => {
+      const key = d.getAttribute('data-persist-key');
+      if (openPersist.has(key)) d.open = openPersist.get(key);
+    });
+    if (focusSnap && focusSnap.idx >= 0) {
+      const targetCard = [...root.querySelectorAll('.request-card[data-req-id]')].find(c => c.dataset.reqId === focusSnap.reqId && Boolean(c.closest('[data-task-detail]')) === focusSnap.inDetail);
+      const input = targetCard ? [...targetCard.querySelectorAll('input, textarea')][focusSnap.idx] : null;
+      input?.focus?.({ preventScroll: true });
+      if (input && typeof focusSnap.start === 'number' && input.setSelectionRange) input.setSelectionRange(focusSnap.start, focusSnap.end);
+    }
+  } catch {}
+}
+
+function pendingStripHtml(pendingItems) {
+  if (!pendingItems.length) return '';
+  return `<div class="pending-compact-strip" role="status">
+    <span class="pending-strip-text" title="${escapeHtml(pendingItems.map((i) => i.summary).join('；'))}">等待你处理 ${pendingItems.length} 项 · <span>${escapeHtml(pendingItems[0].summary)}</span></span>
+    <span class="pending-strip-sep" aria-hidden="true">|</span>
+    <button type="button" class="pending-strip-btn" data-pending-center-open="1">处理 ›</button>
+  </div>`;
+}
+
+function taskCardHtml(t, worktrees) {
+  const { currentOrder, orderCount } = currentTaskOrders(t);
+  const st = normalizeStatus(t.status);
+  const title = taskOrderTitle(t, currentOrder);
+  const summary = taskProgressSummary(t, currentOrder);
+  if (!taskMatchesQuery(t, title, summary)) return '';
+  const mName = shortMemberName(t);
+  const dotCls = isStatusPendingIntervention(t) ? 'waiting' : isStatusActive(t.status) ? 'running' : st === 'failed' || st === 'interrupted' ? 'failed' : 'completed';
+  const statusLabel = isStatusPendingIntervention(t) ? '待你处理' : (STATUS_LABELS[st] || st);
+  const wts = worktreesForTaskThread(t, worktrees);
+  const wtStatsHtml = wts.length ? wts.map((wt) => {
+    const s = worktreeStats(wt);
+    return `<span class="task-wt-stat">${s.filesCount} 个文件改动 <span class="stat-add">+${s.additions}</span> <span class="stat-del">-${s.deletions}</span></span>`;
+  }).join('') : '';
+  return `<article class="task-card${state.taskDetailThreadId === t.id ? ' is-selected' : ''}" data-open-task="${escapeHtml(t.id)}" role="button" tabindex="0" aria-label="${escapeHtml(`查看任务 ${title}`)}">
+    <div class="task-card-top">
+      <span class="task-status-dot is-${dotCls}" aria-hidden="true"></span>
+      <span class="task-card-title">${escapeHtml(title)}</span>
+      <span class="task-order-no num">第 ${Math.max(1, orderCount)} 单</span>
+    </div>
+    <div class="task-card-meta">
+      <span class="task-status-label is-${dotCls}">${escapeHtml(statusLabel)}</span>
+      ${isStatusActive(t.status)
+        ? `<span class="task-elapsed num" data-elapsed-thread="${escapeHtml(t.id)}" data-task-elapsed></span>`
+        : `<span class="task-elapsed num">${escapeHtml(formatThreadElapsed(t))}</span>`}
+      <span class="task-turn-token">本轮 ${escapeHtml(taskCurrentUsage(t, currentOrder))} Tok</span>
+    </div>
+    <div class="task-card-owner"><span class="task-owner-name">${escapeHtml(mName)}</span><span class="task-card-progress">${escapeHtml(summary)}</span></div>
+    ${wtStatsHtml ? `<div class="task-card-wt">${wtStatsHtml}</div>` : ''}
+  </article>`;
+}
+
+function pendingWorktreeCardHtml(wt) {
+  const title = wt.threadTitle || wt.branch || '代码改动';
+  const owner = worktreeOwnerLabel(wt);
+  const s = worktreeStats(wt);
+  const q = String(state.boardSearch || '').trim().toLowerCase();
+  if (q && !`${title} ${owner} ${wt.branch} ${(wt.files || []).map((f) => f.path).join(' ')}`.toLowerCase().includes(q)) return '';
+  const armed = (state.pendingConfirms.get(`wt:${state.conversationEpoch}:${wt.id}:${wt.dirty ? 'force' : 'clean'}`) || 0) > Date.now();
+  return `<article class="task-card orphan-worktree-card${state.currentWorktreeDetailId === wt.id ? ' is-selected' : ''}" data-open-worktree="${escapeHtml(wt.id)}" role="button" tabindex="0">
+    <div class="task-card-top">
+      <span class="task-status-dot is-waiting" aria-hidden="true"></span>
+      <span class="task-card-title">${escapeHtml(title)}</span>
+      <span class="task-order-no">待收尾</span>
+    </div>
+    <div class="task-card-owner"><span class="task-owner-name">${escapeHtml(owner)}</span><span class="task-card-progress">${wt.integratedAt ? '改动已合入，隔离目录待清理' : '负责人已结束或归档，隔离分支仍有改动'}</span></div>
+    <div class="task-card-wt"><span class="task-wt-branch mono">${escapeHtml(wt.branch)}</span><span class="task-wt-stat">${s.filesCount} 个文件改动 <span class="stat-add">+${s.additions}</span> <span class="stat-del">-${s.deletions}</span></span></div>
+    <div class="task-card-actions" data-no-open="1">
+      <button type="button" class="ghost-xs-btn" data-open-worktree="${escapeHtml(wt.id)}">查看 Diff</button>
+      <button type="button" class="ghost-xs-btn danger-txt" data-wt-cleanup="${escapeHtml(wt.id)}">${armed ? '确认丢弃?' : '丢弃清理'}</button>
+    </div>
+  </article>`;
+}
+
+function currentListPaneHtml(model) {
+  const worktrees = [...model.activeWorktrees, ...model.pendingWorktrees];
+  const card = t => taskCardHtml(t, worktrees);
+  const activeCards = model.activeTasks.map(card).filter(Boolean).join('');
+  const pendingWtCards = model.pendingWorktrees.map(pendingWorktreeCardHtml).filter(Boolean).join('');
+  const completedCards = model.completedTasks.map(card).filter(Boolean).join('');
+  const inlinePending = state.pendingCenterOpen && !state.pendingCenterPage
+    ? `<section class="pending-center-inline" aria-label="等待处理队列">
+        <div class="pending-center-head"><strong>等待处理（${model.pendingItems.length}）</strong><button type="button" class="ghost-xs-btn" data-pending-center-close="1">收起</button></div>
+        ${model.pendingItems.length ? `<div class="pending-cards-list">${pendingItemCardsHtml(model.pendingItems, 'inline')}</div>` : '<p class="sub-note">所有待处理项均已处理完毕。</p>'}
+      </section>`
+    : '';
+  const hasVisible = activeCards || pendingWtCards || completedCards;
+  return `<div class="current-list-pane" data-current-list-pane="1">
+    ${pendingStripHtml(model.pendingItems)}
+    ${inlinePending}
+    <section class="task-group" data-task-group="active">
+      <h3 class="task-group-title">进行中与待处理（${model.activeTasks.length}）</h3>
+      ${activeCards ? `<div class="task-card-list">${activeCards}</div>` : `<p class="task-group-empty">${state.boardSearch ? '无匹配的进行任务' : '暂无进行中或待处理任务'}</p>`}
+    </section>
+    ${model.pendingWorktrees.length ? `<section class="task-group" data-task-group="pending-worktrees">
+      <h3 class="task-group-title">待收尾改动（${model.pendingWorktrees.length}）</h3>
+      ${pendingWtCards ? `<div class="task-card-list">${pendingWtCards}</div>` : '<p class="task-group-empty">当前搜索条件下无匹配的待收尾改动</p>'}
+    </section>` : ''}
+    ${model.completedTasks.length ? `<details class="task-group task-group-fold" data-task-fold-group="completed" ${state.completedTasksOpen ? 'open' : ''}>
+      <summary class="task-group-title">已完成（${model.completedTasks.length}）</summary>
+      ${completedCards ? `<div class="task-card-list">${completedCards}</div>` : '<p class="task-group-empty">当前搜索条件下无已完成任务</p>'}
+    </details>` : ''}
+    ${!hasVisible && !model.pendingItems.length && state.boardSearch ? '<div class="empty-stage-box"><p>没有符合当前搜索词的任务或改动。</p></div>' : ''}
+  </div>`;
+}
+
+function taskPendingCardsForThread(threadId) {
+  const all = getPendingWorkItems().filter((item) => item.threadId === threadId);
+  return all.length ? `<div class="task-pending-cards"><div class="task-section-kicker">该任务待处理</div><div class="pending-cards-list">${pendingItemCardsHtml(all, `task_${threadId}`)}</div></div>` : '';
+}
+
+function taskCheckpointHtml(t, order) {
+  const direct = renderCheckpointCardHtml(t.currentRun);
+  if (direct) return direct;
+  const st = normalizeStatus(t.status);
+  if (st !== 'failed' && st !== 'interrupted' && !order?.errorItems?.length) return '';
+  const pendingTools = (order?.processItems || []).filter((it) => it.status === 'running' || it.status === 'pending').slice(0, 5);
+  return `<section class="md-checkpoint-card has-side-effects" aria-label="断点现场摘要">
+    <div class="md-checkpoint-title">断点现场 · ${st === 'failed' ? '任务失败中断' : '执行中断'}</div>
+    ${order?.errorItems?.length ? `<div class="md-checkpoint-row"><strong>失败原因</strong><span>${escapeHtml(order.errorItems.at(-1).error || order.errorItems.at(-1).text || t.error || '执行异常')}</span></div>` : t.error ? `<div class="md-checkpoint-row"><strong>失败原因</strong><span>${escapeHtml(t.error)}</span></div>` : ''}
+    <div class="md-checkpoint-row"><strong>未完成工具</strong><span>${escapeHtml(pendingTools.length ? pendingTools.map((it) => it.title || it.command || it.filePath || it.type).join('、') : '可基于原工单继续重试')}</span></div>
+    <div class="md-checkpoint-warning">重试或换模型前请核对已落盘改动与隔离分支状态。</div>
+  </section>`;
+}
+
+function taskWorktreeSectionHtml(t) {
+  const live = worktreesForTaskThread(t);
+  if (live.length) {
+    return `<section class="task-detail-section task-code-section" aria-label="代码改动">
+      <h4 class="task-section-title">代码改动</h4>
+      ${live.map((wt) => {
+        const s = worktreeStats(wt);
+        return `<div class="task-code-wt">
+          <div class="task-code-wt-head"><span class="mono">分支：${escapeHtml(wt.branch)}</span><span>${s.filesCount} 个文件改动 <span class="stat-add">+${s.additions}</span> <span class="stat-del">-${s.deletions}</span></span></div>
+          ${renderWorktreeFilesAndDiffsHtml(wt) || '<p class="sub-note">正在统计文件改动…</p>'}
+        </div>`;
+      }).join('')}
+    </section>`;
+  }
+  const hist = getScopedWorktreeHistory().find((h) => h.threadId === t.id);
+  if (!hist || !hist.filesCount && !hist.files.length) return '';
+  return `<section class="task-detail-section task-code-section" aria-label="代码改动">
+    <h4 class="task-section-title">代码改动（历史记录）</h4>
+    <div class="task-code-wt-head"><span class="mono">分支：${escapeHtml(hist.branch)}</span><span>${hist.filesCount || hist.files.length} 个文件 · +${hist.additions}/-${hist.deletions}</span></div>
+    <div class="wt-file-pills">${hist.files.map((f) => `<span class="wt-file-pill"><button type="button" class="wt-file-name" data-open-file="${escapeHtml(f.path)}" data-base-dir="${escapeHtml(hist.repoRoot || getEffectiveCwd() || '')}" title="在主仓路径打开 ${escapeHtml(f.path)}"><span class="wt-file-status">${escapeHtml(f.status)}</span>${escapeHtml(f.path)}</button><span class="stat-add">+${f.additions}</span><span class="stat-del">-${f.deletions}</span></span>`).join('')}</div>
+  </section>`;
+}
+
+function taskTraceRowsHtml(t, order) {
+  const parts = [];
+  if (order.promptItem) parts.push(`<div class="md-item-card md-prompt-card"><div class="md-card-meta">派单指令 · ${formatTimeShort(order.promptItem.createdAt)}</div><div class="markdown-prose">${renderMarkdownSafe(order.promptItem.text || '')}</div></div>`);
+  for (const item of order.steerItems || []) {
+    parts.push(`<div class="md-item-card md-steer-card"><div class="md-card-meta">纠偏补充 · ${formatTimeShort(item.createdAt)}</div><div class="markdown-prose">${renderMarkdownSafe(item.text || '')}</div></div>`);
+  }
+  const tools = (order.processItems || []).filter((it) => ['tool_call', 'command_execution', 'file_change'].includes(it.type));
+  for (const item of tools) {
+    const expKey = `${t.id}:${item.id}`;
+    const open = state.expandedToolIds.has(expKey);
+    const label = item.type === 'command_execution' ? `$ ${item.command || item.title || '执行命令'}` : item.type === 'file_change' ? `${item.filePath || item.title} (+${item.additions || 0}/-${item.deletions || 0})` : `🔧 ${item.title || item.type}`;
+    const out = stripAnsi(String(item.output || item.diff || ''));
+    const fileBtn = item.filePath ? `<button type="button" class="file-link-btn" data-open-file="${escapeHtml(item.filePath)}" data-base-dir="${escapeHtml(t.worktreePath || t.cwd || '')}">打开文件</button>` : '';
+    const toggleBtn = (out || item.meta?.toolPreview || item.meta?.nativeMirror?.slimmed) ? `<button type="button" class="ghost-xs-btn" data-toggle-tool-out="${escapeHtml(expKey)}" data-tool-thread="${escapeHtml(t.id)}" data-item-id="${escapeHtml(item.id)}">${open ? '收起' : '输出'}</button>` : '';
+    parts.push(`<div class="trace-tool-row" data-task-tool-item="${escapeHtml(item.id)}"><div class="trace-tool-head"><span class="trace-tool-label">${escapeHtml(label)}</span><span class="trace-tool-actions">${fileBtn}${toggleBtn}</span></div>${open ? `<pre class="trace-tool-output">${escapeHtml(out || '正在回读完整输出…')}</pre>` : ''}</div>`);
+  }
+  for (const item of order.conclusionItems || []) {
+    parts.push(`<div class="md-item-card md-conclusion-card"><div class="md-card-meta">阶段结论 · ${formatTimeShort(item.createdAt)}</div><div class="markdown-prose">${renderMarkdownSafe(item.text || '')}</div></div>`);
+  }
+  return parts.join('') || '<p class="sub-note">当前工单暂无工具调用明细。</p>';
+}
+
+function taskRuntimeInfoHtml(t, order) {
+  const run = order?.runs?.at(-1) || t.currentRun || null;
+  const usage = order?.usage || t.currentRun?.usage || t.usage || {};
+  const curTok = Number(usage.totalTokens) || 0;
+  const cumTok = Number(t.cumulativeUsage?.totalTokens || t.usage?.totalTokens) || 0;
+  const pulse = renderLivePulseStripHtml(t) || '<p class="sub-note">暂无实时脉搏数据（成员空闲或原生线程未上报脉搏）。</p>';
+  const timings = run ? renderRunTimingsBarHtml(run, { live: isStatusActive(t.status), hasText: Boolean(order?.conclusionItems?.length), hasTools: Boolean(order?.processItems?.length) }) : '';
+  return `<div class="task-runtime-body">
+    <div class="task-runtime-model"><span class="eng-tag ${engClass(t.provider)}">${escapeHtml(formatProviderBadge(t.provider))}</span><span>${escapeHtml(formatModelDisplay(t.model, t.effectiveModel || t.meta?.effectiveModel || '', t.modelDisplayName) || t.model || '默认模型')}</span><span>思考 ${escapeHtml(t.effort || '默认')}</span></div>
+    ${pulse}
+    ${timings ? `<div class="task-timings-row">${timings}</div>` : ''}
+    <div class="task-usage-grid"><div>本轮 Token <strong class="num">${escapeHtml(isStatusActive(t.status) && !t.usageReported && !curTok ? '—' : formatCompactNumber(curTok))}</strong></div><div>累计 Token <strong class="num">${escapeHtml(formatCompactNumber(cumTok))}</strong></div></div>
+  </div>`;
+}
+
+function taskHistoryOrdersHtml(t, historyOrders, currentOrder) {
+  if (!historyOrders.length) return '';
+  const groupKey = `${t.id}:task-history`;
+  const groupOpen = state.expandedTraces.has(groupKey);
+  const body = !groupOpen ? '<p class="sub-note task-lazy-hint">展开后按需加载历史工单详情。</p>' : historyOrders.map((order, idx) => {
+    const key = `${t.id}:task-hist:${order.key}`;
+    const open = state.expandedTraces.has(key);
+    const nextStart = historyOrders[idx + 1]?.startedAt || currentOrder?.startedAt || Infinity;
+    void nextStart;
+    const hasItems = Boolean(order.items.length);
+    const inner = open ? (hasItems ? taskTraceRowsHtml(t, order) : '<p class="sub-note">正在按需回读该工单历史明细…</p>') : '';
+    return `<details class="task-history-order" data-task-order-trace="${escapeHtml(key)}" data-task-order-tid="${escapeHtml(t.id)}" data-hist-run="${escapeHtml(order.runIds.join(',') || order.primaryRunId || '')}" data-hist-empty="${hasItems ? '0' : '1'}" ${open ? 'open' : ''}>
+      <summary>第 ${order.orderNo} 单 · ${escapeHtml(cleanOneLine(order.title || order.promptItem?.text || '历史工单', 48))} · ${escapeHtml(STATUS_LABELS[normalizeStatus(order.status)] || order.status)}</summary>
+      ${open ? `<div class="task-history-order-body">${inner}</div>` : ''}
+    </details>`;
+  }).join('');
+  return `<details class="task-fold task-history-fold" data-task-trace-key="${escapeHtml(groupKey)}" data-persist-key="fold:${escapeHtml(groupKey)}" ${groupOpen ? 'open' : ''}>
+    <summary class="task-fold-summary">该成员的历史工单（${historyOrders.length}）</summary>
+    ${groupOpen ? `<div class="task-fold-body">${body}</div>` : ''}
+  </details>`;
+}
+
+function taskMoreMenuHtml(t) {
+  const hasHost = Boolean(t.hostConversationId || (t.isNativeHost && t.nativeSessionId));
+  const isSwarm = Boolean((t.isSwarmMember || t.meta?.isSwarmMember) && String(t.memberName || t.meta?.memberName || '').trim() && !['coordinator', 'commander'].includes(String(t.role || '').toLowerCase()));
+  const armed = (state.pendingConfirms.get(`del:${t.id}`) || 0) > Date.now();
+  const killArmed = (state.pendingConfirms.get(`swarmkill:${t.id}`) || 0) > Date.now();
+  return `<details class="task-more-menu" data-persist-key="more:${escapeHtml(t.id)}">
+    <summary class="ghost-xs-btn task-more-summary" aria-label="更多操作">更多 ⋯</summary>
+    <div class="task-more-pop" role="menu">
+      <button type="button" class="more-pop-item" data-switch-retry="${escapeHtml(t.id)}" role="menuitem">换模型重试</button>
+      ${hasHost ? `<button type="button" class="more-pop-item" data-jump-host="${escapeHtml(t.id)}" role="menuitem">跳回主窗口对话</button>` : ''}
+      ${isSwarm ? `<button type="button" class="more-pop-item" data-swarm-finish="${escapeHtml(t.id)}" role="menuitem">原生成员请求收尾</button><button type="button" class="more-pop-item danger-txt" data-swarm-kill="${escapeHtml(t.id)}" role="menuitem">${killArmed ? '确认永久移除?' : '永久移除原生成员'}</button>` : ''}
+      <button type="button" class="more-pop-item danger-txt" data-del-thread="${escapeHtml(t.id)}" role="menuitem">${armed ? '确认删除成员会话?' : '归档删除成员会话'}</button>
+    </div>
+  </details>`;
+}
+
+function taskDetailActionsHtml(t) {
+  const running = isStatusActive(t.status);
+  const st = normalizeStatus(t.status);
+  const id = escapeHtml(t.id);
+  if (running) {
+    const cap = threadCancelCapability(t);
+    const stopLabel = state.interruptTracker.get(t.id)?.escalated ? '强制终止' : '停止';
+    return `<button type="button" class="hdr-primary-btn task-primary-action" data-task-composer="${id}" data-composer-intent="steer">纠偏</button>
+      ${cap === 'host_only' || cap === 'none' ? '' : `<button type="button" class="ghost-xs-btn danger-txt task-stop-action" data-quick-stop="${id}" title="先优雅中断，2 秒未停可点击强制终止">${stopLabel}</button>`}`;
+  }
+  if (st === 'failed' || st === 'interrupted') {
+    return `<button type="button" class="hdr-primary-btn task-primary-action" data-retry-thread="${id}">原工单重试</button>
+      <button type="button" class="ghost-xs-btn" data-switch-retry="${id}">换模型重试</button>`;
+  }
+  return `<button type="button" class="hdr-primary-btn task-primary-action" data-task-composer="${id}" data-composer-intent="continue">继续对话</button>`;
+}
+
+function taskDetailPaneHtml(t) {
+  const mName = shortMemberName(t);
+  const { orders, currentOrder, orderCount } = currentTaskOrders(t);
+  const historyOrders = currentOrder ? orders.slice(0, -1) : [];
+  const conclusion = currentOrder?.conclusionItems?.map((i) => i.text).filter(Boolean).join('\n\n') || '';
+  const progress = taskProgressSummary(t, currentOrder);
+  const heroTitle = !isStatusActive(t.status) && conclusion ? '最终结论' : '当前进展';
+  const heroBody = conclusion || progress;
+  const execKey = `${t.id}:task-exec`;
+  const execOpen = state.expandedTraces.has(execKey);
+  const runtimeKey = `${t.id}:task-runtime`;
+  const runtimeOpen = state.expandedTraces.has(runtimeKey);
+  return `<div class="task-detail-pane" data-task-detail="${escapeHtml(t.id)}">
+    <div class="task-detail-topbar">
+      <button type="button" class="task-back-btn" data-task-back="1">‹ 当前任务</button>
+      <span class="task-detail-topbar-title" title="${escapeHtml(taskOrderTitle(t, currentOrder))}">${escapeHtml(mName)} · 第 ${Math.max(1, orderCount)} 单</span>
+      ${taskMoreMenuHtml(t)}
+    </div>
+    <div class="task-detail-scroll-body">
+      <section class="task-hero-card">
+        <div class="task-hero-kicker">${heroTitle} · ${escapeHtml(STATUS_LABELS[normalizeStatus(t.status)] || t.status)}</div>
+        <h3 class="task-hero-title">${escapeHtml(taskOrderTitle(t, currentOrder))}</h3>
+        <div class="task-hero-summary markdown-prose">${renderMarkdownSafe(heroBody || '暂无结论摘要')}</div>
+      </section>
+      ${taskPendingCardsForThread(t.id)}
+      ${taskCheckpointHtml(t, currentOrder)}
+      ${taskWorktreeSectionHtml(t)}
+      <details class="task-fold" data-task-trace-key="${escapeHtml(execKey)}" data-task-trace-tid="${escapeHtml(t.id)}" data-persist-key="fold:${escapeHtml(execKey)}" ${execOpen ? 'open' : ''}>
+        <summary class="task-fold-summary">执行记录${currentOrder?.processItems?.length ? `（${currentOrder.processItems.length} 条过程）` : ''}</summary>
+        ${execOpen ? `<div class="task-fold-body">${taskTraceRowsHtml(t, currentOrder || { processItems: [], conclusionItems: [], steerItems: [] })}</div>` : ''}
+      </details>
+      <details class="task-fold" data-task-trace-key="${escapeHtml(runtimeKey)}" data-persist-key="fold:${escapeHtml(runtimeKey)}" ${runtimeOpen ? 'open' : ''}>
+        <summary class="task-fold-summary">运行详情与耗时</summary>
+        ${runtimeOpen ? `<div class="task-fold-body">${taskRuntimeInfoHtml(t, currentOrder)}</div>` : ''}
+      </details>
+      ${taskHistoryOrdersHtml(t, historyOrders, currentOrder)}
+    </div>
+    <div class="task-detail-actions">${taskDetailActionsHtml(t)}</div>
+  </div>`;
+}
+
+function pendingCenterPageHtml(model) {
+  return `<div class="pending-center-page" data-pending-page="1">
+    <div class="task-detail-topbar">
+      <button type="button" class="task-back-btn" data-task-back="1">‹ 当前任务</button>
+      <span class="task-detail-topbar-title">等待处理（${model.pendingItems.length}）</span>
+    </div>
+    <p class="task-section-desc">统一处理权限审批、多选提问、健康告警与规范维护提案；处理完最后一条会自动返回列表。</p>
+    <div class="pending-cards-list pending-page-cards">${pendingItemCardsHtml(model.pendingItems, 'page')}</div>
+  </div>`;
+}
+
+export function renderCurrentView() {
+  const root = document.getElementById('current-workbench-root');
+  if (!root) return;
+  const model = getCurrentWorkbenchModel();
+  if (state.pendingCenterOpen && model.pendingItems.length === 0) {
+    state.pendingCenterPage = false;
+    state.pendingCenterOpen = false;
+  }
+  let detailThread = state.taskDetailThreadId ? model.scopedThreads.find(t => t.id === state.taskDetailThreadId) : null;
+  if (state.taskDetailThreadId && !detailThread) {
+    state.taskDetailThreadId = '';
+    detailThread = null;
+  }
+  const worktreeDetail = state.currentWorktreeDetailId ? getScopedWorktrees().find((w) => w.id === state.currentWorktreeDetailId) : null;
+  if (state.currentWorktreeDetailId && !worktreeDetail) state.currentWorktreeDetailId = '';
+  const showEmpty = !detailThread && !worktreeDetail && !model.pendingItems.length && !model.pendingWorktrees.length && isConversationCollaborationEmpty(model.taskThreads, state.boardMessages);
+  const emptyBox = document.getElementById('board-empty-state');
+  if (emptyBox) emptyBox.hidden = !showEmpty;
+  if (showEmpty) {
+    renderPassthroughGuide();
+    replaceCurrentRootHtml(root, '');
+    return;
+  }
+  let html;
+  if (worktreeDetail) {
+    html = renderWorktreeDetailPageHtml(worktreeDetail);
+  } else if (state.pendingCenterPage) {
+    html = pendingCenterPageHtml(model);
+  } else if (detailThread) {
+    html = `<div class="current-workspace current-has-detail"><div class="current-master-pane">${currentListPaneHtml(model)}</div><div class="current-detail-wrap">${taskDetailPaneHtml(detailThread)}</div></div>`;
+  } else {
+    html = `<div class="current-workspace">${currentListPaneHtml(model)}</div>`;
+  }
+  replaceCurrentRootHtml(root, html);
+  refreshLiveElapsedLabels(root);
+}
+
+export function renderCollabWorkspaceChrome() {
+  const model = getCurrentWorkbenchModel();
+  for (const id of state.pendingFormDrafts.keys()) {
+    if (!state.pendingRequests.has(id)) state.pendingFormDrafts.delete(id);
+  }
+  const isSettings = state.activeView === 'settings' || state.activeView === 'global';
+  if (model.queueCount === 0 && state.queuePanelOpen) state.queuePanelOpen = false;
+  const queueBtn = document.getElementById('btn-collab-queue');
+  const queuePanel = document.getElementById('collab-queue-panel');
+  if (queueBtn) {
+    queueBtn.hidden = isSettings || model.queueCount === 0;
+    queueBtn.setAttribute('aria-expanded', String(!queueBtn.hidden && Boolean(state.queuePanelOpen)));
+  }
+  const queueCountEl = document.getElementById('collab-queue-count');
+  if (queueCountEl) queueCountEl.textContent = String(model.queueCount);
+  if (queuePanel) {
+    queuePanel.hidden = isSettings || !state.queuePanelOpen || model.queueCount === 0;
+    if (!queuePanel.hidden) {
+      const html = `<div class="collab-queue-head"><strong>待发队列（${model.queueCount}）</strong><button type="button" class="ghost-xs-btn" data-close-queue-panel="1">收起</button></div>
+        ${model.queueEntries.map((entry, idx) => `<div class="queue-item-row" data-qid="${escapeHtml(entry.item.id)}" data-q-thread="${escapeHtml(entry.thread.id)}">
+          <span class="queue-item-text" title="${escapeHtml(entry.item.text)}">${escapeHtml(shortMemberName(entry.thread))}：${escapeHtml(entry.item.text)}</span>
+          <div class="queue-item-btns">
+            <button type="button" class="q-mini-btn" data-qact="up" data-qid="${escapeHtml(entry.item.id)}" data-q-thread="${escapeHtml(entry.thread.id)}"${entry.idx === 0 ? ' disabled' : ''}>↑</button>
+            <button type="button" class="q-mini-btn" data-qact="down" data-qid="${escapeHtml(entry.item.id)}" data-q-thread="${escapeHtml(entry.thread.id)}"${entry.idx === entry.size - 1 ? ' disabled' : ''}>↓</button>
+            <button type="button" class="q-mini-btn promote" data-qact="promote_to_steer" data-qid="${escapeHtml(entry.item.id)}" data-q-thread="${escapeHtml(entry.thread.id)}">立即纠偏</button>
+            <button type="button" class="q-mini-btn" data-qact="cancel" data-qid="${escapeHtml(entry.item.id)}" data-q-thread="${escapeHtml(entry.thread.id)}">取消</button>
+          </div>
+        </div>`).join('')}`;
+      if (queuePanel.__atQueueHtml !== html) {
+        queuePanel.innerHTML = html;
+        queuePanel.__atQueueHtml = html;
+      }
+    } else queuePanel.__atQueueHtml = '';
+  }
+  const searchBox = document.getElementById('collab-search-box');
+  const searchBtn = document.getElementById('btn-collab-search');
+  if (searchBox) searchBox.hidden = isSettings || !state.searchOpen;
+  if (searchBtn) {
+    searchBtn.hidden = isSettings;
+    searchBtn.setAttribute('aria-expanded', String(Boolean(state.searchOpen)));
+    searchBtn.classList.toggle('active', Boolean(state.searchOpen));
+  }
+  const searchInput = document.getElementById('board-search-input');
+  if (searchInput && searchInput.value !== state.boardSearch && (typeof document === 'undefined' || document.activeElement !== searchInput)) {
+    searchInput.value = state.boardSearch || '';
+  }
+}
+
+export function renderBoardWorkspace() {
+  if (state.collabTab === 'record') renderBoardView();
+  else renderCurrentView();
 }

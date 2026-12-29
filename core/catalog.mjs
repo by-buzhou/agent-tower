@@ -65,7 +65,7 @@ export function nativeHostToolIdentity(toolName, args = {}, presets = {}) {
 
 export const DEFAULT_ROLE_PRESETS = Object.freeze({
   curator_codex: Object.freeze({
-    key: "curator_codex", group: "curator", label: "规范维护官 · GPT-6.2 Astra",
+    key: "curator_codex", group: "curator", label: "规范维护 · Codex", title: "规范维护 · Codex",
     role: "curator", provider: "codex", model: "gpt-6.2-astra", effort: "high",
     permissionMode: "read-only", interactionMode: "plan", isolation: "shared",
   }),
@@ -75,8 +75,8 @@ export const DEFAULT_ROLE_PRESETS = Object.freeze({
      builtin: true,
      enabled: true,
     id: "commander",
-    label: "总指挥 · Gemini 4 Carbon",
-    title: "总指挥 (Commander)",
+    label: "主会话",
+    title: "主会话",
     role: "general",
     provider: "antigravity",
     model: "gemini-4-carbon",
@@ -94,8 +94,8 @@ export const DEFAULT_ROLE_PRESETS = Object.freeze({
      builtin: true,
      enabled: true,
     id: "advisor_kimi",
-    label: "军师 A · Kimi K3.1 Pro",
-    title: "首席全景架构军师 (Kimi)",
+    label: "军师 · Kimi",
+    title: "军师 · Kimi",
     role: "design",
     provider: "kimi-code",
     model: "kimi-code/k3.1-pro",
@@ -112,8 +112,8 @@ export const DEFAULT_ROLE_PRESETS = Object.freeze({
      builtin: true,
      enabled: true,
     id: "advisor_codex",
-    label: "军师 B · GPT-6.2 Astra",
-    title: "深度逻辑推演军师 (Codex)",
+    label: "军师 · Codex",
+    title: "军师 · Codex",
     role: "advisor",
     provider: "codex",
     model: "gpt-6.2-astra",
@@ -130,8 +130,8 @@ export const DEFAULT_ROLE_PRESETS = Object.freeze({
      builtin: true,
      enabled: true,
     id: "advisor_claude",
-    label: "军师 C · Claude Opus 5.5",
-    title: "全栈与产品架构军师 (Claude)",
+    label: "军师 · Claude",
+    title: "军师 · Claude",
     role: "design",
     provider: "claude-code",
     model: "claude-opus-5-5",
@@ -148,8 +148,8 @@ export const DEFAULT_ROLE_PRESETS = Object.freeze({
      builtin: true,
      enabled: true,
     id: "executor_kimi",
-    label: "执行主力 · Kimi K3.1 Pro",
-    title: "大规模贯通执行官 (Kimi)",
+    label: "执行 · Kimi",
+    title: "执行 · Kimi",
     role: "implementation",
     provider: "kimi-code",
     model: "kimi-code/k3.1-pro",
@@ -166,8 +166,8 @@ export const DEFAULT_ROLE_PRESETS = Object.freeze({
      builtin: true,
      enabled: true,
     id: "executor_codex",
-    label: "执行攻坚 · GPT-6.2 Sol",
-    title: "系统与算法攻坚执行官 (Codex)",
+    label: "执行 · Codex",
+    title: "执行 · Codex",
     role: "implementation",
     provider: "codex",
     model: "gpt-6.2-sol",
@@ -184,8 +184,8 @@ export const DEFAULT_ROLE_PRESETS = Object.freeze({
      builtin: true,
      enabled: true,
     id: "executor_claude",
-    label: "全能执行 · Claude Opus 5.5",
-    title: "前后端小全能执行官 (Claude)",
+    label: "执行 · Claude",
+    title: "执行 · Claude",
     role: "implementation",
     provider: "claude-code",
     model: "claude-opus-5-5",
@@ -202,8 +202,8 @@ export const DEFAULT_ROLE_PRESETS = Object.freeze({
      builtin: true,
      enabled: true,
     id: "executor_hydrogen",
-    label: "执行前端/推演 · Gemini 4 Hydrogen",
-    title: "UI 与全栈极速执行官 (Hydrogen)",
+    label: "执行 · Antigravity",
+    title: "执行 · Antigravity",
     role: "implementation",
     provider: "antigravity",
     model: "gemini-4-hydrogen",
@@ -220,8 +220,8 @@ export const DEFAULT_ROLE_PRESETS = Object.freeze({
      builtin: true,
      enabled: true,
     id: "reviewer",
-    label: "审改终审官 · GPT-6.2 Astra",
-    title: "Defect-First 审改一体闭环",
+    label: "评审 · Codex",
+    title: "评审 · Codex",
     role: "review",
     provider: "codex",
     model: "gpt-6.2-astra",
@@ -1863,8 +1863,17 @@ function fallbackProfileKeys(activePresets, group) {
 }
 
 function validPreferredKey(activePresets, group, preferredKey, enabledKeys) {
-  const key = String(preferredKey || "");
-  return enabledKeys.includes(key) && activePresets?.[key]?.group === group ? key : enabledKeys[0] || null;
+  const key = typeof preferredKey === "string" ? preferredKey.trim() : "";
+  return Boolean(key) && enabledKeys.includes(key) && activePresets?.[key]?.group === group ? key : null;
+}
+
+function preferredKeyInput(source, fallback) {
+  return source && Object.hasOwn(source, "preferredKey") ? source.preferredKey : fallback;
+}
+
+export function cleanPresetDescription(value) {
+  const text = String(value ?? "").replace(/[\p{Cc}\u200b-\u200d\ufeff]+/gu, " ").replace(/\s+/g, " ").trim();
+  return Array.from(text).slice(0, 200).join("");
 }
 
 function migrateProfileKeys(activePresets, group, keys, legacyKeys = []) {
@@ -1881,7 +1890,7 @@ export function normalizeModeProfiles(rawProfiles, activePresets = DEFAULT_ROLE_
   const complexAdvisorSource = complexSource.advisor && typeof complexSource.advisor === "object" ? complexSource.advisor : null;
   const complexExecutorSource = complexSource.executor && typeof complexSource.executor === "object" ? complexSource.executor : null;
   const complexReviewerSource = complexSource.reviewer && typeof complexSource.reviewer === "object" ? complexSource.reviewer : null;
-  const curatorSource = complexSource.curator;
+  const curatorSource = complexSource.curator && typeof complexSource.curator === "object" ? complexSource.curator : null;
   const curatorKeys = curatorSource
     ? validProfileKeys(activePresets, "curator", curatorSource.enabledKeys, { includeDisabled: true })
     : fallbackProfileKeys(activePresets, "curator");
@@ -1891,12 +1900,12 @@ export function normalizeModeProfiles(rawProfiles, activePresets = DEFAULT_ROLE_
     ? validProfileKeys(activePresets, "executor", relayExecutorSource.enabledKeys, { includeDisabled: true })
     : migrateProfileKeys(activePresets, "executor", [], [legacyRelayKey, legacyExecutorDefault]);
   const relayPreferred = validPreferredKey(activePresets, "executor",
-    relayExecutorSource?.preferredKey || legacyExecutorDefault || legacyRelayKey || "executor_claude", relayKeys);
+    preferredKeyInput(relayExecutorSource, legacyExecutorDefault || legacyRelayKey || "executor_claude"), relayKeys);
   const complexExecutorKeys = complexExecutorSource
     ? validProfileKeys(activePresets, "executor", complexExecutorSource.enabledKeys, { includeDisabled: true })
     : fallbackProfileKeys(activePresets, "executor");
   const complexExecutorPreferred = validPreferredKey(activePresets, "executor",
-    complexExecutorSource?.preferredKey || legacyExecutorDefault || "executor_claude", complexExecutorKeys);
+    preferredKeyInput(complexExecutorSource, legacyExecutorDefault || "executor_claude"), complexExecutorKeys);
   const advisorKeys = complexAdvisorSource
     ? validProfileKeys(activePresets, "advisor", complexAdvisorSource.enabledKeys, { includeDisabled: true })
     : fallbackProfileKeys(activePresets, "advisor");
@@ -1915,7 +1924,7 @@ export function normalizeModeProfiles(rawProfiles, activePresets = DEFAULT_ROLE_
     complex: {
       curator: {
         enabledKeys: curatorKeys,
-        preferredKey: validPreferredKey(activePresets, "curator", curatorSource?.preferredKey || "curator_codex", curatorKeys),
+        preferredKey: validPreferredKey(activePresets, "curator", preferredKeyInput(curatorSource, "curator_codex"), curatorKeys),
       },
       advisor: {
         stageEnabled: complexAdvisorSource?.stageEnabled === undefined
@@ -1933,7 +1942,7 @@ export function normalizeModeProfiles(rawProfiles, activePresets = DEFAULT_ROLE_
           : Boolean(complexReviewerSource.stageEnabled),
         enabledKeys: reviewerKeys,
         preferredKey: validPreferredKey(activePresets, "reviewer",
-          complexReviewerSource?.preferredKey || legacy.memberPool?.reviewer?.defaultPresetKey || "reviewer", reviewerKeys),
+          preferredKeyInput(complexReviewerSource, legacy.memberPool?.reviewer?.defaultPresetKey || "reviewer"), reviewerKeys),
       },
     },
   };
@@ -1951,7 +1960,9 @@ export function mergeActivePresets(storedPresets = {}, deletedPresets = [], { ro
     if (!raw || typeof raw !== "object" || deleted.has(key)) continue;
     if (legacy && Object.hasOwn(DEFAULT_ROLE_PRESETS, key) && key !== "curator_codex") {
       const base = active[key];
-      active[key] = { ...base, ...structuredClone(raw), key, group: base.group, builtin: true };
+      const preset = { ...base, ...structuredClone(raw), key, group: base.group, builtin: true };
+      preset.description = cleanPresetDescription(preset.description);
+      active[key] = preset;
       continue;
     }
     if (!PRESET_KEY_RE.test(key) || RESERVED_PRESET_KEYS.has(key)) continue;
@@ -1963,6 +1974,7 @@ export function mergeActivePresets(storedPresets = {}, deletedPresets = [], { ro
       interactionMode: "default", isolation: "shared", description: "",
       ...structuredClone(raw), key, group, builtin: false,
     };
+    preset.description = cleanPresetDescription(preset.description);
     if (group === "curator") {
       Object.assign(preset, curatorRestrictions(preset.provider), { role: "curator" });
       preset.runtimeMode = preset.permissionMode;
@@ -1985,7 +1997,7 @@ export function buildInitialRosterFromProbe({ binaries = {}, catalog, hostBridge
       interactionMode: group === "advisor" ? "plan" : "default",
     };
   }
-  for (const [group, prefix] of [["advisor", "军师"], ["executor", "执行官"], ["reviewer", "终审官"], ["curator", "规范维护官"]]) {
+  for (const [group, prefix] of [["advisor", "军师"], ["executor", "执行"], ["reviewer", "评审"], ["curator", "规范维护"]]) {
     for (const [provider, suffix] of [["claude-code", "claude"], ["codex", "codex"], ["kimi-code", "kimi"], ["antigravity", "agy"]]) {
       if (group === "curator" && provider === "antigravity" && !hostBridgeAvailable) continue;
       if (!(binaryAvailable(binaries[provider]) || (provider === "antigravity" && (hostBridgeAvailable || binaryAvailable(binaries.agy))))) continue;
@@ -2035,9 +2047,9 @@ export function normalizeMemberPool(rawPool = {}, activePresets = DEFAULT_ROLE_P
   }
   return result;
 }
-export const MODE_PLAYBOOK_REVISION = 9;
+export const MODE_PLAYBOOK_REVISION = 11;
 export const INLINE_PLAIN_REPORT_RULE = "自然融合白话汇报取代段末白话:先讲效果,带机制/文件/结果/风险,禁口头禅,简答/子Agent豁免。";
-export function modeRosterSummary(profile, activePresets, { preferred = false, descriptionLimit = 20, compact = false } = {}) {
+export function modeRosterSummary(profile, activePresets, { preferred = false, descriptionLimit = 40, compact = false } = {}) {
   const keys = Array.isArray(profile?.enabledKeys) ? profile.enabledKeys : [];
   const sep = compact ? "," : "、";
   return keys.map(key => {
@@ -2045,7 +2057,7 @@ export function modeRosterSummary(profile, activePresets, { preferred = false, d
     const star = preferred && key === profile?.preferredKey ? "★" : "";
     const label = compact ? "" : preset?.label || key;
     const cleanDesc = String(preset?.description || "").replace(/[\s\p{Cc}\[\]｜|<>]+/gu, " ").trim();
-    const shortDesc = Array.from(cleanDesc).slice(0, Math.min(20, descriptionLimit)).join("").trimEnd();
+    const shortDesc = Array.from(cleanDesc).slice(0, Math.min(40, Math.max(0, descriptionLimit))).join("").trimEnd();
     const provider = normalizeProviderId(preset?.provider);
     let route = key;
     if (provider === "antigravity") {
@@ -2061,7 +2073,7 @@ export function modeRosterSummary(profile, activePresets, { preferred = false, d
     return compact ? `${star}${body}` : `${star}${label}[${body}]`;
   }).join(sep) || "无可用成员";
 }
-export function buildModePlaybook({ orchestrationMode, presetRevision = 0, presets, modeProfiles, memberPool, relayTargetPresetKey = "executor_codex", customPipelines = {}, specEnabled = false } = {}) {
+export function buildModePlaybook({ orchestrationMode, presetRevision = 0, presets, modeProfiles, memberPool, relayTargetPresetKey = "executor_codex", customPipelines = {}, specEnabled = false, backgroundExternalWait = false } = {}) {
   const mode = normalizeOrchestrationMode(orchestrationMode, "direct", customPipelines);
   const header = `<agent_tower_mode mode="${mode}" rev="${Number(presetRevision) || 0}">`;
   const end = "</agent_tower_mode>";
@@ -2077,11 +2089,12 @@ export function buildModePlaybook({ orchestrationMode, presetRevision = 0, prese
   const profile = normalizeModeProfiles(modeProfiles, activePresets, { memberPool, relayTargetPresetKey })[mode];
   const parallel = mode === "complex" || profile.executor.enabledKeys.length >= 2;
   const intent = mode === "relay"
-    ? "可用上限池 L0 问答/拍板/明确改动<=4核心文件(不含单测)0派直答、跑快检快测;L1 单域强耦合1人shared，禁拆源码与单测。点名→★(单兵/并派主力)，余轨按专长/空闲复用。"
-    : "可用上限池 L0 问答/拍板/<=2简单文件微调(不含单测)0派直答、跑快检快测;L1 状态机/跨模块或单域强耦合1人shared，禁拆源码与单测。点名→★(单兵/并派主力)，余轨按专长/空闲复用。";
+    ? "可用上限池 L0 问答/拍板/明确改动<=4核心文件(不含单测)0派直答、跑快检快测;L1 单域强耦合1人shared，禁拆源码与单测。点名→有★优先，无★按备注/专长/空闲选人。"
+    : "可用上限池 L0 问答/拍板/<=2简单文件微调(不含单测)0派直答、跑快检快测;L1 状态机/跨模块或单域强耦合1人shared，禁拆源码与单测。点名→有★优先，无★按备注/专长/空闲选人。";
   const worktree = 'L2 多个独立低耦合模块读agent-tower-plan，并派Worktree(先worktree_diff后合入清理)。禁为worktree_integrate绕开★宿主原生成员，走hostActions + workspace: "share"混编。';
   const followUp = "新单干净会话，返工thread_send，读finalReport(截断itemId+nextTextOffset续读)。";
   const curation = "spec/按用户要求派curator或spec_curation，targetPaths写审/readPaths只读。";
+  const externalWait = "外部等待=零耗后台：先执行hostActions，再用run_command(WaitMsBeforeAsync:500)挂waitCommand并休眠，勿轮询。";
   function render(group) {
     const lines = [mode === "relay" ? "[⚡ 简单模式]" : "复杂自定义模式", intent];
     if (parallel) lines.push(worktree);
@@ -2098,20 +2111,26 @@ export function buildModePlaybook({ orchestrationMode, presetRevision = 0, prese
     }
     lines.push(followUp);
     if (specEnabled === true) lines.push(curation);
+    if (backgroundExternalWait === true) lines.push(externalWait);
     return [header, ...lines, INLINE_PLAIN_REPORT_RULE, end].join("\n");
   }
   const summary = (descriptionLimit, compact = false) => render(name => modeRosterSummary(profile[name], activePresets, {
     preferred: name !== "advisor", descriptionLimit, compact,
   }));
   const budget = 1400;
-  const full = summary(20);
+  const full = summary(40);
   if (Buffer.byteLength(full) <= budget) return full;
-  for (const length of [8, 0]) {
-    const compact = summary(length, true);
-    if (Buffer.byteLength(compact) <= budget) return compact;
+  for (const length of [20, 8, 0]) {
+    const candidate = summary(length, length < 20);
+    if (Buffer.byteLength(candidate) <= budget) return candidate;
   }
   // Even IDs alone can exceed the budget. Refer to the complete authorized roster, never a partial ID.
   const digest = createHash("sha256").update(full).digest("hex").slice(0, 12);
+  if (backgroundExternalWait === true) {
+    return render(name => name === "executor"
+      ? `各组见 orchestrator_capabilities 的 activeMode.groups.*.enabledKeys (${digest})`
+      : "同上");
+  }
   return render(name => `见 orchestrator_capabilities 的 activeMode.groups.${name}.enabledKeys (${digest})`);
 }
 export function roleMemberGroup(role) {
@@ -2180,7 +2199,8 @@ export function resolveRoleTarget({ role, presetKey, target, presets, deletedPre
   const profiles = normalizeModeProfiles(modeProfiles, activePresets);
   const mode = normalizeOrchestrationMode(orchestrationMode);
   const profile = mode === "relay" && group !== "curator" ? profiles.relay[group] : profiles.complex[group];
-  const basePreset = explicitPreset || activePresets[group === "curator" ? profile?.preferredKey : profile?.enabledKeys[0]];
+  const defaultKey = group === "curator" ? profile?.preferredKey ?? profile?.enabledKeys[0] : profile?.enabledKeys[0];
+  const basePreset = explicitPreset || (defaultKey && activePresets[defaultKey]);
   const explicitProviderRaw = target?.provider || target?.driverKind || target?.providerInstanceId || target?.instanceId;
   const requestedModel = typeof target?.model === "string" ? target.model.trim() : "";
   if (!basePreset && !explicitProviderRaw && !requestedModel) {

@@ -220,6 +220,7 @@ export function createHostSyncModule(ctx) {
         hostConversationId: cleanConvId,
         rootConversationId: rootConvId,
         memberName: shortName,
+        ...(activePreset?.label ? { memberLabel: activePreset.label } : {}),
         isSwarmMember: Boolean(isSwarmMember || existing?.meta?.isSwarmMember),
         ...(swarmState ? { swarmState } : {}),
         ...(claimed ? { handoffId: claimed.handoffId, nativeKind: claimed.nativeKind,

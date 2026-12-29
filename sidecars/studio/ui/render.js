@@ -5,7 +5,7 @@
 import { state, syncActiveTargetThread } from './state.js';
 
 /* ========================================================================
- * 10. UI 渲染引擎（Swarm 风格单栏 + 5 大核心视图）
+ * 10. UI 渲染引擎（协作区子视图 + 统一设置中心）
  * ======================================================================== */
 export function scheduleRender() {
   if (state.renderScheduled) return;
@@ -18,8 +18,8 @@ export function scheduleRender() {
 
 /**
  * 视图注册表：由组合入口 app.js 在启动时注入具体渲染函数（render.js 不反向 import 任何视图模块）。
- * - chrome：每帧按序刷新的顶栏 / 标签 / 停发条 / 告警横幅 / 待批横幅；
- * - main：按 state.activeView 选择的主视图；drawer：成员详情抽屉；composer：底部输入栏。
+ * - chrome：每帧按序刷新的顶栏 / 双区导航 / 停发条 / 告警横幅 / 待批横幅；
+ * - main：按 state.activeView 选择的主视图（board / members / diff / settings）；drawer：成员详情抽屉；composer：底部输入栏。
  */
 const viewRegistry = { chrome: [], main: {}, drawer: null, composer: null };
 
@@ -61,9 +61,10 @@ export function renderSystemUpdateBadge() {
   badge.hidden = !visible;
   if (!visible) return;
   const displayVersion = version.startsWith('v') ? version : `v${version}`;
-  const label = `⬆ ${displayVersion}`;
-  if (badge.textContent !== label) badge.textContent = label;
+  const versionLabel = document.getElementById('topbar-update-version');
+  if (versionLabel && versionLabel.textContent !== displayVersion) versionLabel.textContent = displayVersion;
   badge.title = `发现 ${displayVersion}，点击查看版本与更新说明`;
+  badge.setAttribute('aria-label', badge.title);
 }
 
 export function resetBoardFollow() {
@@ -74,7 +75,7 @@ export function resetBoardFollow() {
 
 export function scrollMainToBottom() {
   const area = document.getElementById('studio-main');
-  if (!area || state.activeView !== 'board') return;
+  if (!area || state.activeView !== 'board' || state.collabTab !== 'record') return;
   area.scrollTop = area.scrollHeight;
   updateJumpLatestButtonVisibility();
 }
@@ -84,5 +85,5 @@ export function updateJumpLatestButtonVisibility() {
   const jumpBtn = document.getElementById('btn-jump-latest');
   if (!area || !jumpBtn) return;
   const dist = area.scrollHeight - area.scrollTop - area.clientHeight;
-  jumpBtn.hidden = dist < 120 || state.activeView !== 'board';
+  jumpBtn.hidden = dist < 120 || state.activeView !== 'board' || state.collabTab !== 'record';
 }

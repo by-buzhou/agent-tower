@@ -166,7 +166,7 @@ export async function rpcCall(method, params = {}) {
 /** 结构化错误码 → 面向用户的中文提示（未知错误码回落原始错误文案）。 */
 const RPC_ERROR_HINTS = {
   PRESET_REVISION_CONFLICT: '成员配置已被其他窗口更新，已合并最新配置',
-  LOCKED_DEFAULT_UNAVAILABLE: '首选 ★ 成员不可用：请在配置页「角色路由」阵容中勾选并点选另一名成员为 ★',
+  LOCKED_DEFAULT_UNAVAILABLE: '首选成员不可用：请在设置「成员与分工」对应模式中勾选另一名首选成员',
   BUILTIN_PRESET_DELETE_FORBIDDEN: '守护进程版本较旧，暂不支持删除该成员：请升级AgentTower后重试，或先在阵容中取消勾选',
   INVALID_PRESET_KEY: '成员键需以小写字母开头，仅含小写字母/数字/下划线/连字符（3~64 位），且不可使用系统保留词',
   MEMBER_SELECTION_REQUIRED: '当前阵容需要主会话显式点选成员：请传入已勾选成员的 presetKey，或在配置页勾选并设置 ★ 首选',
@@ -175,10 +175,10 @@ const RPC_ERROR_HINTS = {
   REVIEW_POOL_EMPTY: '复杂阵容审核阶段未勾选评审官：请在配置页勾选评审官，或确认降级为主会话自审',
   MODE_SINGLE_MEMBER_REQUIRED: '当前模式仅允许单线派发 1 名成员，如需并行批派请切换为「简单模式」或「复杂自定义」',
   MODE_REVIEW_NOT_ALLOWED: '当前模式由主会话自行验收，如需独立终审请切换为「复杂自定义」并开启审核阶段',
-  PRESET_DISABLED: '所选成员未勾选进当前模式阵容，请在配置页「角色路由」勾选或改选其他成员',
+  PRESET_DISABLED: '所选成员未加入当前模式分工，请在「设置 → 成员与分工」勾选或改选其他成员',
   POLICY_REVISION_CONFLICT: '对话模式已在其他窗口变更，已刷新为最新状态',
-  host_direct_only: '当前对话处于 ⚡ 直出模式，已拦截派发',
-  project_disabled: '当前项目处于 🍃 纯原生透传模式（未启用 AgentTower 接管），请在顶栏胶囊或「项目配置 → 会话与缓存」开启接管后重试',
+  host_direct_only: '当前对话处于直出模式，已拦截派发',
+  project_disabled: '当前项目未启用 AgentTower（原生透传），请在顶栏模式条或「设置 → 项目协作」开启接管后重试',
   // v0.2.0 项目规范（Spec）
   SPEC_NOT_FOUND: '未找到该项目规范，可能已被删除或改名，请点击 ↻ 刷新列表',
   SPEC_BUDGET_EXCEEDED: '规范正文超出 16 KiB 内联预算，已降级为必读路径指引',
@@ -227,8 +227,7 @@ export function armOrConfirm(confirmKey, promptMsg) {
 
 /** 存在未发送草稿 / 未保存配置 / 正在输入或刷新已开始时禁止热刷新（重载会丢失用户输入）。 */
 function assetReloadBlocked() {
-  const unsent = ['comp-prompt-input','disp-title','disp-prompt','council-topic-input','review-focus-input'].some(id => document.getElementById(id)?.value.trim()) ||
-    state.batchDrafts.some(row => row.title?.trim() || row.prompt?.trim()) ||
+  const unsent = document.getElementById('comp-prompt-input')?.value.trim() ||
     [...document.querySelectorAll('[data-at-draft]')].some(el => el.value.trim());
   // dirtyMemberPool 为历史遗留字段（状态仓从未初始化）：必须可选链读取，否则新哈希到达时抛 TypeError 连带 Bootstrap 应用失败
   return Boolean(unsent || state.latestAssetHash === state.loadedAssetHash || state.reloadStarted || state.uiRenderFrozen || state.dirtyPresets.size || state.dirtyModeProfiles.size || state.dirtyMemberPool?.size || state.dirtyRelayTarget || state.pendingDeletes.size || state.pendingResets.size || state.presetSaving ||
@@ -304,12 +303,17 @@ export async function relayHostActionPrompts(res) {
   const actions = Array.isArray(res?.hostActions) && res.hostActions.length
     ? res.hostActions
     : res?.hostAction ? [res.hostAction] : [];
-  const promptText = actions.map(a => a?.hostPrompt).filter(Boolean).join('\n\n');
-  if (!promptText.trim()) {
-    if (requiresHostDispatch(res)) showToast('宿主代派回执缺少投递指令', 'error');
-    return 0;
+  const prompts = actions.map(a => a?.hostPrompt).filter(prompt => typeof prompt === 'string' && prompt.trim());
+  if (!prompts.length) {
+    if (actions.length || requiresHostDispatch(res)) {
+      showToast('宿主代派回执缺少投递指令', 'error');
+      return { attempted: actions.length || 1, delivered: 0 };
+    }
+    return { attempted: 0, delivered: 0 };
   }
-  return (await relayHostPrompt(promptText)) === 'failed' ? 0 : actions.length;
+  const outcome = await relayHostPrompt(prompts.join('\n\n'));
+  const delivered = outcome === 'failed' ? 0 : prompts.length;
+  return { attempted: actions.length, delivered };
 }
 
 export async function relayHostActions(res) {

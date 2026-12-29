@@ -56,7 +56,7 @@ export async function handleTwoStageCancel(threadId, incidentRunId) {
     if (force) {
       clearInterruptTracker(threadId);
       recomputeScopedStats();
-      showToast('⚡ 已强制终止子进程树', 'success');
+      showToast('已强制终止子进程树', 'success');
       return;
     }
     showToast('已发送优雅中断信号 (2 秒未停可点击强制终止)...');
@@ -112,19 +112,23 @@ export async function respondToRequest(req, payload) {
 async function saveGlobalBoolean(field, savingField) {
   if (typeof state[savingField] === 'boolean') return false;
   const next = !(state[field] === true);
-  const statusEl = field === 'defaultExternalSessionVisible' ? document.getElementById('default-external-session-save-status') : null;
+  const statusId = field === 'defaultExternalSessionVisible' ? 'default-external-session-save-status'
+    : field === 'backgroundExternalWait' ? 'background-external-wait-save-status' : '';
+  const statusEl = statusId ? document.getElementById(statusId) : null;
   state[savingField] = next;
   if (statusEl) statusEl.textContent = '保存中…';
   scheduleRender();
   try {
     const res = await rpcCall('saveSettings', { scope: 'global', [field]: next });
-    applySessionAndUpdatePayload(res || {});
     const saved = res?.settings?.[field] ?? res?.[field];
-    state[field] = typeof saved === 'boolean' ? saved : next;
+    // A different switch may have received a newer broadcast while this save was pending.
+    applySessionAndUpdatePayload({ settings: { [field]: typeof saved === 'boolean' ? saved : next } });
     if (statusEl) statusEl.textContent = '已保存 ✓';
     showToast(field === 'defaultExternalSessionVisible'
       ? (next ? '新任务默认在外部客户端保留会话' : '新任务默认隐藏外部会话，塔台内追问不受影响')
-      : (next ? '已开启自动检测新版本' : '已关闭自动检测新版本'), 'success');
+      : field === 'backgroundExternalWait'
+        ? (next ? '已开启「在后台等待外部子任务」' : '已关闭「在后台等待外部子任务」')
+        : (next ? '已开启自动检测新版本' : '已关闭自动检测新版本'), 'success');
     return true;
   } catch (err) {
     if (statusEl) statusEl.textContent = `保存失败：${describeRpcError(err)}`;
@@ -138,6 +142,10 @@ async function saveGlobalBoolean(field, savingField) {
 
 export async function toggleDefaultExternalSessionVisible() {
   return saveGlobalBoolean('defaultExternalSessionVisible', 'defaultExternalSessionSaving');
+}
+
+export async function toggleBackgroundExternalWait() {
+  return saveGlobalBoolean('backgroundExternalWait', 'backgroundExternalWaitSaving');
 }
 
 export async function toggleAutoCheckUpdates() {

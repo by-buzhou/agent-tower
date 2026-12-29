@@ -33,6 +33,7 @@ export function syncComposerSelects() {
 
 // 底栏目标为宿主原生桥接线程：权限由宿主主窗口管理，仅展示禁用的 host-default
 export function isComposerNativeHostTarget() {
+  if (document.getElementById('comp-ephemeral-chk')?.checked) return false;
   const t = state.selectedThreadId ? state.threadsMap.get(state.selectedThreadId) : null;
   return Boolean(t?.isNativeHost) && normalizeProviderId(state.composer.provider) === 'antigravity';
 }
@@ -78,14 +79,14 @@ function modelOptions(providerId, selectedModel) {
   const p = state.providers.find(p => p.id === normalizeProviderId(providerId));
   if (!p) return [];
   const options = [];
-  if (p.id !== 'antigravity') options.push({ value: ROUTER_DEFAULT_MODEL, label: '🔗 跟随客户端默认' +
+  if (p.id !== 'antigravity') options.push({ value: ROUTER_DEFAULT_MODEL, label: '跟随客户端默认' +
     (p.configDefaultModel ? ` (当前: ${shortenModelName(p.configDefaultModel)})` : ' (CC Switch / config.toml)') });
   if (selectedModel && !p.disabledModelIds?.has(selectedModel) && (p.id !== 'antigravity' || isAllowedAgySubagentModel(selectedModel)) &&
       ![ROUTER_DEFAULT_MODEL, CUSTOM_MODEL_PROMPT_VALUE].includes(selectedModel) && !p.models.some(m => m.id === selectedModel)) {
-    options.push({ value: selectedModel, label: `📌 自定义: ${selectedModel}` });
+    options.push({ value: selectedModel, label: `自定义：${selectedModel}` });
   }
   options.push(...p.models.map(m => ({ value: m.id, label: m.name, group: m.group })),
-    { value: CUSTOM_MODEL_PROMPT_VALUE, label: '✏️ 手动输入自定义模型 ID...' });
+    { value: CUSTOM_MODEL_PROMPT_VALUE, label: '手动输入自定义模型 ID…' });
   return options;
 }
 function optionsHtml(options, selected) {
@@ -120,7 +121,7 @@ function getAvailableEffortsForSelection(prov, modelId) {
 function effortOptions(id, model) {
   const p = state.providers.find(p => p.id === normalizeProviderId(id));
   const options = getAvailableEffortsForSelection(p, model).map(e => ({ value: e, label: EFFORT_LABELS[e] || e }));
-  if (p && p.id !== 'antigravity' && !options.some(o => o.value === INHERIT_EFFORT)) options.unshift({ value: INHERIT_EFFORT, label: '🔗 跟随默认' + (p.configDefaultEffort ? ` (当前: ${p.configDefaultEffort})` : '') });
+  if (p && p.id !== 'antigravity' && !options.some(o => o.value === INHERIT_EFFORT)) options.unshift({ value: INHERIT_EFFORT, label: '跟随默认' + (p.configDefaultEffort ? ` (当前: ${p.configDefaultEffort})` : '') });
   return options;
 }
 export function buildEffortOptionsHtml(id, model, effort) { return optionsHtml(effortOptions(id, model), effort); }

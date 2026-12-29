@@ -22,11 +22,25 @@ function pickFirstHostWorkspace(uris) {
 
 let hostWorkspaceSeq = 0;
 
+function resetProjectControls() {
+  state.closeCustomSelect?.();
+  state.pendingConfirms.clear();
+  state.pendingSettingsFocus = null;
+  state.rosterView = 'overview';
+  state.rosterMemberKey = '';
+  document.getElementById('role-presets-grid')?.replaceChildren?.();
+  const cmBd = document.getElementById('custom-model-modal-backdrop');
+  if (cmBd) cmBd.hidden = true;
+  state.customModelPrompt = null;
+}
+
 export function applyHostWorkspaceChange(uris) {
   hostWorkspaceSeq++;
   const workspace = pickFirstHostWorkspace(uris);
   if (workspace === state.workspace) return;
+  resetProjectControls();
   state.workspace = workspace;
+  scheduleRender();
   void loadBootstrap().catch(() => {});
 }
 
@@ -277,13 +291,24 @@ function applySessionCollections(data, worktreeSeq) {
       const nr = normalizeRuntimeRequest(r);
       if (nr && nr.status === 'pending') upsertPendingRequest(nr);
     }
+    if (!state.bootstrapLoaded && state.rootConversationId) {
+      const key = `at-answers:${state.rootConversationId}`;
+      try {
+        const raw = sessionStorage.getItem(key);
+        sessionStorage.removeItem(key);
+        for (const [id, answers] of JSON.parse(raw || '[]')) {
+          if (state.pendingRequests.get(id)?.kind === 'question') state.pendingFormDrafts.set(id, new Map(answers));
+        }
+      } catch { /* 受限存储下仍可在面板内切页与刷新 */ }
+    }
   }
 
-  if (state.activeView === 'diff') {
-    void refreshWorktreesList();
-  } else if (worktreeSeq === state.worktreeListSeq && Array.isArray(data.worktrees)) {
+  // Bootstrap 不含文件统计和归档成员的遗留分支，避免用精简快照抹去已展开的 Diff。
+  const needsFiles = state.activeView === 'diff' || (state.activeView === 'board' && state.collabTab === 'current');
+  if ((!needsFiles || !state.worktrees.length) && worktreeSeq === state.worktreeListSeq && Array.isArray(data.worktrees)) {
     state.worktrees = data.worktrees.map((w, i) => normalizeWorktree(w, i)).filter(Boolean);
   }
+  if (needsFiles && worktreeSeq === state.worktreeListSeq) void refreshWorktreesList();
 
   if (Array.isArray(data.boardMessages)) {
     state.boardMessages = data.boardMessages.map((m, i) => normalizeBoardMessage(m, i)).filter(Boolean);
@@ -546,7 +571,7 @@ export function ensureDispatchAllowedInteractive() {
     return false;
   }
   if (!isProjectEnabled()) {
-    showToast('当前项目处于 🍃 纯原生透传模式（未启用 AgentTower 接管），请先点击顶栏胶囊开启接管并选择编排模式', 'error');
+    showToast('当前项目未启用 AgentTower（原生透传），请先点击顶栏模式条开启接管并选择协作模式', 'error');
     return false;
   }
   if (isConversationDispatchEnabled()) return true;
@@ -972,7 +997,7 @@ function applySingleEvent(evt) {
       : data.result?.cleanedUp && data.result.worktreePath ? [data.result.worktreePath] : [];
     for (const cleanedPath of cleanedPaths) removeLocalWorktreeByPath(cleanedPath);
     // 合入 / 清理后由后端快照把卡片平滑转入「本对话做过的活」；停留工区页时任何变动都即时刷新
-    if (cleanedPaths.length || data.integrated || data.cleaned || state.activeView === 'diff') void refreshWorktreesList();
+    if (cleanedPaths.length || data.integrated || data.cleaned || state.activeView === 'diff' || (state.activeView === 'board' && state.collabTab !== 'record')) void refreshWorktreesList();
     else state.worktreeListSeq++;
     if (cleanedPaths.length || data.cleaned || (data.integrated && !data.worktree)) return;
     const nw = normalizeWorktree(data.worktree ? { threadId: data.threadId, rootConversationId: data.rootConversationId, ...data.worktree } : data);
@@ -1399,13 +1424,40 @@ export function hasAnyActiveRun() {
  * 8. 核心业务交互：单会话切换重置、归档删除、Composer、工作流
  * ======================================================================== */
 export async function resetForConversation(nextConvId) {
+  resetProjectControls();
   for (const note of document.querySelectorAll?.('.worktree-preparation') || []) note.remove();
   state.conversationEpoch++;
+  state.bootstrapLoaded = false;
   pollErrorCount = 0;
   state.bootstrapSeq++;
   state.archivedThreadIds.clear();
   state.hydratingThreadIds = new Set();
   state.manualTarget = false;
+  state.composerExpanded = false;
+  state.composerPopoverOpen = false;
+  state.composerTargetThreadId = '';
+  state.composerIntent = '';
+  state.taskDetailThreadId = '';
+  state.currentWorktreeDetailId = '';
+  state.pendingCenterOpen = false;
+  state.pendingCenterPage = false;
+  state.pendingFormDrafts.clear();
+  state.currentListScrollTop = 0;
+  state.completedTasksOpen = false;
+  state.boardConclusionsOnly = false;
+  if (state.activeView === 'members' || state.activeView === 'diff') state.activeView = 'board';
+  state.queuePanelOpen = false;
+  state.searchOpen = false;
+  state.boardSearch = '';
+  state.rosterReturnToCollab = null;
+  state.collabTab = 'current';
+  state.recordTab = 'activity';
+  for (const id of ['comp-ephemeral-chk', 'chk-fresh-context']) {
+    const input = document.getElementById(id);
+    if (input) input.checked = false;
+  }
+  state.topbarMoreOpen = false;
+  state.settingsMobileDetail = false;
   resetBoardFollow();
   state.activeConversationId = String(nextConvId || '');
   state.conversationUnbound = !state.activeConversationId;
@@ -1459,19 +1511,11 @@ export async function resetForConversation(nextConvId) {
   state.expandedPrompts.clear();
   state.selectedDiffFile = '';
   state.currentWorktreeDiff = null;
-  state.batchDrafts = [];
   state.retryContext = null;
-  for (const id of ['dispatch-drawer-backdrop', 'retry-modal-backdrop', 'council-modal-backdrop', 'review-modal-backdrop']) {
-    const modal = document.getElementById(id);
-    if (modal) modal.hidden = true;
-  }
-  for (const id of ['comp-prompt-input', 'disp-prompt', 'disp-title', 'review-focus-input', 'council-topic-input']) {
-    const input = document.getElementById(id);
-    if (input) input.value = '';
-  }
-  const cmBd = document.getElementById('custom-model-modal-backdrop');
-  if (cmBd) cmBd.hidden = true;
-  state.customModelPrompt = null;
+  const retryModal = document.getElementById('retry-modal-backdrop');
+  if (retryModal) retryModal.hidden = true;
+  const compPromptInput = document.getElementById('comp-prompt-input');
+  if (compPromptInput) compPromptInput.value = '';
   closeMemberDrawer();
   recomputeScopedStats();
   scheduleRender();

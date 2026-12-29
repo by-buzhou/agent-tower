@@ -2,30 +2,56 @@
  * AgentTower Studio — 底部输入栏、队列条、顶栏编排模式胶囊 / 浮层、直出冻结横幅与健康告警横幅 (`ui/composer.js`)
 
  */
+
+
+
+
+
+
+
+
+
+
+
+
+
 import { deriveInteractionMode, normalizePermissionForProvider } from './permissions.js';
 import { escapeHtml, formatCompactNumber, formatExactNumber } from './format.js';
 import { setText } from './dom-guards.js';
-import { MEMBER_GROUPS, ORCHESTRATION_MODE_META, STATUS_LABELS, activeGroupMembers, applyThreadToComposerConfig, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, getEffectiveConversationId, getEffectiveCwd, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isModeStageEnabled, isNonDispatchMode, isPassthroughUi, isProjectEnabled, isStatusActive, modeRosterSummary, normalizeModeId, normalizeProjectConfig, normalizeStatus, orchestrationModeMeta, recomputeScopedStats, shouldShowPassthroughGuide, state } from './state.js';
+import { MEMBER_GROUPS, ORCHESTRATION_MODE_META, STATUS_LABELS, activeGroupMembers, applyThreadToComposerConfig, currentOrchestrationMode, currentProjectConfig, currentProjectWorkspace, getEffectiveConversationId, getEffectiveCwd, getScopedRequests, getScopedThreads, getScopedWorktrees, isConversationCollaborationEmpty, isNonDispatchMode, isPassthroughUi, isProjectEnabled, isStatusActive, modeRosterSummary, normalizeModeId, normalizeProjectConfig, normalizeStatus, orchestrationModeMeta, recomputeScopedStats, shouldShowPassthroughGuide, state, actionableSpecProposal, currentSpecCuration, isProjectSpecEnabled } from './state.js';
 import { scheduleRender } from './render.js';
 import { describeRpcError, isEmbeddedHost, relayHostActions, requiresHostDispatch, rpcCall, showToast } from './net.js';
 import { normalizeQueueItem, normalizeThread, normalizeTurnItem, presetDispatchRoute, shortMemberName, threadCancelCapability } from './normalize.js';
 import { cancelButtonLabel, formatEffortDisplay, formatModelDisplay, formatProviderBadge, renderRuntimeRequestCard } from './widgets.js';
 import { syncComposerSelects } from './options.js';
 import { UNBOUND_CONVERSATION_HINT, acceptOpenIncidents, applyConversationPolicyPayload, ensureDispatchAllowedInteractive, hydrateThreadDetails, isConversationDispatchEnabled, loadBootstrap, refreshThreadsList } from './stream.js';
-import { buildBoardPosts } from './board-view.js';
+import { getCurrentWorkbenchModel } from './board-view.js';
 import { applyActiveModePayload, ensurePresetsSaved } from './presets.js';
-
-export function focusThreadInComposer(threadId, openPopover = false) {
+export function focusThreadInComposer(threadId, openPopover = false, intent = '') {
   const t = state.threadsMap.get(threadId);
   if (!t) return;
   state.selectedThreadId = threadId;
+  state.composerTargetThreadId = threadId;
+  state.composerIntent = intent || (isStatusActive(t.status) ? 'steer' : 'continue');
   state.manualTarget = true;
+  const ephemeral = document.getElementById('comp-ephemeral-chk');
+  if (ephemeral) ephemeral.checked = false;
   applyThreadToComposerConfig(t);
   state.composerPopoverOpen = Boolean(openPopover);
+  state.composerExpanded = true;
+  state.queuePanelOpen = false;
   syncComposerSelects();
+  renderComposerState();
   scheduleRender();
   const input = document.getElementById('comp-prompt-input');
   input?.focus();
+}
+
+export function closeComposerPanel() {
+  state.composerExpanded = false;
+  state.composerPopoverOpen = false;
+  renderComposerState();
+  scheduleRender();
 }
 
 /**
@@ -87,15 +113,15 @@ export async function handleSetOrchestrationMode(nextMode, { cancelRunning = fal
     if (res?.activeMode && typeof res.activeMode === 'object') applyActiveModePayload(res.activeMode);
     if (cancelRunning && res?.cancelledCount) {
       await refreshThreadsList();
-      showToast(`${mode === 'passthrough' ? '🍃 已切为原生透传模式' : '⏸ 已切为直出模式'}并中断 ${res.cancelledCount} 项在途子任务`, 'success');
+      showToast(`${mode === 'passthrough' ? '已切为原生透传模式' : '已切为直出模式'}并中断 ${res.cancelledCount} 项在途子任务`, 'success');
     } else if (shouldEnableProject === true) {
       showToast(`已开启本项目接管并切为「${meta.name}」`, 'success');
     } else if (mode === 'passthrough') {
-      showToast('🍃 已切为原生透传模式：当前对话零注入，宿主内置子 Agent 全部放行', 'success');
+      showToast('已切为原生透传模式：当前对话零注入，宿主内置子 Agent 全部放行', 'success');
     } else if (mode === 'direct') {
-      showToast('⏸ 已切为直出模式：主会话独立作答，子 Agent 派发已关闭、待出队队列已冻结', 'success');
+      showToast('已切为直出模式：主会话独立作答，子 Agent 派发已关闭、待出队队列已冻结', 'success');
     } else {
-      showToast(`⚡ 已切换为「${meta.name}」`, 'success');
+      showToast(`已切换为「${meta.name}」`, 'success');
     }
     scheduleRender();
     return true;
@@ -152,8 +178,8 @@ export async function handleSetProjectEnabled(enabled, { cancelRunning = false }
     if (res?.activeMode && typeof res.activeMode === 'object') applyActiveModePayload(res.activeMode);
     showToast(
       next
-        ? '已开启本项目 AgentTower 接管（可在顶栏切换直出 / 简单 / 复杂模式）'
-        : '已停用本项目接管，恢复 🍃 纯原生透传（零注入、放行宿主原生子 Agent）',
+        ? '已开启本项目 AgentTower 接管（可在顶栏模式条切换协作模式）'
+        : '已停用本项目接管，恢复原生透传（零注入、放行宿主原生子 Agent）',
       'success'
     );
     return true;
@@ -313,7 +339,7 @@ export async function handleDismissHealthIncident(incidentId, dismissAll = false
 
 /** 派发闸门直出回复（bypassed）：统一提示文案（不重试、不启动任何子 Agent）。 */
 export function showDispatchBypassedToast(res) {
-  showToast(res?.summary || '当前对话处于 ⚡ 直出模式（子 Agent 派发已关闭），本次未启动任何任务，输入已保留。', 'error');
+  showToast(res?.summary || '当前对话处于直出模式（子 Agent 派发已关闭），本次未启动任何任务，输入已保留。', 'error');
 }
 
 export async function handleComposerSubmit(mode = 'auto') {
@@ -327,14 +353,26 @@ export async function handleComposerSubmit(mode = 'auto') {
     return;
   }
 
+  const targetId = state.selectedThreadId;
+  const stillOnTarget = () => epoch === state.conversationEpoch && targetId === state.selectedThreadId;
+  const collapseAfterSubmit = () => {
+    if (stillOnTarget() && !inputEl.value) closeComposerPanel();
+  };
+  const ephemeral = Boolean(document.getElementById('comp-ephemeral-chk')?.checked);
   if (!state.bootstrapLoaded && state.bootstrapPromise) {
     await Promise.race([state.bootstrapPromise, new Promise(r => setTimeout(r, 1500))]).catch(() => {});
   }
   if (!(await ensurePresetsSaved()) || epoch !== state.conversationEpoch) return;
+  // 等阵容保存期间，用户可能已改写草稿、换了收件人或再次按下发送。
+  if (inputEl.value.trim() !== text || targetId !== state.selectedThreadId ||
+      ephemeral !== Boolean(document.getElementById('comp-ephemeral-chk')?.checked)) return;
 
   const freshContext = Boolean(document.getElementById('chk-fresh-context')?.checked);
-  const ephemeral = Boolean(document.getElementById('comp-ephemeral-chk')?.checked);
   const activeThread = !ephemeral && state.selectedThreadId ? state.threadsMap.get(state.selectedThreadId) : null;
+  if (!ephemeral && !activeThread && (targetId || (state.composerExpanded && state.composerTargetThreadId))) {
+    showToast('收件人已离开当前对话，请重新选择发送目标。', 'error');
+    return;
+  }
   const effectiveCwd = getEffectiveCwd();
   const permissionMode = normalizePermissionForProvider(state.composer.provider, state.composer.permissionMode);
   const interactionMode = deriveInteractionMode(permissionMode);
@@ -346,7 +384,7 @@ export async function handleComposerSubmit(mode = 'auto') {
   const steerPermissionFields = mode === 'steer' && activeThread && permissionMode === activePermissionMode ? {} : permissionFields;
   let snapshot = null;
   const restoreDraft = () => {
-    if (epoch === state.conversationEpoch && inputEl && !inputEl.value) inputEl.value = text;
+    if (stillOnTarget() && !inputEl.value) inputEl.value = text;
   };
   // 乐观更新回滚：派发被闸门拦截或请求失败时恢复成员时间线 / 队列 / 状态
   const rollback = () => {
@@ -392,12 +430,14 @@ export async function handleComposerSubmit(mode = 'auto') {
         return;
       }
       if (requiresHostDispatch(res)) {
-        if (!(await relayHostActions(res))) restoreDraft();
+        const relayed = await relayHostActions(res);
+        if (!relayed.delivered) restoreDraft();
+        else collapseAfterSubmit();
         return;
       }
       const newTid = String(res?.threadId || res?.thread?.id || res?.id || '');
       if (newTid) {
-        if (ephemeral) document.getElementById('comp-ephemeral-chk').checked = false;
+        if (ephemeral && stillOnTarget()) document.getElementById('comp-ephemeral-chk').checked = false;
         state.threadsMap.set(
           newTid,
           normalizeThread(
@@ -419,11 +459,12 @@ export async function handleComposerSubmit(mode = 'auto') {
             }
           )
         );
-        state.selectedThreadId = newTid;
         state.boardNeedsAutoScroll = true;
         void hydrateThreadDetails(newTid);
       }
       recomputeScopedStats();
+      collapseAfterSubmit();
+      if (newTid && stillOnTarget() && !inputEl.value) state.selectedThreadId = newTid;
       scheduleRender();
       showToast('已启动新协作线程', 'success');
       return;
@@ -485,15 +526,21 @@ export async function handleComposerSubmit(mode = 'auto') {
     }
     if (requiresHostDispatch(sendRes)) {
       rollback();
-      if (!(await relayHostActions(sendRes))) restoreDraft();
+      const relayed = await relayHostActions(sendRes);
+      if (!relayed.delivered) restoreDraft();
+      else collapseAfterSubmit();
       return;
     }
 
     const sendAction = sendRes?.action;
     if (sendAction === 'queued') {
-      activeThread.items = activeThread.items.filter((item) => item.id !== snapshot.optimisticItemId);
-      activeThread.status = snapshot.status;
-      activeThread.startedAt = snapshot.startedAt;
+      if (snapshot.optimisticItemId) {
+        activeThread.items = activeThread.items.filter((item) => item.id !== snapshot.optimisticItemId);
+        if (activeThread.status === 'running' && activeThread.startedAt === snapshot.optimisticStartedAt) {
+          activeThread.status = snapshot.status;
+          activeThread.startedAt = snapshot.startedAt;
+        }
+      }
       if (Array.isArray(sendRes?.queue)) {
         activeThread.queue = sendRes.queue.map((q, i) => normalizeQueueItem(q, i)).filter(Boolean);
       } else if (mode !== 'queue') {
@@ -507,13 +554,14 @@ export async function handleComposerSubmit(mode = 'auto') {
       if (Array.isArray(sendRes?.queue)) {
         activeThread.queue = sendRes.queue.map((q, i) => normalizeQueueItem(q, i)).filter(Boolean);
       }
-      if (sendAction === 'steered_live') showToast('⚡ Steer 即时纠偏指令已注入当前回合', 'success');
+      if (sendAction === 'steered_live') showToast('Steer 即时纠偏指令已注入当前回合', 'success');
       else if (sendAction === 'steering_restart') showToast('↻ 当前引擎不支持热注入，已中断本轮并带新指令重启续跑', 'success');
       else if (sendAction === 'started' || sendAction === 'completed') showToast('已启动续聊回合', 'success');
       else if (mode === 'queue') showToast('已排入待发队列', 'success');
-      else if (mode === 'steer') showToast('⚡ Steer 指令已发送，等待成员状态同步', 'info');
+      else if (mode === 'steer') showToast('Steer 指令已发送，等待成员状态同步', 'info');
       else showToast('已发送续聊指令', 'success');
     }
+    collapseAfterSubmit();
     scheduleRender();
   } catch (err) {
     if (epoch !== state.conversationEpoch) return;
@@ -558,7 +606,7 @@ export async function handleQueueAction(threadId, action, queueItem, extra = {})
       if (res?.steerResult?.action === 'steering_restart') {
         showToast('↻ 当前引擎不支持热注入，已中断本轮并带新指令重启续跑', 'success');
       } else {
-        showToast('⚡ 排队消息已提升为即时 Steer 注入', 'success');
+        showToast('排队消息已提升为即时 Steer 注入', 'success');
       }
       await hydrateThreadDetails(threadId);
     }
@@ -566,10 +614,6 @@ export async function handleQueueAction(threadId, action, queueItem, extra = {})
   } catch (err) {
     showToast(describeRpcError(err), 'error');
   }
-}
-
-function applyInlineFlex(el, prop, value) {
-  if (el && el.style[prop] !== value) el.style[prop] = value;
 }
 
 export function renderHeaderAndTitleBar() {
@@ -599,49 +643,28 @@ export function renderHeaderAndTitleBar() {
       standaloneSel.innerHTML = options.join('');
       standaloneSel.value = unbound ? '' : state.activeConversationId;
       standaloneSel.title = unbound ? '尚未选择对话：请选择要查看的宿主对话，或从 IDE 插件侧栏复制链接' : '切换要查看的对话';
-      // 380px 窄栏零横向溢出 + 模式胶囊文案不被裁切：下拉可收缩省略（固有宽度取最长选项），标题组优先让位（下拉已显示当前对话名），
-      // 胶囊保持自身宽度（styles.css 已封顶 96px）。仅独立网页端显示下拉时施加，宿主布局不受影响。
-      applyInlineFlex(standaloneSel, 'minWidth', '0px');
-      applyInlineFlex(standaloneSel, 'flexShrink', '2.5');
-      const headingGroup = document.getElementById('swarm-heading-group');
-      applyInlineFlex(headingGroup, 'minWidth', '0px');
-      applyInlineFlex(headingGroup, 'flexShrink', '6');
-      applyInlineFlex(document.getElementById('btn-conv-dispatch-toggle'), 'flexShrink', '0');
     }
   }
 
-  const scoped = getScopedThreads();
-  const fallbackTitle = scoped.length > 0 ? shortMemberName(scoped[0]) : 'AgentTower';
+  const fallbackTitle = '当前对话';
   const headingGroup = document.getElementById('swarm-heading-group');
   const titleEl = document.getElementById('swarm-title');
   const subtitleEl = document.getElementById('swarm-subtitle');
-  if (state.conversationUnbound) {
-    setText('swarm-title', '未选择对话');
-    if (subtitleEl) {
-      setText('swarm-subtitle', '');
-      subtitleEl.hidden = true;
-    }
-    const unboundTip = '当前独立浏览器尚未绑定对话';
-    if (headingGroup && headingGroup.title !== unboundTip) headingGroup.title = unboundTip;
-    if (titleEl && titleEl.title !== unboundTip) titleEl.title = unboundTip;
-  } else {
-    const effCwd = getEffectiveCwd();
-    const projName = String(state.projectName || '').trim() || (effCwd ? effCwd.replace(/\\/g, '/').split('/').filter(Boolean).pop() || '' : '');
-    const convTitle = String(state.conversationTitle || '').trim();
-    const primary = projName || convTitle || fallbackTitle;
-    const showSub = Boolean(projName && convTitle && convTitle !== primary && convTitle !== 'AgentTower');
-    setText('swarm-title', primary);
-    if (subtitleEl) {
-      setText('swarm-subtitle', showSub ? convTitle : '');
-      subtitleEl.hidden = !showSub;
-    }
-    const fullHover = [
-      projName ? `项目：${projName}${effCwd ? ` (${effCwd})` : ''}` : effCwd ? `路径：${effCwd}` : '',
-      convTitle ? `会话：${convTitle}` : '',
-    ].filter(Boolean).join('\n') || '当前独立对话协作看板';
-    if (headingGroup && headingGroup.title !== fullHover) headingGroup.title = fullHover;
-    if (titleEl && titleEl.title !== fullHover) titleEl.title = fullHover;
+  setText('swarm-title', 'AgentTower');
+  const effCwd = state.conversationUnbound ? '' : getEffectiveCwd();
+  const projName = String(state.projectName || '').trim() || (effCwd ? effCwd.replace(/\\/g, '/').split('/').filter(Boolean).pop() || '' : '');
+  const convTitle = String(state.conversationTitle || '').trim();
+  const subText = state.conversationUnbound ? (convTitle || '未选择对话') : (projName || convTitle || fallbackTitle);
+  if (subtitleEl) {
+    setText('swarm-subtitle', subText);
+    subtitleEl.hidden = false;
   }
+  const fullHover = [
+    projName ? `项目：${projName}${effCwd ? ` (${effCwd})` : ''}` : effCwd ? `路径：${effCwd}` : '',
+    convTitle ? `对话：${convTitle}` : '',
+  ].filter(Boolean).join('\n') || 'AgentTower 协作工作台';
+  if (headingGroup && headingGroup.title !== fullHover) headingGroup.title = fullHover;
+  if (titleEl && titleEl.title !== fullHover) titleEl.title = 'AgentTower';
 
   const dot = document.getElementById('conn-status-dot');
   const lbl = document.getElementById('conn-status-label');
@@ -658,67 +681,39 @@ export function renderHeaderAndTitleBar() {
   }
 
   const dispToggleBtn = document.getElementById('btn-conv-dispatch-toggle');
-  const dispToggleIco = document.getElementById('conv-dispatch-icon');
   const dispToggleTxt = document.getElementById('conv-dispatch-text');
-  const dispEnabled = isConversationDispatchEnabled();
   const projEnabled = isProjectEnabled();
   const mode = currentOrchestrationMode();
-  const modeMeta = orchestrationModeMeta(mode);
-  if (dispToggleBtn && dispToggleIco && dispToggleTxt && state.conversationUnbound) {
-    // 未绑定对话：中性禁用态胶囊，点击仅提示先选对话（不展开模式浮层）
-    const cls = `hdr-chip-btn mode-pill ${orchestrationModeMeta('direct').cls} is-unbound`;
+  const effMode = !projEnabled ? 'passthrough' : mode;
+  const modeMeta = orchestrationModeMeta(effMode);
+  if (dispToggleBtn && dispToggleTxt) {
+    const cls = `hdr-chip-btn mode-pill mode-info-btn ${modeMeta.cls}${state.modeSwitching ? ' is-switching' : ''}${state.conversationUnbound ? ' is-unbound' : ''}`;
     if (dispToggleBtn.className !== cls) dispToggleBtn.className = cls;
-    dispToggleBtn.dataset.mode = 'unbound';
-    dispToggleBtn.setAttribute('aria-expanded', 'false');
-    dispToggleBtn.setAttribute('aria-disabled', 'true');
-    setText('conv-dispatch-icon', '⚡');
-    setText('conv-dispatch-text', '未选对话▾');
-    if (dispToggleBtn.dataset.longLabel !== '未选对话▾') dispToggleBtn.dataset.longLabel = '未选对话▾';
-    dispToggleBtn.title = '尚未选择对话：请先在顶栏下拉框选择要查看的对话，或从 IDE 插件侧栏复制链接';
-    dispToggleBtn.setAttribute('aria-label', '尚未选择对话，请先在顶栏下拉框选择要查看的对话');
-  } else if (dispToggleBtn && dispToggleIco && dispToggleTxt && !projEnabled) {
-    dispToggleBtn.removeAttribute('aria-disabled');
-    const cls = `hdr-chip-btn mode-pill mode-passthrough dispatch-off${state.modeSwitching ? ' is-switching' : ''}`;
-    if (dispToggleBtn.className !== cls) dispToggleBtn.className = cls;
-    dispToggleBtn.dataset.mode = 'passthrough';
-    dispToggleBtn.setAttribute('aria-expanded', String(state.modePopoverOpen));
-    setText('conv-dispatch-icon', '🍃');
-    setText('conv-dispatch-text', '原生▾');
-    if (dispToggleBtn.dataset.longLabel !== '原生透传▾') dispToggleBtn.dataset.longLabel = '原生透传▾';
-    dispToggleBtn.title = '当前项目处于纯原生透传模式（未启用 AgentTower 接管：不注入、不建目录、放行宿主全部原生子 Agent）· 点击开启接管或切换模式';
-    dispToggleBtn.setAttribute('aria-label', '当前项目处于纯原生透传模式，点击开启接管或切换模式');
-  } else if (dispToggleBtn && dispToggleIco && dispToggleTxt) {
-    dispToggleBtn.removeAttribute('aria-disabled');
-    // 胶囊：「🍃 原生▾ / ⚡ 直出▾ / 简单▾ / 复杂▾」，窄栏宽度 ≤ 96px；宽屏（≥ 1024px）改显完整名「原生透传▾ / 简单模式▾ / 复杂自定义▾」；dispatch-on/off 兼容旧选择器
-    const cls = `hdr-chip-btn mode-pill ${modeMeta.cls}${state.modeSwitching ? ' is-switching' : ''}`;
-    if (dispToggleBtn.className !== cls) dispToggleBtn.className = cls;
-    dispToggleBtn.dataset.mode = mode;
-    dispToggleBtn.setAttribute('aria-expanded', String(state.modePopoverOpen));
-    setText('conv-dispatch-icon', modeMeta.icon || '⚡');
-    setText('conv-dispatch-text', `${modeMeta.short}▾`);
-    // 宽屏完整模式名经 CSS ::after { content: attr(data-long-label) } 呈现（不增加文本节点，textContent 契约不变）
-    const longLabel = `${modeMeta.id === 'direct' ? modeMeta.short : modeMeta.name}▾`;
-    if (dispToggleBtn.dataset.longLabel !== longLabel) dispToggleBtn.dataset.longLabel = longLabel;
-    dispToggleBtn.title = `当前对话编排模式：${modeMeta.name}（${modeMeta.desc}）· 点击切换`;
-    dispToggleBtn.setAttribute('aria-label', `当前对话编排模式：${modeMeta.name}，点击切换`);
+    dispToggleBtn.dataset.mode = state.conversationUnbound ? 'unbound' : effMode;
+    dispToggleBtn.setAttribute('aria-expanded', String(!state.conversationUnbound && state.modePopoverOpen));
+    dispToggleBtn.setAttribute('aria-disabled', String(state.conversationUnbound));
+    if (dispToggleBtn.getAttribute('data-long-label') !== null) dispToggleBtn.removeAttribute('data-long-label');
+    setText('conv-dispatch-text', '说明 ▾');
+    dispToggleBtn.title = state.conversationUnbound
+      ? '尚未选择对话：选择对话后可切换协作模式'
+      : `当前协作模式：${modeMeta.name}（${modeMeta.desc}）· 点击查看模式说明与阵容`;
+    dispToggleBtn.setAttribute('aria-label', dispToggleBtn.title);
   }
+  document.querySelectorAll('#topbar-mode-seg [data-topbar-mode]').forEach((btn) => {
+    const on = btn.dataset.topbarMode === effMode && !state.conversationUnbound;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', String(on));
+    btn.classList.toggle('is-switching', state.modeSwitching === btn.dataset.topbarMode);
+  });
   renderModePopover();
-  for (const btnId of [
-    'btn-open-dispatch',
-    'btn-empty-dispatch',
-    'btn-empty-council',
-    'btn-summon-council',
-    'btn-astra-review',
-    'btn-board-dispatch',
-  ]) {
-    const b = document.getElementById(btnId);
-    if (b) b.classList.toggle('is-dispatch-disabled-btn', !dispEnabled);
-  }
-  renderStageGatedEntries(mode);
+  const morePop = document.getElementById('topbar-more-popover');
+  if (morePop) morePop.hidden = !state.topbarMoreOpen;
+  document.getElementById('btn-topbar-more')?.setAttribute('aria-expanded', String(state.topbarMoreOpen));
+  setText('topbar-version-label', state.version ? `v${String(state.version).replace(/^v/, '')}` : 'AgentTower');
 
   const st = state.stats;
   const tokLabel = formatCompactNumber(st.totalTokens || 0);
-  setText('hdr-telemetry-brief', `${st.running || 0}运行 · ${st.pending || 0}待批 · ${tokLabel}`);
+  setText('hdr-telemetry-brief', `${st.running || 0} 运行 · ${tokLabel} Tok`);
 
   setText('popover-scope-title', `${state.conversationTitle || '当前独立对话'} · 实时消耗`);
   setText('stat-running-count', String(st.running || 0));
@@ -731,41 +726,7 @@ export function renderHeaderAndTitleBar() {
   setText('tok-total', formatExactNumber(st.totalTokens));
 
   const urlBox = document.getElementById('studio-url-box');
-  // 独立网页端无需 studioUrl 也可按当前绑定会话拼出无密链接；宿主内仍以受信 studioUrl 为准
-  if (urlBox) urlBox.hidden = !(state.studioUrl || (!isEmbeddedHost() && !state.conversationUnbound));
-}
-
-/**
- * 军师会诊 / 独立终审入口按当前模式阵容置灰：简单模式无军师与审核阶段；复杂模式关闭对应阶段时同样置灰并说明。
- * 只写 class / aria-disabled / title，不改按钮文案；点击后由 modals.js 给出友好提示（不静默失败）。
- */
-export function stageGateMessage(group, mode = currentOrchestrationMode()) {
-  if (isNonDispatchMode(mode)) return '';
-  const label = group === 'advisor' ? '军师会诊' : '独立终审';
-  if (mode === 'relay') return `简单模式不含${label}：主会话确认意图后由已勾选执行官改码并合并汇报；如需${label}请切换到「复杂自定义」模式`;
-  if (!isModeStageEnabled('complex', group)) return `当前复杂模式已关闭${group === 'advisor' ? '军师' : '审核'}阶段，可在配置页开启`;
-  if (!activeGroupMembers(group, 'complex').length) return `当前复杂模式${group === 'advisor' ? '军师' : '审核'}阶段尚未勾选任何成员，请在配置页勾选`;
-  return '';
-}
-function renderStageGatedEntries(mode) {
-  const gates = [
-    ['advisor', ['btn-summon-council', 'btn-empty-council', 'btn-tpl-council']],
-    ['reviewer', ['btn-astra-review']],
-  ];
-  for (const [group, ids] of gates) {
-    const msg = stageGateMessage(group, mode);
-    for (const id of ids) {
-      const b = document.getElementById(id);
-      if (!b) continue;
-      if (b.dataset.baseTitle === undefined) b.dataset.baseTitle = b.getAttribute('title') || '';
-      b.classList.toggle('is-stage-off', Boolean(msg));
-      if (msg) b.setAttribute('aria-disabled', 'true');
-      else b.removeAttribute('aria-disabled');
-      const title = msg || b.dataset.baseTitle;
-      if (title) b.setAttribute('title', title);
-      else b.removeAttribute('title');
-    }
-  }
+  if (urlBox) urlBox.hidden = false;
 }
 
 /* ---------- 顶栏模式胶囊浮层（#conv-mode-popover：264px 单列、position: fixed 右对齐胶囊下沿） ---------- */
@@ -773,7 +734,11 @@ export function positionModePopover() {
   const pop = document.getElementById('conv-mode-popover');
   const pill = document.getElementById('btn-conv-dispatch-toggle');
   if (!pop || !pill || pop.hidden) return;
-  const r = pill.getBoundingClientRect();
+  let r = pill.getBoundingClientRect();
+  if (!r.width) {
+    const fallback = document.getElementById('topbar-mode-seg') || document.getElementById('btn-topbar-more');
+    if (fallback) r = fallback.getBoundingClientRect();
+  }
   const vw = document.documentElement.clientWidth || window.innerWidth;
   const vh = window.innerHeight;
   const width = Math.min(264, vw - 16);
@@ -808,7 +773,7 @@ export function renderModePopover() {
     // 派发模式（简单 / 复杂）附「配置阵容 →」快捷入口（独立 menuitem，不嵌套在单选项按钮内）
     const roster = isNonDispatchMode(m.id) ? '' : `<button type="button" role="menuitem" class="mode-pop-roster-link" data-mode-goto-roster="${escapeHtml(m.id)}" tabindex="-1" aria-label="${escapeHtml(`配置${m.name}阵容`)}">配置阵容 →</button>`;
     return `<div class="mode-pop-row${on ? ' is-selected' : ''}" role="none">${item}${roster}</div>`;
-  }).join('')}<div class="mode-pop-sep" role="separator"></div><button type="button" role="menuitem" class="mode-pop-foot" data-mode-goto-config tabindex="-1">⚙ 新对话默认：${escapeHtml(defaultMeta.short)}（去配置）</button>`;
+  }).join('')}<div class="mode-pop-sep" role="separator"></div><button type="button" role="menuitem" class="mode-pop-foot" data-mode-goto-config tabindex="-1">新对话默认：${escapeHtml(defaultMeta.short)}（前往默认规则）</button>`;
   pop.hidden = false;
   positionModePopover();
 }
@@ -830,50 +795,98 @@ export function closeModePopover(restoreFocus = false) {
   renderModePopover();
   const pill = document.getElementById('btn-conv-dispatch-toggle');
   pill?.setAttribute('aria-expanded', 'false');
-  if (restoreFocus) pill?.focus({ preventScroll: true });
+  if (restoreFocus) (pill?.getClientRects?.().length ? pill : document.getElementById('btn-topbar-more'))?.focus({ preventScroll: true });
 }
 
 export function renderMainViewTabs() {
-  const scopedThreads = getScopedThreads();
-  const scopedWt = getScopedWorktrees();
+  if (state.activeView === 'global') state.activeView = 'settings';
+  if (state.activeView === 'members') { state.collabTab = 'record'; state.recordTab = 'members'; }
+  else if (state.activeView === 'diff') { state.collabTab = 'record'; state.recordTab = 'changes'; }
+  const isCollab = state.activeView === 'board' || state.activeView === 'members' || state.activeView === 'diff';
+  const mainView = isCollab ? state.activeView : 'settings';
+  if (isCollab) state.collabView = mainView;
+  const { scopedThreads, activeTasks, pendingWorktrees, activeWorktrees, pendingItems } = getCurrentWorkbenchModel();
   const enabledExtCount = state.customProviders.filter((c) => c.enabled !== false).length;
-  const isEmpty = isConversationCollaborationEmpty(scopedThreads, state.boardMessages);
+  const currentCount = activeTasks.length;
+  if (!pendingItems.length) state.pendingCenterOpen = state.pendingCenterPage = false;
+  if (state.taskDetailThreadId && !scopedThreads.some(t => t.id === state.taskDetailThreadId)) state.taskDetailThreadId = '';
+  if (state.currentWorktreeDetailId && ![...pendingWorktrees, ...activeWorktrees].some(w => w.id === state.currentWorktreeDetailId)) state.currentWorktreeDetailId = '';
 
-  const postsCount = isEmpty ? 0 : buildBoardPosts(scopedThreads).length;
-  const membersCount = isEmpty ? 0 : scopedThreads.length;
-
-  const applyTabBadge = (id, count) => {
+  const applyTabBadge = (id, count, legacy = false) => {
     const el = document.getElementById(id);
     if (!el) return;
     el.textContent = String(count);
-    el.hidden = count <= 0;
+    el.hidden = legacy || count <= 0;
   };
-  applyTabBadge('tab-badge-board', postsCount);
-  applyTabBadge('tab-badge-members', membersCount);
-  applyTabBadge('tab-badge-diff', scopedWt.length);
+  applyTabBadge('tab-badge-current', currentCount);
+  applyTabBadge('tab-badge-board', currentCount, true);
+  applyTabBadge('tab-badge-members', scopedThreads.length, true);
+  applyTabBadge('tab-badge-diff', pendingWorktrees.length + activeWorktrees.length, true);
   applyTabBadge('tab-badge-extensions', enabledExtCount);
-  const projectDispatchDot = document.getElementById('tab-dot-project-dispatch');
-  if (projectDispatchDot) projectDispatchDot.hidden = state.conversationUnbound || isConversationDispatchEnabled();
+  const recordDot = document.getElementById('tab-dot-record');
+  if (recordDot) recordDot.hidden = pendingWorktrees.length === 0;
+
+  const hasProposal = !state.conversationUnbound && isProjectSpecEnabled() && Boolean(actionableSpecProposal(currentSpecCuration()));
+  const update = state.systemUpdate;
+  const latestVer = String(update?.latestVersion || '');
+  const hasUpdate = update?.hasUpdate === true && Boolean(latestVer) && latestVer !== String(update?.dismissedVersion || '');
+  const specDot = document.getElementById('settings-dot-project_spec');
+  if (specDot) specDot.hidden = !hasProposal;
+  const updateDot = document.getElementById('settings-dot-app_updates');
+  if (updateDot) updateDot.hidden = !hasUpdate;
+  const settingsDot = document.getElementById('tab-settings-dot');
+  if (settingsDot) settingsDot.hidden = !(hasProposal || hasUpdate);
 
   document.querySelectorAll('#main-view-tabs .sw-tab').forEach((btn) => {
     const v = btn.dataset.view;
-    btn.classList.toggle('active', v === state.activeView);
-    btn.setAttribute('aria-selected', String(v === state.activeView));
+    const on = (v === 'settings') ? mainView === 'settings' : mainView !== 'settings';
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', String(on));
   });
-  // 供 CSS 按视图收起底栏：#studio-app[data-view="settings"] / [data-view="global"] #at-composer
+
+  const collabBar = document.getElementById('collab-view-tabs');
+  if (collabBar) collabBar.hidden = mainView === 'settings';
+  document.querySelectorAll('#collab-view-tabs [data-collab-view]').forEach((btn) => {
+    const on = (btn.dataset.collabView === 'record') ? (mainView !== 'settings' && state.collabTab === 'record') : (mainView !== 'settings' && state.collabTab === 'current');
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', String(on));
+  });
+  const recordSubnav = document.getElementById('record-subnav');
+  if (recordSubnav) recordSubnav.hidden = mainView === 'settings' || state.collabTab !== 'record';
+  document.querySelectorAll('#record-subnav [data-record-tab]').forEach((btn) => {
+    const on = state.collabTab === 'record' && btn.dataset.recordTab === state.recordTab;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', String(on));
+  });
+
+  const legacyReqBanner = document.getElementById('global-requests-banner');
+  if (legacyReqBanner) { legacyReqBanner.hidden = true; legacyReqBanner.innerHTML = ''; }
+  const legacyIncBanner = document.getElementById('watchdog-incidents-banner');
+  if (legacyIncBanner) { legacyIncBanner.hidden = true; legacyIncBanner.innerHTML = ''; }
+
+  const subpage = state.activeView === 'board' && state.collabTab === 'current'
+    ? (state.taskDetailThreadId ? 'task' : state.currentWorktreeDetailId ? 'worktree' : (state.pendingCenterOpen && state.pendingCenterPage ? 'pending' : ''))
+    : '';
   const appEl = document.getElementById('studio-app');
-  if (appEl && appEl.dataset.view !== state.activeView) appEl.dataset.view = state.activeView;
-  // 方案 A：未绑定 / 未接管时标记透传态（底栏由 renderComposerState 收起，顶栏 5 个 Tab 照常保留）
   if (appEl) {
+    appEl.dataset.view = mainView;
+    appEl.dataset.collabTab = state.collabTab;
+    if (subpage) appEl.dataset.collabSubpage = subpage;
+    else delete appEl.dataset.collabSubpage;
     if (isPassthroughUi()) appEl.dataset.passthrough = 'true';
     else delete appEl.dataset.passthrough;
   }
 
-  const viewIds = ['board', 'members', 'diff', 'settings', 'global'];
-  for (const v of viewIds) {
+  for (const v of ['board', 'members', 'diff', 'settings']) {
     const panel = document.getElementById(`view-${v}`);
-    if (panel) panel.hidden = state.activeView !== v;
+    if (panel) panel.hidden = v === 'settings' ? mainView !== 'settings' : mainView !== v;
   }
+  const currentPanel = document.getElementById('current-workbench-panel');
+  if (currentPanel) currentPanel.hidden = !(mainView === 'board' && state.collabTab === 'current');
+  const activityPanel = document.getElementById('record-activity-panel');
+  if (activityPanel) activityPanel.hidden = !(mainView === 'board' && state.collabTab === 'record');
+  const legacyGlobal = document.getElementById('view-global');
+  if (legacyGlobal) legacyGlobal.hidden = true;
 }
 
 function getActiveExternalRunningThreads() {
@@ -883,6 +896,10 @@ function getActiveExternalRunningThreads() {
 export function renderDispatchPausedStrip() {
   const strip = document.getElementById('dispatch-paused-strip');
   if (!strip) return;
+  if (state.activeView === 'settings' || state.activeView === 'global' || state.taskDetailThreadId || state.currentWorktreeDetailId || (state.pendingCenterOpen && state.pendingCenterPage)) {
+    strip.hidden = true;
+    return;
+  }
   if (state.conversationUnbound) {
     // 未绑定对话：中性引导（非告警色、无操作按钮），不冒充直出模式
     strip.hidden = false;
@@ -909,7 +926,7 @@ export function renderDispatchPausedStrip() {
     strip.classList.add('is-passthrough');
     strip.innerHTML = `
       <div class="dispatch-paused-msg">
-        <strong>当前项目处于 🍃 纯原生透传模式（未启用 AgentTower 接管，宿主内置子 Agent 全部原样可用）</strong>
+        <strong>当前项目处于原生透传模式（未启用 AgentTower 接管，宿主内置子 Agent 全部原样可用）</strong>
       </div>
       <div class="dispatch-paused-actions">
         <button type="button" class="ghost-xs-btn is-accent" data-project-passthrough="enable">开启接管</button>
@@ -936,12 +953,12 @@ export function renderDispatchPausedStrip() {
     : '';
   strip.innerHTML = `
       <div class="dispatch-paused-msg">
-        <strong>${convPassthrough ? '当前对话处于 🍃 原生透传模式（零注入，宿主内置子 Agent 全部原样可用）' : '当前对话处于 ⚡ 直出模式（子 Agent 派发已关闭）'}</strong>
+        <strong>${convPassthrough ? '当前对话处于原生透传模式（零注入，宿主内置子 Agent 全部原样可用）' : '当前对话处于直出模式（子 Agent 派发已关闭）'}</strong>
         ${detail}
       </div>
       <div class="dispatch-paused-actions">
-        ${runningCount > 0 ? '<button type="button" class="ghost-xs-btn danger-txt" data-paused-action="cancel_running">■ 中断在途任务</button>' : ''}
-        <button type="button" class="ghost-xs-btn is-accent" data-paused-action="switch_relay">⚡ 切为简单模式</button>
+        ${runningCount > 0 ? '<button type="button" class="ghost-xs-btn danger-txt" data-paused-action="cancel_running">中断在途任务</button>' : ''}
+        <button type="button" class="ghost-xs-btn is-accent" data-paused-action="switch_relay">切为简单模式</button>
       </div>
     `;
 }
@@ -961,13 +978,13 @@ export function renderWatchdogIncidentsBanner() {
   banner.hidden = false;
   const headHtml =
     openIncidents.length > 1
-      ? `<div class="watchdog-banner-head"><span>🛡 看门狗监控告警 (${openIncidents.length})</span><button type="button" class="ghost-xs-btn" data-inc-action="dismiss_all">全部已读</button></div>`
+      ? `<div class="watchdog-banner-head"><span>运行监控告警 (${openIncidents.length})</span><button type="button" class="ghost-xs-btn" data-inc-action="dismiss_all">全部已读</button></div>`
       : '';
   const cardsHtml = openIncidents
     .slice(0, 4)
     .map((inc) => {
       const sev = inc.severity === 'error' ? 'sev-error' : inc.severity === 'info' ? 'sev-info' : 'sev-warning';
-      const icon = inc.severity === 'error' ? '⛔' : inc.severity === 'info' ? '↻' : '⚠';
+      const icon = inc.severity === 'error' ? '!' : inc.severity === 'info' ? '·' : '!';
       const thread = inc.threadId ? state.threadsMap.get(inc.threadId) : null;
       const kind = [inc.type, inc.kind, inc.state, inc.healthState].map((value) => String(value || '')).find((value) => LIVE_HEALTH_INCIDENT_KINDS.has(value)) || '';
       const pulse = thread?.livePulse;
@@ -1021,11 +1038,26 @@ export function renderGlobalRequestsBanner() {
 }
 
 export function renderComposerState() {
-  // 0. 方案 A：未绑定对话或本项目未接管时收起底部发送栏并关闭参数浮层；启用接管后恢复（配置视图仍由 CSS 收起）
-  const passthrough = isPassthroughUi();
+  const settingsView = state.activeView === 'settings' || state.activeView === 'global';
   const composerEl = document.getElementById('at-composer');
-  if (composerEl && composerEl.hidden !== passthrough) composerEl.hidden = passthrough;
-  if (passthrough) state.composerPopoverOpen = false;
+  const barEl = document.getElementById('composer-bar');
+  const composerHidden = !state.composerExpanded || settingsView || state.conversationUnbound;
+  if (composerEl && composerEl.hidden !== composerHidden) composerEl.hidden = composerHidden;
+  if (barEl && barEl.hidden !== composerHidden) barEl.hidden = composerHidden;
+  if (composerHidden) state.composerPopoverOpen = false;
+  const promptInput = document.getElementById('comp-prompt-input');
+  const composerExpanded = !composerHidden;
+  const expandBtn = document.getElementById('btn-composer-expand');
+  const expandedBody = document.getElementById('composer-expanded-body');
+  if (expandBtn) {
+    expandBtn.hidden = true;
+    expandBtn.setAttribute('aria-expanded', String(composerExpanded));
+  }
+  if (expandedBody) expandedBody.hidden = !composerExpanded;
+  if (composerEl) {
+    composerEl.classList.toggle('is-collapsed', !composerExpanded);
+    composerEl.dataset.collapsed = String(!composerExpanded);
+  }
 
   // 1. Popover 显示与目标线程列表同步
   const popEl = document.getElementById('composer-config-popover');
@@ -1069,11 +1101,6 @@ export function renderComposerState() {
 
   // 2. 更新紧凑配置胶囊文案（目标 · 引擎/模型 · 思考 · 隔离）
   const activeShortName = activeThread ? shortMemberName(activeThread) : '';
-  const targetName = activeThread
-    ? activeShortName.length > 14
-      ? `${activeShortName.slice(0, 13)}…`
-      : activeShortName
-    : '新会话';
   const modShort = formatModelDisplay(
     state.composer.model,
     activeThread?.effectiveModel || activeThread?.meta?.effectiveModel || ''
@@ -1083,8 +1110,13 @@ export function renderComposerState() {
     activeThread?.effectiveEffort || activeThread?.meta?.effectiveEffort || ''
   );
   const isoShort = state.composer.isolation === 'worktree' ? 'Worktree' : '共享';
-  setText('comp-pill-text', `${targetName} · ${formatProviderBadge(state.composer.provider)}/${modShort} · ${effShort} · ${isoShort}`);
-  const promptInput = document.getElementById('comp-prompt-input');
+  setText('comp-pill-text', '参数 ▾');
+  const cfgPill = document.getElementById('btn-composer-cfg-pill');
+  if (cfgPill) cfgPill.title = `${activeShortName || '新会话'} · ${formatProviderBadge(state.composer.provider)}/${modShort} · ${effShort} · ${isoShort}`;
+  const targetHeading = activeThread
+    ? `${isRunning ? '纠偏' : '继续对话'} · ${activeShortName}`
+    : !disposable && state.composerTargetThreadId ? '收件人已离开，请重新选择目标' : '发送指令';
+  setText('comp-target-heading', targetHeading);
   if (promptInput) {
     const placeholder = isRunning
       ? `输入即时纠偏指令，回车立即 Steer 注入给 ${activeShortName}…`
@@ -1097,7 +1129,7 @@ export function renderComposerState() {
   const queueList = document.getElementById('queue-items-list');
   const qItems = activeThread?.queue || [];
   if (queueStrip && queueList) {
-    if (qItems.length === 0) {
+    if (composerHidden || qItems.length === 0) {
       queueStrip.hidden = true;
       queueList.innerHTML = '';
     } else {
@@ -1111,7 +1143,7 @@ export function renderComposerState() {
             <div class="queue-item-btns">
               <button type="button" class="q-mini-btn" data-qact="up" data-qid="${escapeHtml(q.id)}" ${idx === 0 ? 'disabled' : ''}>↑</button>
               <button type="button" class="q-mini-btn" data-qact="down" data-qid="${escapeHtml(q.id)}" ${idx === qItems.length - 1 ? 'disabled' : ''}>↓</button>
-              <button type="button" class="q-mini-btn promote" data-qact="promote_to_steer" data-qid="${escapeHtml(q.id)}">⚡ Steer</button>
+              <button type="button" class="q-mini-btn promote" data-qact="promote_to_steer" data-qid="${escapeHtml(q.id)}">Steer</button>
               <button type="button" class="q-mini-btn" data-qact="cancel" data-qid="${escapeHtml(q.id)}">✕</button>
             </div>
           </div>`
@@ -1128,14 +1160,21 @@ export function renderComposerState() {
     idleBox.hidden = isRunning;
     runBox.hidden = !isRunning;
   }
+  const queueBtn = document.getElementById('btn-comp-queue');
+  if (queueBtn) {
+    queueBtn.hidden = !activeThread;
+    if (queueBtn.textContent !== '加入排队') queueBtn.textContent = '加入排队';
+  }
+  const steerBtn = document.getElementById('btn-comp-steer');
+  if (steerBtn) steerBtn.textContent = '立即纠偏';
 
   const sendBtn = document.getElementById('btn-comp-send');
   if (sendBtn) {
-    sendBtn.textContent = activeThread ? '发送续聊' : '新建对话';
+    sendBtn.textContent = '发送指令';
   }
 
   const stopCapability = activeThread ? threadCancelCapability(activeThread) : 'none';
-  if (stopBtn) stopBtn.hidden = !activeThread || stopCapability === 'host_only' || stopCapability === 'none';
+  if (stopBtn) stopBtn.hidden = composerHidden || !activeThread || stopCapability === 'host_only' || stopCapability === 'none';
   if (stopBtn && activeThread) {
     const trk = state.interruptTracker.get(activeThread.id);
     stopBtn.className = trk?.escalated ? 'stop-btn force-escalated' : 'stop-btn';

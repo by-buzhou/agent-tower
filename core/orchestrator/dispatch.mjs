@@ -16,6 +16,8 @@ import {
   isThreadBusyStatus,
   enrichThreadForClient,
   deriveCleanMemberName,
+  buildExternalWaitHint,
+  isExternalTaskRunning,
 } from "./helpers.mjs";
 
 const FINAL_REPORT_LIMIT = 4000;
@@ -301,6 +303,14 @@ export function createDispatchModule(ctx) {
   }
 
   async function delegateTask(params = {}) {
+    const result = await dispatchWithReceipt(params);
+    // Receipts are durable. Render the command for the current switch and installation only on return.
+    if (!result?.taskId || result.waitTimedOut === false || !isExternalTaskRunning(result)) return result;
+    const enabled = ctx.db.getSettings().backgroundExternalWait === true;
+    return enabled ? { ...result, ...buildExternalWaitHint([result.taskId], { enabled, dataDir: ctx.dataDir }) } : result;
+  }
+
+  async function dispatchWithReceipt(params) {
     ctx.scopePolicy.explicitExecutionRoot(params);
     params = ctx.scopePolicy.withDispatchConversation(params);
     if (params.role === "curator") await assertCuratorSpecEnabled(params);
@@ -571,6 +581,7 @@ export function createDispatchModule(ctx) {
         ...(selection.targetPaths.length || existing?.meta?.targetPaths ? { targetPaths: selection.targetPaths } : {}),
         ...(effectiveRole === "curator" ? { triggerSource: curation?.source || "delegate" } : {}),
         memberName, baseMemberName,
+        ...((selectedPreset?.label || existing?.meta?.memberLabel) ? { memberLabel: selectedPreset?.label || existing.meta.memberLabel } : {}),
         ...(isDisposableThread ? { ephemeral: true } : {}),
         externalSessionVisible: !hideExternalSession,
         ...(rootConversationId ? { rootConversationId } : {}),
@@ -749,14 +760,20 @@ export function createDispatchModule(ctx) {
     const batchWorkspace = params.workspace || params.cwd
       ? await ctx.queries.resolveRepoRootCached(ctx.scopePolicy.executionRoot(params))
       : (uniqueRoots.length === 1 ? uniqueRoots[0] : ctx.scopePolicy.configWorkspace(params, batchRoot));
+    const hostActions = launched.flatMap(result => result.hostActions || []);
     return {
       batchId,
       mode: shouldWaitAll ? "wait_all" : "async",
       count: launched.length,
       allCompleted,
       tasks: launched,
-      hostActions: launched.flatMap(result => result.hostActions || []),
+      hostActions,
       activeMode: ctx.scopePolicy.getActiveModeSummary({ conversationId: batchRoot, ...(batchWorkspace ? { workspace: batchWorkspace } : {}) }),
+      ...buildExternalWaitHint(launched.filter(r => isExternalTaskRunning(r)).map(r => r.taskId).filter(Boolean), {
+        enabled: ctx.db.getSettings(batchWorkspace).backgroundExternalWait === true,
+        dataDir: ctx.dataDir,
+        hasHostActions: hostActions.length > 0,
+      }),
     };
   }
 
@@ -1306,6 +1323,7 @@ export function createDispatchModule(ctx) {
       meta: {
         projectRoot: repoRoot,
         memberName: launchMemberName,
+        ...(launchPreset?.label ? { memberLabel: launchPreset.label } : {}),
         ...(isDisposableThread ? { ephemeral: true } : {}),
         externalSessionVisible: !hideExternalSession,
         ...(launchRootConvId ? { rootConversationId: launchRootConvId } : {}),
@@ -1397,6 +1415,9 @@ export function createDispatchModule(ctx) {
       branch: worktreeInfo?.branch || null,
       thread: enrichedRet,
       activeMode: ctx.scopePolicy.getActiveModeSummary({ conversationId: launchRootConvId, workspace: repoRoot }),
+      ...(initialMessage && String(params.mode || "").toLowerCase() !== "wait" && !enrichedRet?.isNativeHost && !["completed", "failed", "interrupted"].includes(enrichedRet?.status)
+        ? buildExternalWaitHint([threadId], { enabled: launchSettings.backgroundExternalWait === true, dataDir: ctx.dataDir })
+        : {}),
     };
   }
 

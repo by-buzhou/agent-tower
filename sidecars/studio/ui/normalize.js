@@ -94,7 +94,7 @@ export function applySessionAndUpdatePayload(payload) {
   let changed = false;
   const data = payload.payload && typeof payload.payload === 'object' ? { ...payload, ...payload.payload } : payload;
   const settings = data.settings && typeof data.settings === 'object' ? data.settings : {};
-  for (const field of ['defaultExternalSessionVisible', 'autoCheckUpdates']) {
+  for (const field of ['defaultExternalSessionVisible', 'autoCheckUpdates', 'backgroundExternalWait']) {
     const value = settings[field] ?? data[field];
     if (typeof value === 'boolean' && state[field] !== value) {
       state[field] = value;
@@ -993,7 +993,8 @@ export function groupThreadWorkOrders(thread) {
   if (!thread) return [];
   const memberName = shortMemberName(thread);
   const rawItems = Array.isArray(thread.items) ? thread.items : [];
-  const items = mergeSwarmBoardItemsForWorker(thread, rawItems, memberName);
+  const protocolName = String(thread.memberName || thread.meta?.memberName || '').trim();
+  const items = mergeSwarmBoardItemsForWorker(thread, rawItems, protocolName);
   const runs = (Array.isArray(thread.recentRuns) ? thread.recentRuns : [])
     .filter((run) => run && !['queued', 'cancelled'].includes(String(run.status || '')))
     .map((run, index) => ({ run, index }))
@@ -1178,7 +1179,7 @@ export function groupThreadWorkOrders(thread) {
       ? Boolean(thread.currentRun.usageReported || order.usage.totalTokens > 0)
       : Boolean(order.isCurrent ? (thread.usageReported || order.usage.totalTokens > 0) : (latestRun?.usageReported ?? latestRun?.meta?.usageReported ?? order.usage.totalTokens > 0));
     let title = String((!native ? latestRun?.meta?.title || latestRun?.title : '') || (order.isCurrent && !native ? thread.title : '') || '').replace(/\s+/g, ' ').trim();
-    if (!title || title === memberName || placeholders.has(title)) {
+    if (!title || title === memberName || title === protocolName || placeholders.has(title)) {
       title = String(order.promptItem?.text || '').split(/\r?\n/, 1)[0].replace(/\s+/g, ' ').trim().slice(0, 36);
     }
     order.title = title;
@@ -1208,12 +1209,28 @@ export function upsertLocalThread(rawThread) {
 
 export function shortMemberName(t) {
   if (!t) return 'agent';
-  if (t.memberName && String(t.memberName).trim()) return String(t.memberName).trim();
-  const raw = String(t.title || '').trim();
-  if (raw && raw.length <= 24 && !/\n/.test(raw) && !raw.includes('...')) return raw;
-  if (t.presetKey) return t.presetKey;
+  const rawMember = String(t.memberName || t.meta?.memberName || '').trim();
+  const memberLower = rawMember.toLowerCase();
+  if (memberLower === 'coordinator' || (t.isNativeHost && (!t.parentThreadId || t.role === 'commander'))) {
+    return '主会话';
+  }
+  const rawKey = String(t.presetKey || '').trim();
+  const suffix = rawMember.match(/^(.+)-(\d+)$/);
+  const base = String(t.meta?.baseMemberName || rawKey || '').trim();
+  const exact = state.presets?.[rawMember] || state.globalPresets?.[rawMember];
+  const key = rawKey || base || (exact ? rawMember : suffix?.[1] || rawMember);
+  const preset = state.presets?.[key];
+  const metaLabel = String(t.meta?.memberLabel || t.meta?.presetLabel || '').trim();
+  const label = String(preset?.label || preset?.title || metaLabel || state.globalPresets?.[key]?.label || '').trim();
+  if (label) return suffix && suffix[1] === (base || key) ? `${label} #${suffix[2]}` : label;
+  const rawTitle = String(t.title || '').trim();
+  const hasCleanTitle = Boolean(rawTitle && rawTitle.length <= 24 && !/\n/.test(rawTitle) && !rawTitle.includes('...') && rawTitle !== rawMember);
+  if (/^agent-[0-9a-f]{6}$/i.test(rawMember)) return hasCleanTitle ? rawTitle : '原生子成员';
+  if (rawMember) return rawMember;
+  if (hasCleanTitle) return rawTitle;
+  if (rawKey) return rawKey;
   if (t.role && t.role !== 'implementation' && t.role !== 'worker') return t.role;
-  if (raw) return raw.slice(0, 18) + '…';
+  if (rawTitle) return rawTitle.slice(0, 18) + '…';
   return t.provider || 'agent';
 }
 

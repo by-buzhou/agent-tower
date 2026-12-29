@@ -8,6 +8,7 @@ import {
   enrichThreadForClient,
   resolveEphemeralFlag,
   shouldHideExternalSession,
+  buildExternalWaitHint,
 } from "./helpers.mjs";
 
 export function createReviewModule(ctx) {
@@ -52,9 +53,28 @@ export function createReviewModule(ctx) {
       customPrompt && `用户关注点：${customPrompt}`].filter(Boolean).join("\n");
   }
 
-  function buildTurnPrompt(review, targetCwd, customPrompt) {
+  function buildCoreReviewInstruction(review, targetCwd, customPrompt) {
     const build = review.readOnly ? buildPersistentReviewPrompt : buildReviewAndFixPrompt;
-    return `${build({ ...review, targetCwd, customPrompt })}${review.reviewFilesBlock || ""}`;
+    return build({ ...review, targetCwd, customPrompt });
+  }
+
+  function buildTurnPrompt(review, targetCwd, customPrompt) {
+    return `${buildCoreReviewInstruction(review, targetCwd, customPrompt)}${review.reviewFilesBlock || ""}`;
+  }
+
+  function createNativeReviewHandoff(options, reviewSpec) {
+    const { resolved, cwd } = options;
+    if (resolved.provider !== "antigravity") return null;
+    const handoff = ctx.dispatch.createNativeHostHandoff({ ...options, role: "review",
+      brief: buildCoreReviewInstruction(reviewSpec, cwd, reviewSpec.customPrompt) });
+    if (!handoff) return null;
+    const ticket = ctx.dispatch.findNativeHandoff({ handoffId: handoff.handoffId, includeClaimed: true });
+    const { reviewFilesBlock } = reviewSpec;
+    if (ticket) {
+      ticket.reviewSpec = reviewSpec;
+      if (reviewFilesBlock) ticket.reviewFilesBlock = reviewFilesBlock;
+    }
+    return reviewFilesBlock ? { ...handoff, reviewFilesBlock } : handoff;
   }
 
   async function snapshotReview(review, cwd) {
@@ -123,7 +143,6 @@ export function createReviewModule(ctx) {
     const snapshotStartedAt = Date.now();
     const reviewSpec = await snapshotReview({ scope, baseBranch: params.baseBranch, commitSha: params.commitSha, customPrompt: params.prompt, readOnly }, targetCwd);
     const snapshotMs = Math.max(0, Date.now() - snapshotStartedAt);
-    const { reviewFilesBlock } = reviewSpec;
     const afterSnapshot = ctx.scopePolicy.dispatchBypass(params);
     if (afterSnapshot) return afterSnapshot;
     const { bypass: reviewBypass, reviewPolicy, activeMode } = checkReviewAvailability(params, reviewRootConvId, repoRoot, readOnly);
@@ -147,18 +166,11 @@ export function createReviewModule(ctx) {
     });
     const rechecked = ctx.scopePolicy.dispatchBypass(params);
     if (rechecked) return rechecked;
-    const nativeHandoff = ctx.dispatch.createNativeHostHandoff({ params, resolved, rootConversationId: reviewRootConvId,
-      role: "review", brief: String(params.prompt || `审查当前改动 (${scope})`), cwd: targetCwd, repoRoot, activeMode });
-    if (nativeHandoff) {
-      const ticket = ctx.dispatch.findNativeHandoff({ handoffId: nativeHandoff.handoffId, includeClaimed: true });
-      if (ticket) {
-        ticket.reviewSpec = reviewSpec;
-        if (reviewFilesBlock) ticket.reviewFilesBlock = reviewFilesBlock;
-      }
-      return reviewFilesBlock ? { ...nativeHandoff, reviewFilesBlock } : nativeHandoff;
-    }
     const { provider, model, effort } = resolved;
     if (readOnly) assertReadOnlySupport(provider, "read-only");
+    const nativeHandoff = createNativeReviewHandoff({ params, resolved, rootConversationId: reviewRootConvId,
+      cwd: targetCwd, repoRoot, activeMode }, reviewSpec);
+    if (nativeHandoff) return nativeHandoff;
     const permissionMode = readOnly ? "read-only" : resolved.permissionMode;
     const taskId = params.taskId || makeId("task");
     const runId = makeId("run");
@@ -169,6 +181,7 @@ export function createReviewModule(ctx) {
 
     const targetedWorktree = params.worktreeId || params.worktreePath || isIsolatedWorktreePath(targetCwd);
     const memberPresetKey = resolved.routing?.requestedPresetKey || activeMode.groups.reviewer.preferredKey || "";
+    const reviewPresetLabel = memberPresetKey ? ctx.db.getSettings(repoRoot).presets?.[memberPresetKey]?.label : "";
     const continueSession = params.freshContext !== true && (params.continueSession === true || params.freshContext === false);
     const { existing, memberName } = ctx.dispatch.allocateRoleMember({ rootConversationId: reviewRootConvId, repoRoot,
       role: "review", presetKey: memberPresetKey, memberName: memberPresetKey || "reviewer", provider, continueSession },
@@ -208,6 +221,8 @@ export function createReviewModule(ctx) {
       meta: {
         projectRoot: repoRoot,
         memberName,
+        baseMemberName: memberPresetKey || "reviewer",
+        ...((reviewPresetLabel || existing?.meta?.memberLabel) ? { memberLabel: reviewPresetLabel || existing.meta.memberLabel } : {}),
         reviewMode,
         ephemeral: isDisposableThread,
         externalSessionVisible: !hideExternalSession,
@@ -257,7 +272,6 @@ export function createReviewModule(ctx) {
       thread: enrichedReviewThread,
     });
 
-    // Studio UI modal/button sends `workspace: targetCwd` and wants instant `{ taskId, threadId }` to switch tabs & watch live;
     // MCP `review_code` defaults to `mode: 'async'` to avoid 3-minute MCP RPC timeouts; pass `mode: 'wait'` or `wait: true` to block (with optional `timeoutMs`).
     const mode = String(params.mode || "").trim().toLowerCase();
     const shouldWait =
@@ -284,6 +298,10 @@ export function createReviewModule(ctx) {
       next: nextHint,
       activeMode,
       ...extra,
+      ...(!["completed", "failed", "interrupted"].includes(status) ? buildExternalWaitHint([taskId], {
+        enabled: ctx.db.getSettings(repoRoot).backgroundExternalWait === true,
+        dataDir: ctx.dataDir,
+      }) : {}),
     });
     async function awaitSettled(settledPromise) {
       if (!waitTimeoutMs) return { timedOut: false, result: await settledPromise };
@@ -405,6 +423,7 @@ export function createReviewModule(ctx) {
 
   return {
     buildTurnPrompt,
+    createNativeReviewHandoff,
     snapshotReview,
     runCodeReview,
   };

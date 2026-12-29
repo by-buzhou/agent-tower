@@ -521,6 +521,11 @@ export async function startCoreDaemon(options = {}) {
         const clientEntry = { res, workspaceFilter, projectKey: projectPathKey(workspace), rootConvFilter, pending: [] };
         sseClients.add(clientEntry);
         res.on("close", () => sseClients.delete(clientEntry));
+        // Task waiters fetch their own status snapshot and only need future wake-ups.
+        if (reqUrl.searchParams.get("liveOnly") === "1") {
+          clientEntry.pending = null;
+          return;
+        }
         let cursor = sinceSeq;
         let page;
         try {

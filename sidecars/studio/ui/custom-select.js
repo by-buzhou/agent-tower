@@ -123,4 +123,5 @@ export function initCustomSelect({ getOptions, onChoose, onOpenChange }) {
   function reposition() { if (pop) target.isConnected ? position(target) : closePop(); }
   document.addEventListener('scroll', e => { if (!pop?.contains(e.target)) reposition(); }, true);
   window.addEventListener('resize', reposition);
+  return closePop;
 }

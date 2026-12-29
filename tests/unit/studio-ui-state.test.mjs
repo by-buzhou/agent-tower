@@ -18,8 +18,10 @@ import * as members from "../../sidecars/studio/ui/members-view.js";
 import * as actions from "../../sidecars/studio/ui/actions.js";
 import * as widgets from "../../sidecars/studio/ui/widgets.js";
 import * as modals from "../../sidecars/studio/ui/modals.js";
+import * as boardView from "../../sidecars/studio/ui/board-view.js";
+import * as worktreeView from "../../sidecars/studio/ui/worktree-view.js";
 import { bindGlobalEvents } from "../../sidecars/studio/ui/events.js";
-import { httpGetJson, rpcCall } from "../../sidecars/studio/ui/net.js";
+import { checkAssetUpdate, httpGetJson, relayHostActionPrompts, rpcCall } from "../../sidecars/studio/ui/net.js";
 import { presetOptions, reconcileModelSelection } from "../../sidecars/studio/ui/options.js";
 
 const studioDir = path.join(repoRoot, "sidecars", "studio");
@@ -202,7 +204,7 @@ function makeEl(id = "") {
       this.children.splice(ref ? this.children.indexOf(ref) : this.children.length, 0, child);
       child.remove = () => { this.children = this.children.filter(c => c !== child); };
     },
-    appendChild(child) { if (id === "toast-container") toasts.push({ kind: child.className.split(/\s+/).at(-1) }); },
+    appendChild(child) { if (id === "toast-container") toasts.push({ kind: child.className.split(/\s+/).at(-1), text: child.textContent }); },
     remove() {},
   };
   return el;
@@ -218,7 +220,7 @@ globalThis.sessionStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k,
 globalThis.localStorage = { getItem: (k) => store.get(`ls:${k}`) ?? null, setItem: (k, v) => store.set(`ls:${k}`, String(v)) };
 globalThis.requestAnimationFrame = () => 0;
 globalThis.CSS ??= { escape: (s) => String(s) };
-globalThis.document = { addEventListener() {}, activeElement: null, documentElement: { dataset: {} },
+globalThis.document = { addEventListener() {}, activeElement: null, documentElement: { dataset: {} }, body: { append() {} },
   getElementById: byId, querySelector: () => null, querySelectorAll: () => [], createElement: () => makeEl() };
 globalThis.window = { addEventListener() {}, location, sidecar: { conversationId: ROOT, async fetch(url, init) {
   if (init.method === "GET") {
@@ -307,6 +309,23 @@ test("rpcCall 默认绑定当前工作区，显式目标优先，未绑定草稿
   await P.saveAllRolePresets();
   const globalSave = saves().at(-1);
   assert.deepEqual([globalSave.scope, globalSave.workspace, globalSave.cwd, globalSave.expectedPresetRevision], ["global", undefined, undefined, 2]);
+});
+
+test("未绑定时不自动提交旧草稿，恢复的项目草稿在切换前锁定原项目", async () => {
+  resetAll("");
+  const key = "at-preset-field-drafts:/";
+  store.set(key, JSON.stringify({ reviewer: { label: "旧版草稿" } }));
+  P.restorePresetDrafts();
+  assert.equal(P.hasPendingPresetChanges(), false);
+  assert.ok(store.has(key));
+  state.workspace = A;
+  store.set(key + "|f:/proj-a", JSON.stringify({ reviewer: { label: "A 草稿" } }));
+  P.restorePresetDrafts();
+  assert.equal(P.hasPendingPresetChanges(), true);
+  switchProject(B, 3, "B");
+  await flush();
+  assert.deepEqual(saves().map(p => [p.scope, p.workspace, p.presets.reviewer.label]), [["project", A, "A 草稿"]]);
+  assert.equal(state.presets.reviewer.label, "B-reviewer");
 });
 
 test("切项目时按原工作区补交，迟到回执不覆盖当前阵容，重试沿用修订号", async () => {
@@ -428,6 +447,9 @@ test("维护官只读，剔除伪宿主和跨组成员，不进入常规派发�
     { enabledKeys: ["native", "curator_codex"], preferredKey: "native" });
   assert.ok(!S.listDispatchablePresets("complex").some(p => p.group === "curator"));
   assert.equal(S.preferredCuratorMember().key, "curator_codex");
+  state.presets.native = { key: "native", ...presets.native, label: "原生维护" };
+  state.modeProfiles.complex.curator = { enabledKeys: ["native", "curator_codex"], preferredKey: null };
+  assert.equal(S.preferredCuratorMember().key, "native", "无星标时按后端勾选顺序展示维护官");
 });
 const proposal = (extra = {}) => ({
   id: "sprop_1", status: "pending", preflightOk: true, summary: "<script>x</script>",
@@ -560,6 +582,48 @@ test("Composer 实际 queued 时撤销乐观消息、保留流式新增内容、
   await composer.handleComposerSubmit("auto");
   assert.deepEqual(thread.queue.map((q) => [q.id, q.text]), [["server-q", "服务端队列"]]);
   assert.equal(thread.items.some((i) => i.text === "以后端队列为准"), false);
+  byId("comp-prompt-input").value = "排队时当前回合刚好结束";
+  rpcHandler = () => {
+    thread.status = "completed";
+    return { action: "queued" };
+  };
+  await composer.handleComposerSubmit("queue");
+  assert.equal(thread.status, "completed", "排队回执不得覆盖刚到的终态");
+});
+
+test("Composer 保存阵容期间不重复发送、不把旧指令转投新目标", async () => {
+  seedThread();
+  rpcHandler = () => ({ action: "steered_live" });
+  await Promise.all([composer.handleComposerSubmit("steer"), composer.handleComposerSubmit("steer")]);
+  assert.equal(rpcLog.filter(r => r.method === "sendToThread").length, 1);
+  byId("comp-prompt-input").value = "给原成员";
+  const sending = composer.handleComposerSubmit("steer");
+  state.selectedThreadId = "";
+  await sending;
+  assert.equal(lastRpc("launchThread"), undefined);
+  assert.equal(byId("comp-prompt-input").value, "给原成员");
+});
+
+test("发送期间切到另一位收件人，迟到回执不收起新面板，目标消失也不误新建", async () => {
+  seedThread();
+  seedThread({ id: "t2", status: "completed", memberName: "乙" });
+  composer.focusThreadInComposer("t1");
+  let finish;
+  rpcHandler = () => new Promise(resolve => { finish = resolve; });
+  const sending = composer.handleComposerSubmit("steer");
+  await flush();
+  composer.focusThreadInComposer("t2");
+  finish({ action: "steered_live" });
+  await sending;
+  assert.equal(state.composerExpanded, true);
+  assert.equal(state.selectedThreadId, "t2");
+  assert.ok(byId("comp-target-heading").textContent.startsWith("继续对话"));
+  state.threadsMap.delete("t2");
+  byId("comp-prompt-input").value = "给乙的消息";
+  rpcHandler = () => ({});
+  await composer.handleComposerSubmit("auto");
+  assert.equal(lastRpc("launchThread"), undefined);
+  assert.equal(byId("comp-prompt-input").value, "给乙的消息");
 });
 
 test("流式预览保留成员行、Steer 与停止按钮的 DOM 引用", () => {
@@ -649,9 +713,6 @@ function resetSession() {
   resetAll();
   state.projectConfig = S.normalizeProjectConfig(cfgRaw());
   Object.assign(state, { systemUpdateBusy: "", projectExternalSessionSaving: "", selectedThreadId: "", manualTarget: false });
-  Object.assign(state.dispatchSelection, { provider: "codex", model: "gpt-6.2-sol", effort: "high", permissionMode: "full-access" });
-  const fields = { prompt: "指令", title: "任务", role: "implementation", perm: "full-access", isolation: "shared", cwd: A };
-  for (const [key, value] of Object.entries(fields)) byId("disp-" + key).value = value;
 }
 const cfgRaw = (workspace = A, extra = {}) => cfgOf(workspace, {
   rosterRevision: 7, externalSessionMode: "inherit", externalSessionVisible: false, externalSessionCustomized: false, ...extra,
@@ -685,31 +746,22 @@ test("外部会话开关按作用域保存，失败回滚，拒绝无效或未�
   assert.equal(rpcLog.length, count);
 });
 
-test("新建、续聊、单人及并行派单省略未选中的 ephemeral，选中则显式传 true", async () => {
-  for (const mode of ["new", "continue", "single", "thread", "batch"]) for (const checked of [false, true]) {
+test("新建与续聊省略未选中的 ephemeral，选中则显式传 true", async () => {
+  for (const mode of ["new", "continue"]) for (const checked of [false, true]) {
     resetSession();
-    byId("comp-ephemeral-chk").checked = byId("disp-ephemeral-chk").checked = checked;
+    byId("comp-ephemeral-chk").checked = checked;
     rpcHandler = () => ({ bypassed: true, action: "steered_live" });
     let method = "launchThread";
-    if (mode === "new" || mode === "continue") {
-      if (mode === "continue") {
-        state.selectedThreadId = seedThread().id;
-        state.manualTarget = true;
-        if (!checked) method = "sendToThread";
-      }
-      await composer.handleComposerSubmit(mode === "new" ? "auto" : "steer");
-      if (checked) assert.equal(lastSend(), undefined);
-    } else {
-      state.dispatchMode = mode;
-      method = { single: "delegateTask", thread: "launchThread", batch: "delegateParallelBatch" }[mode];
-      state.batchDrafts = [{ ...state.dispatchSelection, title: "任务", prompt: "指令", role: "implementation", isolation: "shared" }];
-      await modals.submitDispatchDrawer();
+    if (mode === "continue") {
+      state.selectedThreadId = seedThread().id;
+      state.manualTarget = true;
+      if (!checked) method = "sendToThread";
     }
+    await composer.handleComposerSubmit(mode === "new" ? "auto" : "steer");
+    if (checked) assert.equal(lastSend(), undefined);
     const params = lastRpc(method);
-    for (const item of [params, ...(mode === "batch" ? params.tasks : [])]) {
-      assert.equal(Object.hasOwn(item, "ephemeral"), checked);
-      if (checked) assert.equal(item.ephemeral, true);
-    }
+    assert.equal(Object.hasOwn(params, "ephemeral"), checked);
+    if (checked) assert.equal(params.ephemeral, true);
   }
 });
 const available = { state: "available", currentVersion: "0.3.3", latestVersion: "0.3.3.1",
@@ -962,4 +1014,916 @@ test("轮询连续失败按 2000→4000→6000 有界退避，成功清零并恢
     state.sse = null;
     state.connMode = "poll";
   }
+});
+
+test("backgroundExternalWait 状态同步、开关 aria-checked 渲染、保存回写与点击事件", async () => {
+  resetSession();
+  assert.equal(state.backgroundExternalWait, false);
+  assert.equal(state.backgroundExternalWaitSaving, null);
+
+  stream.ingestStreamPayload({ type: "settings_updated", scope: "global", settings: { backgroundExternalWait: true } });
+  assert.equal(state.backgroundExternalWait, true);
+  N.applySessionAndUpdatePayload({ settings: { backgroundExternalWait: "not-bool" } });
+  assert.equal(state.backgroundExternalWait, true);
+
+  state.backgroundExternalWait = false;
+  state.backgroundExternalWaitSaving = null;
+  C.renderBackgroundExternalWaitSwitch();
+  const sw = byId("btn-background-external-wait");
+  assert.equal(sw.getAttribute("aria-checked"), "false");
+  assert.equal(sw.classList.contains("is-on"), false);
+  assert.equal(sw.disabled, false);
+  assert.equal(sw.getAttribute("aria-busy"), "false");
+
+  state.backgroundExternalWait = true;
+  C.renderBackgroundExternalWaitSwitch();
+  assert.equal(sw.getAttribute("aria-checked"), "true");
+  assert.equal(sw.classList.contains("is-on"), true);
+
+  state.backgroundExternalWaitSaving = false;
+  C.renderBackgroundExternalWaitSwitch();
+  assert.equal(sw.getAttribute("aria-checked"), "false");
+  assert.equal(sw.disabled, true);
+  assert.equal(sw.getAttribute("aria-busy"), "true");
+  state.backgroundExternalWaitSaving = null;
+
+  resetSession();
+  rpcHandler = (_method, p) => ({ settings: { backgroundExternalWait: p.backgroundExternalWait } });
+  assert.equal(await actions.toggleBackgroundExternalWait(), true);
+  assert.deepEqual([lastRpc("saveSettings").scope, lastRpc("saveSettings").backgroundExternalWait], ["global", true]);
+  assert.equal(state.backgroundExternalWait, true);
+  assert.equal(state.backgroundExternalWaitSaving, null);
+  assert.equal(byId("background-external-wait-save-status").textContent, "已保存 ✓");
+
+  const click = sw.listeners.click;
+  assert.equal(typeof click, "function");
+  click();
+  await flush();
+  assert.equal(state.backgroundExternalWait, false);
+  assert.deepEqual([lastRpc("saveSettings").scope, lastRpc("saveSettings").backgroundExternalWait], ["global", false]);
+  C.renderBackgroundExternalWaitSwitch();
+  assert.equal(sw.getAttribute("aria-checked"), "false");
+
+  rpcHandler = () => ({ error: { code: "SAVE_FAIL", message: "写入失败" } });
+  assert.equal(await actions.toggleBackgroundExternalWait(), false);
+  assert.equal(state.backgroundExternalWait, false);
+  assert.match(byId("background-external-wait-save-status").textContent, /^保存失败/);
+
+  const pending = Promise.withResolvers();
+  rpcHandler = () => pending.promise;
+  const saveWait = actions.toggleBackgroundExternalWait();
+  const before = rpcLog.length;
+  assert.equal(await actions.toggleBackgroundExternalWait(), false);
+  assert.equal(rpcLog.length, before);
+  stream.ingestStreamPayload({ type: "settings_updated", scope: "global", settings: { autoCheckUpdates: false } });
+  pending.resolve({ settings: { backgroundExternalWait: true, autoCheckUpdates: true } });
+  assert.equal(await saveWait, true);
+  assert.equal(state.backgroundExternalWaitSaving, null);
+  assert.equal(state.autoCheckUpdates, false, "迟到的保存回执不能覆盖其他开关的新广播");
+  rpcHandler = () => ({});
+});
+
+
+const navMod = await import("../../sidecars/studio/ui/nav.js");
+
+function countSubstr(hay, needle) {
+  return String(hay || "").split(needle).length - 1;
+}
+
+test("版本 A 路由与 setSettingsPane 向后兼容映射、静态 DOM 契约与文件数红线", () => {
+  const html = fs.readFileSync(path.join(studioDir, "index.html"), "utf8");
+  assert.equal(uiFiles.length, 23, "ui/*.js 保持 23 个模块");
+  assert.ok(fs.readFileSync(path.join(studioDir, "app.js"), "utf8").trimEnd().split(/\r?\n/).length <= 300);
+  const mainTabsBlock = html.slice(html.indexOf('id="main-view-tabs"'), html.indexOf('</nav>', html.indexOf('id="main-view-tabs"')));
+  assert.deepEqual([...mainTabsBlock.matchAll(/data-view="([^"]+)"/g)].map((m) => m[1]), ["board", "settings"]);
+  const collabBlock = html.slice(html.indexOf('id="collab-view-tabs"'), html.indexOf('</nav>', html.indexOf('id="collab-view-tabs"')));
+  assert.deepEqual([...collabBlock.matchAll(/data-collab-view="([^"]+)"/g)].map((m) => m[1]), ["current", "record"]);
+  assert.ok(!html.includes('id="btn-board-dispatch"'), "看板工具栏重复派发按钮已清理");
+  assert.ok(!html.includes("fonts.googleapis.com"), "不引入外部字体 CDN");
+  const requiredIds = [
+    "main-view-tabs", "topbar-mode-seg", "btn-conv-dispatch-toggle", "conv-mode-popover",
+    "btn-topbar-more", "topbar-more-popover", "conn-live-badge", "token-popover", "hdr-telemetry-brief", "btn-refresh-all",
+    "btn-copy-studio-url", "btn-theme-toggle", "topbar-update-badge", "settings-search-input", "settings-subnav",
+    "btn-settings-mobile-back", "preset-save-status", "global-preset-save-status", "project-unbound-state", "btn-unbound-goto-global",
+    "btn-project-enabled", "project-external-session-seg", "btn-settings-toggle-dispatch", "project-specs-section",
+    "btn-spec-curation-auto", "spec-curation-panel", "project-specs-body", "spec-quota-details", "spec-template-archive-details",
+    "btn-sync-roster-to-global", "btn-reset-roster-to-global", "btn-reset-presets", "btn-init-project-specs",
+    "runtime-cache-section", "sel-default-dispatch-mode", "default-dispatch-seg", "btn-default-project-enabled",
+    "btn-default-spec-enabled", "btn-default-external-session-visible", "role-presets-grid", "global-role-presets-grid",
+    "catalog-search-input", "btn-refresh-extensions", "btn-reload-capabilities", "btn-open-ext-wizard", "engine-workbench",
+    "btn-background-external-wait", "lbl-background-external-wait", "background-external-wait-desc", "background-external-wait-save-status",
+    "theme-mode-seg", "system-update-section", "system-update-progress", "studio-build-tag",
+    "comp-prompt-input", "composer-bar", "btn-composer-expand", "btn-composer-collapse", "composer-config-popover",
+    "btn-quick-mode-assign", "btn-collab-search", "btn-collab-queue", "record-subnav", "current-workbench-root",
+    "comp-target-heading", "btn-composer-close", "record-activity-panel", "current-workbench-panel",
+  ];
+  for (const id of requiredIds) assert.ok(html.includes(`id="${id}"`), `缺少静态 ID ${id}`);
+  const allIds = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(new Set(allIds).size, allIds.length, "静态 HTML 不得有重复 ID");
+  for (const p of S.SETTINGS_PANES) assert.ok(html.includes(`id="settings-pane-${p}"`), `缺少分区容器 ${p}`);
+
+  resetAll();
+  navMod.setActiveView("global");
+  composer.renderMainViewTabs();
+  assert.equal(state.activeView, "settings");
+  assert.equal(state.settingsPane, "global_defaults");
+  assert.equal(state.settingsScope, "global");
+  assert.equal(byId("studio-app").dataset.view, "settings");
+  assert.equal(byId("view-settings").hidden, false);
+  assert.equal(byId("view-global").hidden, true);
+
+  navMod.setActiveView("diff");
+  assert.equal(state.activeView, "diff");
+  assert.equal(state.collabView, "diff");
+  assert.equal(state.collabTab, "record");
+  assert.equal(state.recordTab, "changes");
+  navMod.setActiveView("members");
+  assert.equal(state.activeView, "members");
+  assert.equal(state.collabTab, "record");
+  assert.equal(state.recordTab, "members");
+  navMod.setActiveView("board");
+  assert.equal(state.activeView, "board");
+  assert.equal(state.collabTab, "current");
+  navMod.setActiveView("settings");
+  composer.renderMainViewTabs();
+  assert.equal(state.activeView, "settings");
+  assert.equal(state.settingsMobileDetail, false);
+
+  const aliases = {
+    roles: "project_members", project: "project_spec", cache: "project_storage",
+    general: "global_defaults", "global-roles": "global_members", extensions: "app_engines", catalog: "app_engines",
+  };
+  for (const [legacy, canonical] of Object.entries(aliases)) {
+    C.setSettingsPane(legacy);
+    assert.equal(state.settingsPane, canonical, legacy + " 映射失败");
+    assert.equal(state.activeView, "settings");
+  }
+  const scopes = { project: "project", global: "global", app: "app" };
+  for (const pane of S.SETTINGS_PANES) {
+    C.setSettingsPane(pane);
+    assert.equal(state.settingsPane, pane);
+    assert.equal(state.settingsScope, scopes[S.settingsScopeOf(pane)]);
+  }
+  const before = state.settingsPane;
+  C.setSettingsPane("not-a-pane");
+  assert.equal(state.settingsPane, before, "未知 pane 忽略");
+
+  sessionStorage.setItem(S.settingsPaneKey(), "cache");
+  assert.equal(S.readStoredSettingsPane(), "project_storage");
+  sessionStorage.setItem(S.settingsPaneKey(), "project_members");
+  assert.equal(S.readStoredSettingsPane(), "project_members");
+  resetAll();
+});
+
+test("未绑定项目四页只读空态且零项目 RPC、零跨作用域暗写；全局页正常可用", () => {
+  resetAll();
+  state.projectConfig = S.normalizeProjectConfig(cfgOf(A, { rosterSource: "global_template", rosterCustomized: false }));
+  assert.equal(S.hasBoundProject(), true);
+  for (const p of S.PROJECT_SETTINGS_PANES) {
+    C.setSettingsPane(p);
+    C.renderSettingsView();
+    assert.equal(byId("project-unbound-state").hidden, true);
+    assert.equal(byId(`settings-pane-${p}`).hidden, false);
+  }
+
+  C.openRosterMember("executor_codex");
+  C.renderSettingsView();
+  assert.ok(byId("role-presets-grid").html.includes("data-ps-key"));
+  state.conversationUnbound = true;
+  assert.equal(S.hasBoundProject(), false);
+  rpcLog.length = 0;
+  for (const p of S.PROJECT_SETTINGS_PANES) {
+    C.setSettingsPane(p);
+    C.renderSettingsView();
+    assert.equal(byId("project-unbound-state").hidden, false, `${p} 未绑定空态可见`);
+    assert.equal(byId(`settings-pane-${p}`).hidden, true, `${p} 功能容器阻断`);
+  }
+  assert.equal(rpcLog.filter((r) => ["listProjectSpecs", "getRuntimeCacheStatus", "specCuration", "saveSettings"].includes(r.method)).length, 0,
+    "未绑定项目设置页不得发起项目读写 RPC");
+  assert.ok(byId("role-presets-grid").html === "" || !byId("role-presets-grid").html.includes("data-ps-key"), "未绑定时不渲染项目成员编辑触发器");
+
+  C.setSettingsPane("global_members");
+  C.renderSettingsView();
+  assert.equal(byId("project-unbound-state").hidden, true);
+  assert.equal(byId("settings-pane-global_members").hidden, false);
+  assert.ok(byId("global-role-presets-grid").html.includes("成员列表"));
+  assert.equal(byId("global-preset-save-status").hidden, false);
+  assert.equal(byId("preset-save-status").hidden, true);
+
+  C.setSettingsPane("global_defaults");
+  C.renderSettingsView();
+  assert.equal(byId("settings-page-title").textContent, "默认规则");
+  resetAll();
+});
+
+test("成员实体列表、参数子页共用提示与六维参数、模式分工唯一开关与军师无首选", () => {
+  resetAll();
+  state.projectConfig = S.normalizeProjectConfig(cfgOf(A, { rosterSource: "global_template", rosterCustomized: false }));
+  C.setSettingsPane("project_members");
+  C.renderSettingsView();
+  const overview = byId("role-presets-grid").html;
+  assert.ok(overview.includes("成员列表") && overview.includes("模式分工"));
+  assert.ok(overview.includes("规范维护官（不属于任务派发阶段）"));
+  assert.ok(overview.includes("前往项目规范 ›"));
+  assert.ok(overview.includes("简单模式分工") && overview.includes("复杂模式分工"));
+  assert.ok(!overview.includes("data-curation-auto-toggle"), "成员页不得重复自动维护开关");
+  assert.ok(!overview.includes("data-mode-stage-toggle"), "成员总览不直接铺阶段开关");
+  assert.equal(byId("project-roster-source-badge").textContent, "跟随全局默认");
+  assert.equal(byId("project-roster-source-desc").textContent, "本项目首次修改后，将自动保存为独立阵容");
+  assert.equal(byId("btn-reset-presets").hidden, true);
+
+  state.rosterView = "member";
+  state.rosterMemberKey = "executor_codex";
+  C.renderSettingsView();
+  const editor = byId("role-presets-grid").html;
+  assert.ok(editor.includes("‹ 返回成员与分工"));
+  assert.ok(editor.includes("此成员的参数由简单模式和复杂模式共用；修改引擎、模型或权限会同时影响两种模式"));
+  assert.ok(editor.includes("标识：") && editor.includes(">executor_codex</code>"));
+  assert.ok(editor.includes('data-member-label="executor_codex"') && editor.includes('data-member-description="executor_codex"'));
+  for (const field of ["provider", "model", "effort", "permissionMode"]) {
+    assert.ok(editor.includes(`data-ps-field="${field}"`), `缺少参数 ${field}`);
+  }
+  assert.ok(editor.includes('data-ps-seg="executor_codex"'));
+  assert.ok(editor.includes('data-member-delete="executor_codex"'));
+  const modelOpts = presetOptions(state.presets.executor_codex, "model");
+  assert.ok(modelOpts.some((o) => o.value === S.CUSTOM_MODEL_PROMPT_VALUE), "模型下拉保留自定义模型 ID 入口");
+
+  state.rosterMemberKey = "curator_codex";
+  C.renderSettingsView();
+  const curatorEditor = byId("role-presets-grid").html;
+  assert.ok(curatorEditor.includes('data-curator-provider="curator_codex"'));
+  assert.ok(curatorEditor.includes('data-curator-locked="permissionMode"') && curatorEditor.includes('data-curator-locked="isolation"'));
+
+  state.rosterView = "mode";
+  state.rosterMode = "complex";
+  C.renderSettingsView();
+  const complexHtml = byId("role-presets-grid").html;
+  assert.equal(countSubstr(complexHtml, "data-mode-stage-toggle="), 2, "复杂模式仅军师/评审两个唯一阶段开关");
+  assert.ok(complexHtml.includes('data-pool-group="curator"'), "复杂模式分工包含规范维护第四阶段且不增冗余开关");
+  assert.ok(!/<button[^>]*data-mode-member-star[^>]*data-mode-group="advisor"/.test(complexHtml), "军师组无首选按钮");
+  assert.ok(complexHtml.includes('data-mode-member-star="executor_codex"'));
+
+  state.rosterMode = "relay";
+  C.renderSettingsView();
+  const relayHtml = byId("role-presets-grid").html;
+  assert.equal(countSubstr(relayHtml, "data-mode-stage-toggle="), 0);
+  assert.ok(relayHtml.includes('data-pool-group="executor"') && !relayHtml.includes('data-pool-group="reviewer"'));
+
+  C.gotoRolePreset("executor_codex");
+  assert.equal(state.settingsPane, "project_members");
+  assert.equal(state.rosterView, "member");
+  assert.equal(state.rosterMemberKey, "executor_codex");
+
+  C.closeRosterSubpage("project");
+  assert.equal(state.rosterView, "overview");
+  resetAll();
+});
+
+test("顶栏标题与模式直控状态、更多菜单与更新/提案提示圆点、来源条独立态", () => {
+  resetAll();
+  state.projectName = "演示项目";
+  composer.renderHeaderAndTitleBar();
+  assert.equal(byId("swarm-title").textContent, "AgentTower");
+  assert.equal(byId("swarm-subtitle").textContent, "演示项目");
+  assert.equal(byId("swarm-subtitle").hidden, false);
+  assert.equal(byId("btn-conv-dispatch-toggle").dataset.mode, "relay");
+  assert.equal(byId("conv-dispatch-text").textContent, "说明 ▾");
+
+  state.topbarMoreOpen = true;
+  composer.renderHeaderAndTitleBar();
+  assert.equal(byId("topbar-more-popover").hidden, false);
+  assert.equal(byId("studio-url-box").hidden, false);
+  assert.ok(byId("hdr-telemetry-brief").textContent.includes("Tok"));
+  state.topbarMoreOpen = false;
+  composer.renderHeaderAndTitleBar();
+  assert.equal(byId("topbar-more-popover").hidden, true);
+
+  state.activeView = "board";
+  state.systemUpdate = { hasUpdate: true, latestVersion: "9.9.9", dismissedVersion: "" };
+  composer.renderMainViewTabs();
+  assert.equal(byId("tab-settings-dot").hidden, false);
+  assert.equal(byId("settings-dot-app_updates").hidden, false);
+  state.systemUpdate = { hasUpdate: true, latestVersion: "9.9.9", dismissedVersion: "9.9.9" };
+  composer.renderMainViewTabs();
+  assert.equal(byId("settings-dot-app_updates").hidden, true);
+  state.systemUpdate = { hasUpdate: false };
+
+  state.specCuration = { ...state.specCuration, specEnabled: true, pendingProposal: { id: "p-dot", status: "pending", changes: [] } };
+  composer.renderMainViewTabs();
+  assert.equal(byId("settings-dot-project_spec").hidden, false);
+  assert.equal(byId("tab-settings-dot").hidden, false);
+  state.specCuration = { ...state.specCuration, pendingProposal: null };
+  composer.renderMainViewTabs();
+  assert.equal(byId("settings-dot-project_spec").hidden, true);
+  assert.equal(byId("tab-settings-dot").hidden, true);
+
+  state.activeView = "members";
+  composer.renderMainViewTabs();
+  assert.equal(byId("collab-view-tabs").hidden, false);
+  assert.equal(byId("view-members").hidden, false);
+  assert.equal(byId("view-settings").hidden, true);
+  state.activeView = "settings";
+  composer.renderMainViewTabs();
+  assert.equal(byId("collab-view-tabs").hidden, true);
+  assert.equal(byId("view-global").hidden, true);
+
+  state.activeView = "settings";
+  state.settingsPane = "project_members";
+  state.projectConfig = S.normalizeProjectConfig(cfgOf(A, { rosterSource: "project", rosterCustomized: true }));
+  C.renderSettingsView();
+  assert.equal(byId("project-roster-source-badge").textContent, "项目独立阵容");
+  assert.equal(byId("project-roster-source-desc").textContent, "不再随全局修改变化");
+  assert.equal(byId("settings-page-scope").textContent.includes("仅当前项目"), true);
+
+  C.setSettingsPane("global_members");
+  assert.ok(byId("settings-page-scope").textContent.includes("共"));
+  assert.ok(byId("settings-page-scope").textContent.includes("模板修订 r"));
+  resetAll();
+});
+
+test("按需发送面板平时 0px 隐藏，显式纠偏弹出并解耦阅读目标，发送后收起且保留 IME 229 防误发", async () => {
+  resetAll();
+  seedThread({ status: "running", queue: [{ id: "q1", text: "排队待办 A", createdAt: 120 }] });
+  seedThread({ id: "t2", memberName: "另一成员", status: "completed" });
+  byId("comp-prompt-input").value = "";
+  state.composerExpanded = false;
+  state.composerPopoverOpen = false;
+  composer.renderComposerState();
+  assert.equal(byId("at-composer").hidden, true);
+  assert.equal(byId("composer-bar").hidden, true);
+  assert.equal(byId("composer-expanded-body").hidden, true);
+  assert.equal(byId("btn-composer-expand").hidden, true, "不再渲染常驻收折条");
+  assert.equal(byId("at-composer").dataset.collapsed, "true");
+  assert.equal(byId("composer-queue-strip").hidden, true);
+
+  state.selectedThreadId = "";
+  state.manualTarget = false;
+  S.syncActiveTargetThread();
+  composer.renderComposerState();
+  assert.equal(byId("composer-expanded-body").hidden, true, "自动目标同步不得强行展开底栏");
+
+  composer.focusThreadInComposer("t1", false, "steer");
+  assert.equal(state.composerExpanded, true);
+  assert.equal(state.selectedThreadId, "t1");
+  assert.equal(byId("composer-expanded-body").hidden, false);
+  assert.equal(byId("at-composer").hidden, false);
+  assert.equal(byId("composer-queue-strip").hidden, false);
+  assert.ok(byId("comp-target-heading").textContent.startsWith("纠偏 ·"));
+  assert.equal(byId("btn-comp-queue").hidden, false);
+  assert.equal(byId("btn-comp-queue").textContent, "加入排队");
+  assert.equal(byId("btn-comp-steer").textContent, "立即纠偏");
+
+  byId("comp-prompt-input").value = "已打开面板的私有草稿";
+  navMod.openTaskDetail("t2");
+  S.syncActiveTargetThread();
+  composer.renderComposerState();
+  assert.equal(state.taskDetailThreadId, "t2");
+  assert.equal(state.selectedThreadId, "t1", "切换查看任务详情不改写已打开面板收件人");
+  assert.equal(byId("comp-prompt-input").value, "已打开面板的私有草稿");
+
+  const input = byId("comp-prompt-input");
+  const sendsBefore = rpcLog.filter((r) => ["sendToThread", "launchThread"].includes(r.method)).length;
+  const evt229 = { key: "Enter", shiftKey: false, isComposing: false, keyCode: 229, prevented: false, preventDefault() { this.prevented = true; } };
+  input.listeners.keydown(evt229);
+  assert.equal(evt229.prevented, false);
+  await flush();
+  assert.equal(rpcLog.filter((r) => ["sendToThread", "launchThread"].includes(r.method)).length, sendsBefore, "229 候选词回车不得发送");
+
+  rpcHandler = () => ({ action: "steered_live" });
+  await composer.handleComposerSubmit("steer");
+  assert.equal(state.composerExpanded, false, "发送完成后立即收起");
+  assert.equal(byId("at-composer").hidden, true);
+  assert.equal(byId("composer-bar").hidden, true);
+
+  state.conversationUnbound = true;
+  state.composerExpanded = true;
+  composer.renderComposerState();
+  assert.equal(byId("at-composer").hidden, true, "未绑定会话强制隐藏发送面板");
+  resetAll();
+});
+
+test("「当前 | 记录」任务工作台分组、孤立改动托底、待处理中心统一收纳与详情动作分层", async () => {
+  resetAll();
+  seedThread({ id: "t1", memberName: "执行甲", status: "running", queue: [{ id: "q1", text: "后续补充", createdAt: 120 }] });
+  seedThread({ id: "t2", memberName: "完成乙", status: "completed", queue: [], items: [{ id: "done1", type: "assistant_message", text: "全部改完并通过测试", createdAt: 130 }] });
+  seedThread({ id: "t3", memberName: "失败丙", status: "failed", queue: [], error: "测试失败", currentRun: { id: "rf", status: "failed", checkpoint: { pendingTools: ["Edit"], hasSideEffects: true } } });
+  seedThread({ id: "host-root", memberName: "主会话", isNativeHost: true, status: "running", queue: [] });
+  state.worktrees = [
+    N.normalizeWorktree({ id: "wt-active", threadId: "t1", rootConversationId: ROOT, branch: "tower/t1", filesCount: 2, additions: 8, deletions: 3, dirty: true }),
+    N.normalizeWorktree({ id: "wt-orphan", threadId: "gone-owner", rootConversationId: ROOT, branch: "tower/orphan", threadTitle: "归档遗留改动", memberLabel: "已归档执行官", files: [{ path: "src/a.js", status: "modified", additions: 4, deletions: 1 }], dirty: true }),
+  ];
+  state.pendingRequests.set("req-1", { id: "req-1", threadId: "t1", rootConversationId: ROOT, kind: "question", status: "pending", title: "选择方案", questions: [{ question: "选哪个", options: ["A", "B"] }] });
+  state.healthIncidents = [{ id: "inc-1", threadId: "t1", runId: "run-1", kind: "budget_warning", status: "open", title: "预算告警" }];
+  state.specCuration = { ...state.specCuration, specEnabled: true, pendingProposal: { id: "prop-1", status: "pending", changes: [{}, {}] } };
+
+  const model = boardView.getCurrentWorkbenchModel();
+  assert.deepEqual(model.activeTasks.map((t) => t.id), ["t1", "t3"]);
+  assert.deepEqual(model.completedTasks.map((t) => t.id), ["t2"]);
+  assert.ok(!model.taskThreads.some((t) => t.id === "host-root"), "主会话根节点不冒充任务卡");
+  assert.deepEqual(model.pendingWorktrees.map((w) => w.id), ["wt-orphan"]);
+  assert.equal(model.pendingItems.length, 3);
+  assert.equal(model.queueCount, 1);
+  const mapSizeBefore = state.threadsMap.size;
+  worktreeView.renderDiffView();
+  boardView.renderCurrentView();
+  assert.equal(state.threadsMap.size, mapSizeBefore, "孤立改动绝不构造假成员线程");
+  const listHtml = byId("current-workbench-root").innerHTML;
+  assert.ok(listHtml.includes("进行中与待处理") && listHtml.includes("待收尾改动") && listHtml.includes("已完成"));
+  assert.ok(listHtml.includes("等待你处理 3 项") && listHtml.includes("已归档执行官"));
+  assert.ok(listHtml.includes("+4") && listHtml.includes("-1"));
+
+  state.taskDetailThreadId = "t1";
+  boardView.renderCurrentView();
+  const runDetail = byId("current-workbench-root").innerHTML;
+  assert.ok(runDetail.includes("当前进展") && runDetail.includes("纠偏") && runDetail.includes("停止") && runDetail.includes("更多 ⋯"));
+  assert.ok(runDetail.includes("代码改动") && runDetail.includes("执行记录") && runDetail.includes("运行详情与耗时"));
+
+  state.taskDetailThreadId = "t2";
+  boardView.renderCurrentView();
+  const doneDetail = byId("current-workbench-root").innerHTML;
+  assert.ok(doneDetail.includes("全部改完并通过测试") && doneDetail.includes("继续对话") && !doneDetail.includes("终审改动") && !doneDetail.includes("data-task-review"));
+
+  state.taskDetailThreadId = "t3";
+  boardView.renderCurrentView();
+  const failDetail = byId("current-workbench-root").innerHTML;
+  assert.ok(failDetail.includes("原工单重试") && failDetail.includes("换模型重试") && failDetail.includes("断点现场"));
+
+  const narrow = window.matchMedia;
+  try {
+    window.matchMedia = (q) => ({ matches: String(q).includes("900px") });
+    state.taskDetailThreadId = "";
+    state.pendingCenterOpen = false;
+    state.pendingCenterPage = false;
+    boardView.renderCurrentView();
+    byId("current-workbench-root").listeners.click({ target: { closest: (sel) => sel === "[data-pending-center-open]" ? { dataset: {} } : null } });
+    assert.deepEqual([state.pendingCenterOpen, state.pendingCenterPage], [true, true], "窄屏点击进入整页等待处理");
+    boardView.renderCurrentView();
+    assert.ok(byId("current-workbench-root").innerHTML.includes("data-pending-page=\"1\""));
+
+    state.pendingRequests.clear();
+    state.healthIncidents = [];
+    state.specCuration = { ...state.specCuration, pendingProposal: null };
+    boardView.renderCurrentView();
+    assert.deepEqual([state.pendingCenterOpen, state.pendingCenterPage], [false, false], "全部处理完自动回到列表");
+  } finally {
+    window.matchMedia = narrow;
+  }
+  resetAll();
+});
+
+test("任务清空后仍能处理孤立改动与规范提案，历史合入与清理状态互不混淆", () => {
+  state.worktrees = [N.normalizeWorktree({id: "orphan", rootConversationId: ROOT, threadId: "gone", branch: "tower/orphan"})];
+  boardView.renderCurrentView();
+  assert.ok(byId("current-workbench-root").innerHTML.includes("tower/orphan"));
+  state.worktrees = [];
+  state.specCuration = curation({ pendingProposal: { id: "only", status: "pending", changes: [] } });
+  boardView.renderCurrentView();
+  assert.equal(byId("board-empty-state").hidden, true);
+  assert.ok(byId("current-workbench-root").innerHTML.includes("等待你处理 1 项"));
+  for (const [outcome, label] of Object.entries({ merged: "已合入", integrated: "已合入并清理", cleaned: "已清理", discarded: "已丢弃", removed: "已移除" })) {
+    state.worktreeHistory = [N.normalizeWorktreeHistory({ rootConversationId: ROOT, outcome })];
+    worktreeView.renderDiffView();
+    assert.ok(byId("wt-diff-viewer").innerHTML.includes(label), outcome);
+  }
+});
+
+test("顶栏「分工」与说明浮层直达对应模式分工，未绑定落全局且返回协作保留现场且不切换对话模式", () => {
+  resetAll();
+  state.taskDetailThreadId = "t1";
+  byId("studio-main").scrollTop = 77;
+  stream.applyConversationPolicyPayload({ rootConversationId: ROOT, orchestrationMode: "complex", source: "explicit", policyRevision: 2 });
+  C.openModeAssignShortcut();
+  assert.equal(state.settingsPane, "project_members");
+  assert.equal(state.rosterView, "mode");
+  assert.equal(state.rosterMode, "complex");
+  C.renderSettingsView();
+  const editorHtml = byId("role-presets-grid").html;
+  assert.ok(editorHtml.includes("‹ 返回协作") && editorHtml.includes("成员参数设置 ›"));
+  assert.ok(editorHtml.includes('data-mode-editor-switch="relay"') && editorHtml.includes('data-mode-editor-switch="complex"'));
+
+  C.openRosterModeSubpage("relay", "project");
+  C.renderSettingsView();
+  assert.equal(state.rosterMode, "relay");
+  assert.equal(S.currentOrchestrationMode(), "complex", "切换分工编辑页不得改当前对话模式");
+  assert.ok(byId("role-presets-grid").html.includes('data-mode-editor="relay"'));
+
+  const projectDirtyBefore = state.dirtyModeProfiles.size;
+  C.toggleModeMember("relay", "executor", "executor_codex", "project");
+  assert.equal(state.dirtyModeProfiles.size, projectDirtyBefore + 1, "勾选修改进入自动保存脏集");
+  state.dirtyModeProfiles.clear();
+
+  C.closeRosterSubpage("project", "collab");
+  assert.equal(state.activeView, "board");
+  assert.equal(state.taskDetailThreadId, "t1");
+  assert.equal(state.collabTab, "current");
+  assert.equal(state.rosterReturnToCollab, null);
+
+  stream.applyConversationPolicyPayload({ rootConversationId: ROOT, orchestrationMode: "passthrough", source: "explicit", policyRevision: 3 });
+  C.openModeAssignShortcut();
+  assert.equal(state.rosterMode, "complex");
+  assert.equal(S.currentOrchestrationMode(), "passthrough");
+  C.closeRosterSubpage("project", "collab");
+  assert.equal(rpcLog.length, 0, "浏览和切换分工不提交设置或切换对话模式");
+
+  resetAll("");
+  state.conversationUnbound = true;
+  stream.applyConversationPolicyPayload({ rootConversationId: ROOT, orchestrationMode: "direct", source: "explicit", policyRevision: 1 });
+  C.openModeAssignShortcut();
+  assert.equal(state.settingsPane, "global_members");
+  assert.equal(state.rosterMode, "complex", "direct 默认直达复杂模式分工，未绑定走全局");
+  state.globalPresets = seedPresets();
+  C.openRosterModeSubpage("relay", "global");
+  C.renderSettingsView();
+  const globalHtml = byId("global-role-presets-grid").html;
+  assert.ok(globalHtml.includes("全局默认模板") && globalHtml.includes('data-mode-editor="relay"'));
+  const enabledRelayKeys = state.globalModeProfiles.relay.executor.enabledKeys;
+  assert.ok(enabledRelayKeys.length > 1);
+  C.toggleModeMember("relay", "executor", enabledRelayKeys[0], "global");
+  assert.ok(P.hasPendingGlobalPresetChanges(), "全局分工勾选应进入全局自动保存脏集");
+  assert.equal(state.dirtyModeProfiles.size, 0, "未绑定编辑分工绝不污染项目脏集");
+  resetAll();
+});
+
+test("人工军师团/独立终审/新建派发入口、三套弹层与死草稿字段全部移除，保留纠偏重试与透传引导", () => {
+  const html = fs.readFileSync(path.join(studioDir, "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(studioDir, "styles.css"), "utf8");
+  for (const id of [
+    "btn-open-dispatch", "btn-summon-council", "btn-astra-review", "btn-empty-council", "btn-empty-dispatch",
+    "btn-tpl-council", "dispatch-drawer-backdrop", "council-modal-backdrop", "review-modal-backdrop",
+  ]) assert.ok(!html.includes(`id="${id}"`), `已废弃入口/弹层不应残留 #${id}`);
+
+  const emptyDefault = html.slice(html.indexOf('id="board-empty-default"'), html.indexOf('id="board-passthrough-guide"'));
+  assert.ok(!emptyDefault.includes("empty-actions"), "空态默认卡不再含人工派发按钮组");
+  assert.ok(emptyDefault.includes("直接在主对话交代需求") && emptyDefault.includes("实时进展、待处理事项与代码改动会自动在此呈现"));
+  assert.ok(html.includes('id="board-passthrough-guide"') && html.includes("data-passthrough-enable"));
+  for (const id of [
+    "member-drawer-backdrop", "retry-modal-backdrop", "ext-modal-backdrop", "custom-model-modal-backdrop",
+    "at-composer", "comp-prompt-input", "btn-collab-queue", "btn-quick-mode-assign", "btn-topbar-more",
+  ]) assert.ok(html.includes(`id="${id}"`), `保留能力 DOM #${id} 必须存在`);
+
+  for (const cls of ["quick-launch-pills", "collab-wide-quick", "current-bottom-quick", "btn-new-task"]) {
+    assert.ok(!html.includes(cls) && !css.includes(cls), `死样式类 ${cls} 已清理`);
+  }
+  for (const key of ["reviewDraft", "reviewDraftCustomized", "batchDrafts", "dispatchSelection", "dispatchMode", "selectedPresetChip"]) {
+    assert.ok(!(key in state), `state.${key} 死字段已清理`);
+  }
+  for (const fn of [
+    "submitDispatchDrawer", "openDispatchDrawer", "openCouncilModal", "closeCouncilModal", "submitCouncilSummon",
+    "openCodeReviewModal", "closeCodeReviewModal", "submitCodeReviewModal", "triggerAstraCodeReview", "handleReviewPoolAction",
+  ]) assert.equal(modals[fn], undefined, `modals.${fn} 死导出已移除`);
+  assert.equal(typeof modals.openRetryModal, "function");
+  assert.equal(typeof modals.executeRetry, "function");
+  assert.equal(typeof modals.openExtensionWizard, "function");
+  assert.equal("stageGateMessage" in composer, false);
+
+  members.renderMembersView();
+  const emptyMembers = byId("members-roster-list").innerHTML;
+  assert.ok(!emptyMembers.includes("新建任务"));
+  seedThread({ id: "done-x", status: "completed", items: [{ id: "a1", type: "assistant_message", text: "已完成结论", createdAt: 130 }] });
+  state.membersStatusFilter = "active";
+  members.renderMembersView();
+  const filteredMembers = byId("members-roster-list").innerHTML;
+  assert.notEqual(filteredMembers, emptyMembers);
+  assert.ok(!filteredMembers.includes("新建任务"));
+  state.membersStatusFilter = "all";
+  state.taskDetailThreadId = "done-x";
+  boardView.renderCurrentView();
+  const doneHtml = byId("current-workbench-root").innerHTML;
+  assert.ok(doneHtml.includes("继续对话") && doneHtml.includes("更多 ⋯"));
+  assert.ok(!doneHtml.includes("终审") && !doneHtml.includes("data-current-council") && !doneHtml.includes("current-bottom-quick"));
+
+  state.detailDrawerThreadId = "done-x";
+  members.renderMemberDrawer();
+  const barHtml = byId("md-actions-bar").innerHTML;
+  assert.ok(barHtml.includes("继续对话") && barHtml.includes("切换模型/思考"));
+  assert.ok(!barHtml.includes("astra-review") && !barHtml.includes("终审"));
+
+  seedThread({ id: "run-y", status: "running" });
+  state.detailDrawerThreadId = "run-y";
+  members.renderMemberDrawer();
+  const runBarHtml = byId("md-actions-bar").innerHTML;
+  assert.ok(runBarHtml.includes("立即纠偏") && runBarHtml.includes("data-md-action="));
+  assert.ok(!runBarHtml.includes("终审"));
+});
+
+test("规范维护的补充说明或打回意见失焦后仍阻止热刷新，清空后可刷新", async () => {
+  const originalQuery = document.querySelectorAll;
+  const originalReload = location.reload;
+  const draft = { value: "保留尚未提交的维护意见" };
+  const next = "b".repeat(64);
+  let reloads = 0;
+  try {
+    state.loadedAssetHash = "a".repeat(64);
+    byId("comp-prompt-input").value = "";
+    document.querySelectorAll = selector => selector === "[data-at-draft]" ? [draft] : [];
+    location.reload = () => reloads++;
+    getHandler = () => ({ ok: true, frontendAssetHash: next });
+    checkAssetUpdate(next);
+    await flush();
+    assert.equal(reloads, 0);
+    draft.value = "";
+    checkAssetUpdate(next);
+    await flush();
+    assert.equal(reloads, 1);
+  } finally {
+    document.querySelectorAll = originalQuery;
+    if (originalReload === undefined) delete location.reload;
+    else location.reload = originalReload;
+  }
+});
+
+test("relayHostActionPrompts 失败/成功计数区分，纠偏与重试在代派失败时只报错不弹假成功且恢复草稿", async () => {
+  const origAgent = window.sidecar.agent;
+  const origExec = document.execCommand;
+  try {
+    window.sidecar.agent = undefined;
+    document.execCommand = undefined;
+
+    assert.deepEqual(await relayHostActionPrompts({ ok: true }), { attempted: 0, delivered: 0 });
+    assert.equal(toasts.length, 0);
+
+    const failed = await relayHostActionPrompts({ code: "HOST_DISPATCH_REQUIRED", hostAction: { hostPrompt: "原生代派" } });
+    assert.deepEqual(failed, { attempted: 1, delivered: 0 });
+    assert.equal(toasts.at(-1).kind, "error");
+    assert.equal(toasts.some(t => t.kind === "success"), false, "代派失败不得弹成功绿条");
+
+    resetSession();
+    const retryThread = seedThread({ id: "t-retry-fail", status: "failed", error: "测试失败" });
+    const statusBefore = retryThread.status;
+    rpcHandler = (m) => m === "retryRun" ? { code: "HOST_DISPATCH_REQUIRED", hostActions: [{ hostPrompt: "原生重试代派" }] } : {};
+    await modals.executeRetry("t-retry-fail");
+    assert.equal(lastRpc("retryRun").threadId, "t-retry-fail");
+    assert.equal(retryThread.status, statusBefore);
+    assert.equal(toasts.some(t => t.kind === "error"), true, "重试代派失败有红条");
+    assert.equal(toasts.some(t => t.kind === "success"), false, "重试代派失败不得再弹「已重新发起执行」绿条");
+
+    resetSession();
+    seedThread({ id: "t1", status: "running" });
+    composer.focusThreadInComposer("t1", false, "steer");
+    byId("comp-prompt-input").value = "保留这条纠偏草稿";
+    toasts.length = 0;
+    rpcHandler = (m) => m === "sendToThread" ? { code: "HOST_DISPATCH_REQUIRED", hostActions: [{ hostPrompt: "原生续聊代派" }] } : {};
+    await composer.handleComposerSubmit("steer");
+    assert.equal(byId("comp-prompt-input").value, "保留这条纠偏草稿", "代派失败恢复纠偏草稿");
+    assert.equal(state.composerExpanded, true, "代派失败不收起纠偏面板");
+    assert.equal(toasts.some(t => t.kind === "error"), true);
+    assert.equal(toasts.some(t => t.kind === "success"), false, "代派失败不弹成功 Toast");
+
+    const sent = [];
+    window.sidecar.agent = { async sendMessage(text) { sent.push(text); } };
+    byId("comp-prompt-input").value = "成功投递的纠偏";
+    rpcHandler = (m) => m === "sendToThread" ? { code: "HOST_DISPATCH_REQUIRED", hostActions: [{ hostPrompt: "原生续聊代派" }] } : {};
+    await composer.handleComposerSubmit("steer");
+    assert.equal(sent.length, 1);
+    assert.equal(byId("comp-prompt-input").value, "", "代派成功清空草稿");
+    assert.equal(state.composerExpanded, false, "代派成功收起纠偏面板");
+
+    const partial = await relayHostActionPrompts({ hostActions: [{ hostPrompt: "有效指令" }, {}, { hostPrompt: "  " }] });
+    assert.deepEqual(partial, { attempted: 3, delivered: 1 });
+    assert.equal(sent.at(-1), "有效指令");
+  } finally {
+    window.sidecar.agent = origAgent;
+    if (origExec === undefined) delete document.execCommand;
+    else document.execCommand = origExec;
+  }
+});
+
+
+test("shortMemberName 展示名与底层 ID 解耦，memberChipName 跟随真实显示名且协议匹配不混用", () => {
+  state.presets = seedPresets();
+  state.globalPresets = { custom_remote: { key: "custom_remote", group: "executor", label: "全局外援" } };
+  state.presets.executor_codex.label = "后端攻坚手";
+  assert.equal(N.shortMemberName({ isNativeHost: true, memberName: "coordinator", role: "commander" }), "主会话");
+  assert.equal(N.shortMemberName({ isNativeHost: true, parentThreadId: "", memberName: "host-root" }), "主会话");
+  assert.equal(N.shortMemberName({ memberName: "coordinator" }), "主会话");
+  assert.equal(N.shortMemberName({ presetKey: "executor_codex", memberName: "executor_codex" }), "后端攻坚手");
+  assert.equal(N.shortMemberName({ memberName: "executor_codex-2" }), "后端攻坚手 #2");
+  assert.equal(N.shortMemberName({ memberName: "custom_remote-3" }), "全局外援 #3");
+  assert.equal(N.shortMemberName({ presetKey: "missing_preset", memberName: "custom_missing", meta: { memberLabel: "历史快照中文名" } }), "历史快照中文名");
+  assert.equal(N.shortMemberName({ memberName: "agent-a1b2c3" }), "原生子成员");
+  assert.equal(N.shortMemberName({ memberName: "agent-a1b2c3", title: "资料检索员" }), "资料检索员");
+  assert.equal(N.shortMemberName({ memberName: "custom_unmatched" }), "custom_unmatched");
+
+  assert.equal(S.memberChipName("executor_codex"), "后端攻坚手");
+  assert.equal(widgets.roleTitle("executor_codex"), "后端攻坚手");
+  state.presets.executor_codex.label = "一个非常非常非常长的成员名字";
+  assert.ok(S.memberChipName("executor_codex").endsWith("…") && S.memberChipName("executor_codex").length <= 12);
+
+  const worker = seedThread({ id: "sw1", isSwarmMember: true, memberName: "worker_swarm_1", presetKey: "executor_codex", role: "executor" });
+  state.presets.executor_codex.label = "执行 · 中文名";
+  assert.equal(members.nativeSwarmMemberName(worker), "worker_swarm_1");
+  assert.ok(members.swarmFinishPrompt(members.nativeSwarmMemberName(worker)).startsWith("@worker_swarm_1 "));
+  state.boardMessages = [
+    { seq: 1, agent: "coordinator", mentions: ["worker_swarm_1"], text: "@worker_swarm_1 请核查并发", rootConversationId: ROOT, source: "native-swarm", ts: 101 },
+    { seq: 2, agent: "worker_swarm_1", text: "已完成并发核查结论", rootConversationId: ROOT, source: "native-swarm", ts: 102 },
+  ];
+  worker.rootConversationId = ROOT;
+  const orders = N.groupThreadWorkOrders(worker);
+  const allTexts = orders.flatMap((o) => o.items.map((i) => i.text || ""));
+  assert.ok(allTexts.some((t) => t.includes("已完成并发核查结论")), "Swarm 黑板合并必须继续用原始 memberName 而非中文显示名");
+
+  state.threadsMap.set("sw1", worker);
+  const posts = boardView.buildBoardPosts([worker]);
+  const boardPost = posts.find((p) => p.authorRaw === "worker_swarm_1" && p.postId.startsWith("bm_"));
+  assert.ok(boardPost && boardPost.thread.id === "sw1" && boardPost.authorName === "执行 · 中文名", "看板帖子按原始 memberName 归到线程且展示中文名");
+  const other = seedThread({ id: "sw2", isSwarmMember: true, memberName: "worker_swarm_2", presetKey: "executor_codex", role: "executor" });
+  state.boardMessages.push({ seq: 3, agent: other.memberName, text: "同名成员消息", rootConversationId: ROOT, source: "native-swarm", ts: 103 });
+  state.boardMemberFilters.add(worker.id);
+  assert.deepEqual(boardView.getFilteredBoardPosts([worker, other]).map(p => p.authorRaw).sort(), ["coordinator", worker.memberName]);
+});
+
+test("带数字后缀的自定义键与分身按绑定身份区分，历史快照保留编号", () => {
+  state.presets.worker = { label: "原成员" };
+  state.presets["worker-2"] = { label: "独立成员" };
+  assert.equal(N.shortMemberName({ presetKey: "worker-2", memberName: "worker-2" }), "独立成员");
+  assert.equal(N.shortMemberName({ memberName: "worker-2" }), "独立成员");
+  assert.equal(N.shortMemberName({ presetKey: "worker", memberName: "worker-2" }), "原成员 #2");
+  assert.equal(N.shortMemberName({ presetKey: "lost", memberName: "lost-2", meta: { memberLabel: "历史成员" } }), "历史成员 #2");
+});
+
+test("项目防抖期间收到其他窗口取消星标的广播，保存备注和勾选不能复活星标", async () => {
+  switchProject(A, 5, "A");
+  C.toggleModeMember("relay", "executor", "executor_kimi");
+  C.setMemberDescription("executor_codex", "本地备注");
+  const remote = roster(A, 6, "A");
+  remote.modeProfiles.relay.executor.preferredKey = null;
+  P.mergeRemotePresets(remote);
+  rpcHandler = (_method, params) => {
+    if (params.expectedPresetRevision === 5) return { error: { code: "PRESET_REVISION_CONFLICT", details: { currentRevision: 6, settings: remote } } };
+    return { ...remote, presetRevision: 7, modeProfiles: params.modeProfiles || remote.modeProfiles };
+  };
+  await P.ensurePresetsSaved();
+  assert.equal(state.modeProfiles.relay.executor.preferredKey, null);
+  assert.ok(!state.modeProfiles.relay.executor.enabledKeys.includes("executor_kimi"));
+  assert.equal(saves().at(-1).presets.executor_codex.description, "本地备注");
+});
+
+test("全局 CAS 合并保留本地取消星标、清空备注和远端勾选、改名", async () => {
+  const initial = roster(A, 5, "A");
+  P.mergeRemoteGlobalTemplate(initial);
+  C.setGlobalModePreferred("relay", "executor", "executor_claude");
+  C.setGlobalMemberDescription("executor_codex", "");
+  const remote = roster(A, 6, "B");
+  remote.modeProfiles.relay.executor.enabledKeys = ["executor_codex", "executor_claude"];
+  rpcHandler = (_method, params) => {
+    if (params.expectedPresetRevision === 5) return { error: { code: "PRESET_REVISION_CONFLICT", details: { currentRevision: 6, settings: remote } } };
+    return { globalTemplate: { ...remote, presetRevision: 7, modeProfiles: params.modeProfiles || remote.modeProfiles } };
+  };
+  await P.saveAllGlobalRolePresets();
+  assert.deepEqual(saves().at(-1).presets.executor_codex, { description: "" });
+  assert.deepEqual(state.globalModeProfiles.relay.executor, { enabledKeys: ["executor_codex", "executor_claude"], preferredKey: null });
+  assert.equal(state.globalPresets.executor_codex.label, "B-executor_codex");
+});
+
+test("备注发生同字段冲突后，失焦不能把旧输入重新写回", async () => {
+  switchProject(A, 5, "A");
+  const grid = byId("role-presets-grid");
+  const event = { target: { dataset: { memberDescription: "executor_codex" }, value: "本地备注" } };
+  grid.listeners.input(event);
+  const remote = roster(A, 6, "A");
+  remote.presets.executor_codex.description = "远端备注";
+  rpcHandler = () => ({ error: { code: "PRESET_REVISION_CONFLICT", details: { currentRevision: 6, settings: remote } } });
+  await P.ensurePresetsSaved();
+  grid.listeners.change(event);
+  assert.equal(state.presets.executor_codex.description, "远端备注");
+  assert.equal(P.hasPendingPresetChanges(), false);
+});
+
+test("项目成员删除回执迟到，同键重建保留新名称与备注", async () => {
+  switchProject(A, 5, "A");
+  P.queuePresetDelete("executor_codex");
+  const hold = Promise.withResolvers();
+  rpcHandler = (_method, params) => params.deletePresets ? hold.promise : { ...roster(A, 7, "A"), presets: structuredClone(state.presets) };
+  const saving = P.saveAllRolePresets();
+  await flush();
+  C.startAddMember("executor");
+  C.updateMemberDraftField("key", "executor_codex");
+  C.updateMemberDraftField("label", "新成员");
+  C.updateMemberDraftField("description", "新备注");
+  C.confirmAddMember();
+  const removed = roster(A, 6, "A");
+  delete removed.presets.executor_codex;
+  hold.resolve(removed);
+  await saving;
+  assert.equal(saves().at(-1).presets.executor_codex.description, "新备注");
+  assert.equal(state.presets.executor_codex.label, "新成员");
+});
+
+test("星标可选：归一化、切开/关、取消勾选与删除不强推他人、新增不占星标", () => {
+  const profiles = S.normalizeClientModeProfiles({
+    relay: { executor: { enabledKeys: ["executor_codex", "executor_kimi"], preferredKey: null } },
+    complex: {
+      executor: { enabledKeys: ["executor_codex", "executor_kimi"], preferredKey: "" },
+      reviewer: { enabledKeys: ["reviewer"], preferredKey: "reviewer" },
+      curator: { enabledKeys: ["curator_codex"], preferredKey: null },
+    },
+  }, state.presets);
+  assert.equal(profiles.relay.executor.preferredKey, null);
+  assert.equal(profiles.complex.executor.preferredKey, null);
+  assert.equal(profiles.complex.curator.preferredKey, null);
+  assert.equal(S.normalizeClientModeProfiles({ relay: { executor: { enabledKeys: ["executor_claude", "executor_kimi"] } } }, state.presets).relay.executor.preferredKey, "executor_claude");
+
+  state.modeProfiles.relay.executor = { enabledKeys: ["executor_codex", "executor_kimi"], preferredKey: null };
+  C.setModePreferred("relay", "executor", "executor_codex");
+  assert.equal(state.modeProfiles.relay.executor.preferredKey, "executor_codex");
+  assert.ok(toasts.some((t) => t.text.includes("再次点击可取消")));
+  C.setModePreferred("relay", "executor", "executor_codex");
+  assert.equal(state.modeProfiles.relay.executor.preferredKey, null);
+  assert.ok(toasts.some((t) => t.text.includes("已取消首选，未设首选时由主会话按备注与任务自主选人")));
+
+  C.setModePreferred("relay", "executor", "executor_kimi");
+  C.toggleModeMember("relay", "executor", "executor_kimi");
+  assert.equal(state.modeProfiles.relay.executor.preferredKey, null);
+  assert.deepEqual(state.modeProfiles.relay.executor.enabledKeys, ["executor_codex", "executor_kimi"].filter(k => k !== "executor_kimi"));
+  C.toggleModeMember("relay", "executor", "executor_kimi");
+  assert.equal(state.modeProfiles.relay.executor.preferredKey, null, "重新勾选且当前无星标时不强占星标");
+
+  state.modeProfiles.relay.executor.preferredKey = "executor_codex";
+  P.queuePresetDelete("executor_codex");
+  assert.equal(state.modeProfiles.relay.executor.preferredKey, null, "删除当前首选不推下一位上星标");
+  state.pendingDeletes.clear();
+  state.modeProfiles.relay.executor = { enabledKeys: ["executor_kimi"], preferredKey: null };
+  state.presets[S.MEMBER_DRAFT_KEY] = P.newCustomPresetBase("executor");
+  P.commitMemberDraft("executor_added_no_star", "relay");
+  assert.ok(state.modeProfiles.relay.executor.enabledKeys.includes("executor_added_no_star"));
+  assert.equal(state.modeProfiles.relay.executor.preferredKey, null, "新增成员不强占空星标");
+
+  state.rosterView = "mode";
+  state.rosterMode = "relay";
+  C.renderSettingsView();
+  const modeHtml = byId("role-presets-grid").html;
+  assert.ok(modeHtml.includes("★ 首选可选：设了优先派该成员，不设由主会话自主选人"));
+  state.modeProfiles.relay.executor.preferredKey = "executor_kimi";
+  C.renderSettingsView();
+  assert.ok(byId("role-presets-grid").html.includes("点击取消首选"));
+});
+
+test("备注 description 脏标记、事件防抖保存、清空持久化与草稿建议名/折叠标识", async () => {
+  state.projectConfig = S.normalizeProjectConfig(cfgOf(A, { rosterSource: "project", rosterCustomized: true }));
+  state.globalPresets = seedPresets();
+  C.setSettingsPane("project_members");
+  state.rosterView = "member";
+  state.rosterMemberKey = "executor_codex";
+  C.renderSettingsView();
+  assert.ok(byId("role-presets-grid").html.includes('data-member-description="executor_codex"'));
+
+  byId("role-presets-grid").listeners.input({ target: { dataset: { memberDescription: "executor_codex" }, value: "擅长数据库事务与压测" } });
+  assert.equal(state.presets.executor_codex.description, "擅长数据库事务与压测");
+  assert.ok(state.dirtyPresets.get("executor_codex")?.has("description"), "备注进入脏标记");
+  assert.ok([...store.values()].some((v) => v.includes("擅长数据库事务与压测")), "备注进入 sessionStorage 草稿暂存");
+
+  state.rosterView = "overview";
+  C.renderSettingsView();
+  assert.ok(byId("role-presets-grid").html.includes('class="roster-m-desc"') && byId("role-presets-grid").html.includes("擅长数据库事务与压测"));
+
+  rpcHandler = () => ({ ok: true, presetRevision: Math.max(1, (state.serverPresetRevision || 0) + 1) });
+  await P.ensurePresetsSaved();
+  assert.equal(lastRpc("saveSettings").presets.executor_codex.description, "擅长数据库事务与压测");
+
+  byId("role-presets-grid").listeners.input({ target: { dataset: { memberDescription: "executor_codex" }, value: "" } });
+  await P.ensurePresetsSaved();
+  assert.equal(lastRpc("saveSettings").presets.executor_codex.description, "", "备注可清空为空字符串并保存");
+
+  C.setMemberDescription("executor_codex", "全局调度参考", "global");
+  assert.equal(state.globalPresets.executor_codex.description, "全局调度参考");
+  assert.ok(state.globalDirtyPresets.get("executor_codex")?.has("description"));
+
+  state.rosterView = "draft";
+  C.startAddMember("executor");
+  C.renderSettingsView();
+  const draftHtml = byId("role-presets-grid").html;
+  const detailsStart = draftHtml.indexOf('<details class="roster-advanced-key">');
+  const keyInputPos = draftHtml.indexOf('id="member-draft-key"');
+  assert.ok(detailsStart >= 0 && keyInputPos > detailsStart && draftHtml.indexOf("</details>", detailsStart) > keyInputPos, "成员标识收进默认折叠 details");
+  assert.ok(draftHtml.includes('data-member-draft-field="description"'));
+  let draft = state.presets[S.MEMBER_DRAFT_KEY];
+  assert.match(draft.label, /^执行 · /);
+  const nextProvider = state.providers.find(p => p.id !== draft.provider);
+  C.editRolePreset(S.MEMBER_DRAFT_KEY, "provider", nextProvider.id);
+  assert.equal(draft.label, "执行 · " + nextProvider.name);
+
+  C.setMemberDraftGroup("advisor");
+  draft = state.presets[S.MEMBER_DRAFT_KEY];
+  assert.match(draft.label, /^军师 · /);
+  C.updateMemberDraftField("label", "Argon");
+  assert.equal(draft.draftKey, "advisor_argon");
+  C.updateMemberDraftField("description", "草稿备注");
+  assert.equal(draft.description, "草稿备注");
+  C.setMemberDraftGroup("reviewer");
+  assert.equal(draft.label, "Argon", "手改名称后切换分组不覆盖");
+  for (const key of ["coordinator", "a!", "executor_codex"]) {
+    C.updateMemberDraftField("key", key);
+    C.confirmAddMember();
+    assert.equal(state.presets[S.MEMBER_DRAFT_KEY], draft);
+    assert.equal(byId("member-draft-error").hidden, false);
+  }
+
+  C.startAddMember("reviewer");
+  C.updateMemberDraftField("label", "");
+  const autoKey = state.presets[S.MEMBER_DRAFT_KEY].draftKey;
+  C.confirmAddMember("project");
+  assert.ok(state.presets[autoKey]);
+  assert.match(state.presets[autoKey].label, /^评审 · /, "留空名称保存时自动采用建议名");
+  assert.equal(state.presets[autoKey].description, "");
+  clearTimeout(state.presetTimer);
 });

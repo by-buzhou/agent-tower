@@ -2,27 +2,46 @@
  * AgentTower Studio — 全局事件委托绑定 (`ui/events.js`)
  * 保持原 bindGlobalEvents 的注册顺序不变（同一元素同类事件的监听先后即行为契约）。
  */
-import { deriveInteractionMode, normalizePermissionForProvider } from './permissions.js';
-import { BOARD_PAGE_SIZES, EMPTY_MEMBER_FALLBACK, applyThreadToComposerConfig, boardLimitFor, currentOrchestrationMode, getEffectiveConversationId, getEffectiveCwd, fallbackGroupPreset, isProjectEnabled, isStatusActive, preferredGroupPreset, state, storeBoardPageSize } from './state.js';
-import { resetBoardFollow, scheduleRender, scrollMainToBottom, updateJumpLatestButtonVisibility } from './render.js';
-import { copyPlainText, isEmbeddedHost, rpcCall, showToast } from './net.js';
-import { applyProviderSnapshot, groupThreadWorkOrders, normalizeThread, presetDispatchRoute, shortMemberName } from './normalize.js';
-import { saveAllGlobalRolePresets, saveAllRolePresets } from './presets.js';
-import { isComposerNativeHostTarget, populateLinkedSelectTrio, reconcileModelSelection, remapPermissionOnProviderChange, syncComposerSelects } from './options.js';
-import { cancelCustomModelModal, confirmCustomModelModal, handleModelSelectChange } from './custom-model.js';
-import { UNBOUND_CONVERSATION_HINT, closeMemberDrawer, hydrateNativeDetails, hydrateOrderRunItems, isConversationDispatchEnabled, loadBootstrap, resetForConversation } from './stream.js';
-import { applySystemUpdate, cancelSystemUpdate, checkSystemUpdates, dismissSystemUpdate, handleTwoStageCancel, respondToRequest, rollbackSystemUpdate, setProjectExternalSessionMode, toggleAutoCheckUpdates, toggleDefaultExternalSessionVisible } from './actions.js';
-import { focusWorktreeCard, handleCleanupWorktree, refreshWorktreesList, toggleWorktreeFileDiff } from './worktree-view.js';
-import { applyCatalogFilter, applyExtLibState, cancelAddGlobalMember, cancelAddMember, cancelSpecCurationTicket, confirmAddGlobalMember, confirmAddMember, confirmSpecProposal, copyText, deleteCustomMember, deleteGlobalCustomMember, dismissSpecProposal, editGlobalRolePreset, ensureExtensionProvidersLoaded, editRolePreset, editingGlobalModeProfile, editingModeProfile, gotoProjectSpecsSection, gotoRolePreset, handleArchiveProjectSpecs, handleCleanRuntimeCache, handleInitProjectSpecs, handleResetRosterToGlobal, handleRestoreProjectSpecs, handleSyncPluginSpecTemplates, handleSyncRosterToGlobal, onRuntimeCacheListChange, onRuntimeCacheListClick, openProjectSpecInEditor, quickEnableTemplateProvider, refreshExtensionProviders, refreshRuntimeCacheStatus, reloadProjectSpecs, removeOrDisableExtension, revealSpecCurationPanel, saveSpecCurationLimits, setEditingModeProfile, setGlobalEditingModeProfile, setGlobalMemberDraftGroup, setGlobalMemberLabel, setGlobalModePreferred, setMemberDraftGroup, setMemberLabel, setModePreferred, setSettingsPane, setSpecCurationDetailOpen, startAddGlobalMember, startAddMember, submitSpecCurationTrigger, submitSpecProposalRevise, toggleCatalogProvider, toggleDefaultProjectEnabled, toggleDefaultSpecEnabled, toggleGlobalMemberDrawer, toggleGlobalModeMember, toggleGlobalModeStage, toggleGlobalPoolGroup, toggleMemberDrawer, toggleModeMember, toggleModeStage, togglePoolGroup, toggleProjectEnabled, toggleProjectSpec, toggleProjectSpecEnabled, toggleSpecCurationAuto, toggleSpecCurationTriggerBar, toggleSpecProposalRevise, updateGlobalMemberDraftField, updateMemberDraftField, updateSpecCurationDraft } from './config-view.js';
-import { openFileInHostOrInspector, setActiveView } from './nav.js';
-import { handleArchiveIdleMembers, handleDeleteThread, jumpToNativeHostConversation, openMemberDrawer } from './members-view.js';
-import { buildBoardPosts, renderBoardView, revealBoardSeq } from './board-view.js';
-import { closeModePopover, focusThreadInComposer, handleChangeDefaultOrchestrationMode, handleEnableFromPassthroughGuide, handleComposerSubmit, handleDismissHealthIncident, handleExtendHealthBudget, handleNudgeHealthThread, handleQueueAction, handleSetOrchestrationMode, handleSetProjectEnabled, handleToggleConversationDispatch, openModePopover, positionModePopover, renderComposerState } from './composer.js';
-import { applyPresetToDispatchForm, batchRowFromPreset, closeCodeReviewModal, closeCouncilModal, executeRetry, fillBatchTemplate, handleReviewPoolAction, openCouncilModal, openDispatchDrawer, openExtensionWizard, openRetryModal, probeWizardExtension, renderBatchDraftRows, renderDispatchDrawerMode, renderDispatchPermSelect, renderReviewModalState, saveWizardExtension, selectReviewMember, submitCodeReviewModal, submitCouncilSummon, submitDispatchDrawer, triggerAstraCodeReview } from './modals.js';
-import { setThemeMode, toggleStudioTheme } from './theme.js';
-import { toggleSpecBadge } from './widgets.js';
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 /** 独立网页端「复制链接」：同源根路径 + 当前已绑定会话 / 有效工作区，绝不携带 auth 等敏感参数。 */
+import { deriveInteractionMode, normalizePermissionForProvider } from './permissions.js';
+import { BOARD_PAGE_SIZES, applyThreadToComposerConfig, boardLimitFor, currentOrchestrationMode, getEffectiveConversationId, getEffectiveCwd, isProjectEnabled, isStatusActive, state, storeBoardPageSize } from './state.js';
+import { resetBoardFollow, scheduleRender, scrollMainToBottom, updateJumpLatestButtonVisibility } from './render.js';
+import { copyPlainText, isEmbeddedHost, rpcCall, showToast } from './net.js';
+import { applyProviderSnapshot, groupThreadWorkOrders, normalizeThread, presetDispatchRoute } from './normalize.js';
+import { saveAllGlobalRolePresets, saveAllRolePresets } from './presets.js';
+import { isComposerNativeHostTarget, populateLinkedSelectTrio, remapPermissionOnProviderChange, syncComposerSelects } from './options.js';
+import { cancelCustomModelModal, confirmCustomModelModal, handleModelSelectChange } from './custom-model.js';
+import { UNBOUND_CONVERSATION_HINT, closeMemberDrawer, hydrateNativeDetails, hydrateOrderRunItems, hydrateThreadDetails, isConversationDispatchEnabled, loadBootstrap, resetForConversation } from './stream.js';
+import { applySystemUpdate, cancelSystemUpdate, checkSystemUpdates, dismissSystemUpdate, handleTwoStageCancel, respondToRequest, rollbackSystemUpdate, setProjectExternalSessionMode, toggleAutoCheckUpdates, toggleBackgroundExternalWait, toggleDefaultExternalSessionVisible } from './actions.js';
+import { focusWorktreeCard, handleCleanupWorktree, refreshWorktreesList, toggleWorktreeFileDiff } from './worktree-view.js';
+import { applyCatalogFilter, applyExtLibState, cancelAddGlobalMember, cancelAddMember, cancelSpecCurationTicket, confirmAddGlobalMember, confirmAddMember, confirmSpecProposal, copyText, deleteCustomMember, deleteGlobalCustomMember, dismissSpecProposal, editGlobalRolePreset, ensureExtensionProvidersLoaded, editRolePreset, editingGlobalModeProfile, editingModeProfile, gotoProjectSpecsSection, gotoRolePreset, handleArchiveProjectSpecs, handleCleanRuntimeCache, handleInitProjectSpecs, handleResetRosterToGlobal, handleRestoreProjectSpecs, handleSyncPluginSpecTemplates, handleSyncRosterToGlobal, onRuntimeCacheListChange, onRuntimeCacheListClick, openProjectSpecInEditor, quickEnableTemplateProvider, refreshExtensionProviders, refreshRuntimeCacheStatus, reloadProjectSpecs, removeOrDisableExtension, revealSpecCurationPanel, saveSpecCurationLimits, setEditingModeProfile, setGlobalEditingModeProfile, setGlobalMemberDraftGroup, setGlobalMemberLabel, setGlobalModePreferred, setMemberDraftGroup, setMemberLabel, setMemberDescription, setModePreferred, setSettingsPane, setSpecCurationDetailOpen, startAddGlobalMember, startAddMember, submitSpecCurationTrigger, submitSpecProposalRevise, toggleCatalogProvider, toggleDefaultProjectEnabled, toggleDefaultSpecEnabled, toggleGlobalMemberDrawer, toggleGlobalModeMember, toggleGlobalModeStage, toggleGlobalPoolGroup, toggleMemberDrawer, toggleModeMember, toggleModeStage, togglePoolGroup, toggleProjectEnabled, toggleProjectSpec, toggleProjectSpecEnabled, toggleSpecCurationAuto, toggleSpecCurationTriggerBar, toggleSpecProposalRevise, updateGlobalMemberDraftField, updateMemberDraftField, updateSpecCurationDraft, applySettingsSearchFilter, closeRosterSubpage, confirmRemoveExtension, openRosterMember, openRosterModeSubpage, openModeAssignShortcut, setExtensionEnabledState, toggleExtensionEnvPolicy } from './config-view.js';
+import { openCollabTab, openFileInHostOrInspector, openRecordTab, openTaskDetail, openWorktreeTaskDetail, setActiveView } from './nav.js';
+import { handleArchiveIdleMembers, handleDeleteThread, jumpToNativeHostConversation, openMemberDrawer, requestSwarmMemberFinish, requestSwarmMemberKill } from './members-view.js';
+import { buildBoardPosts, rememberPendingAnswer, renderBoardView, renderCollabWorkspaceChrome, revealBoardSeq } from './board-view.js';
+import { closeComposerPanel, closeModePopover, focusThreadInComposer, handleChangeDefaultOrchestrationMode, handleEnableFromPassthroughGuide, handleComposerSubmit, handleDismissHealthIncident, handleExtendHealthBudget, handleNudgeHealthThread, handleQueueAction, handleSetOrchestrationMode, handleSetProjectEnabled, handleToggleConversationDispatch, openModePopover, positionModePopover, renderComposerState } from './composer.js';
+import { executeRetry, openExtensionWizard, openRetryModal, probeWizardExtension, saveWizardExtension } from './modals.js';
+import { setThemeMode, toggleStudioTheme } from './theme.js';
+import { toggleSpecBadge } from './widgets.js';
 function buildStandaloneShareUrl() {
   const url = new URL('/', window.location.origin);
   const conv = getEffectiveConversationId();
@@ -35,13 +54,14 @@ function buildStandaloneShareUrl() {
 /** v0.2.11 规范维护提案待办一键定位：配置页「当前项目 → 项目规范与缓存」→ 项目规范卡片顶部的提案确认卡。 */
 function gotoSpecCurationProposal() {
   setActiveView('settings');
-  setSettingsPane('project', { resetScroll: false });
+  setSettingsPane('project_spec', { resetScroll: false });
   revealSpecCurationPanel();
 }
 
 function gotoSystemUpdateSection() {
+  state.topbarMoreOpen = false;
   setActiveView('global');
-  setSettingsPane('general', { resetScroll: false });
+  setSettingsPane('app_updates', { resetScroll: false });
   requestAnimationFrame(() => requestAnimationFrame(() => {
     const section = document.getElementById('system-update-section');
     section?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
@@ -67,20 +87,74 @@ export function bindGlobalEvents() {
     const btn = e.target.closest('[data-passthrough-enable]');
     if (btn) void handleEnableFromPassthroughGuide(btn.dataset.passthroughEnable);
   });
-  document.getElementById('btn-empty-council')?.addEventListener('click', () => {
-    openCouncilModal();
-  });
-  document.getElementById('btn-empty-dispatch')?.addEventListener('click', () => {
-    openDispatchDrawer('single');
-  });
 
   // 3. 顶栏 Tabs 切换
   document.getElementById('main-view-tabs')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-view]');
-    if (btn) setActiveView(btn.dataset.view);
+    if (btn) {
+      state.rosterReturnToCollab = null;
+      setActiveView(btn.dataset.view);
+    }
+  });
+  document.getElementById('collab-view-tabs')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-collab-view]');
+    if (!btn) return;
+    if (btn.dataset.collabView === 'record') openCollabTab('record');
+    else if (btn.dataset.collabView === 'current') openCollabTab('current');
+    else setActiveView(btn.dataset.collabView);
+  });
+  document.getElementById('record-subnav')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-record-tab]');
+    if (btn) openRecordTab(btn.dataset.recordTab);
+  });
+  const closeCollabSearch = () => {
+    state.searchOpen = false;
+    state.boardSearch = '';
+    const input = document.getElementById('board-search-input');
+    if (input) input.value = '';
+    renderCollabWorkspaceChrome();
+    scheduleRender();
+  };
+  document.getElementById('btn-collab-search')?.addEventListener('click', () => {
+    state.searchOpen = !state.searchOpen;
+    if (!state.searchOpen) closeCollabSearch();
+    renderCollabWorkspaceChrome();
+    scheduleRender();
+    if (state.searchOpen) requestAnimationFrame(() => document.getElementById('board-search-input')?.focus?.({ preventScroll: true }));
+  });
+  document.getElementById('btn-collab-search-close')?.addEventListener('click', closeCollabSearch);
+  document.getElementById('btn-collab-queue')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    state.queuePanelOpen = !state.queuePanelOpen;
+    scheduleRender();
+  });
+  document.getElementById('collab-queue-panel')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-close-queue-panel]')) {
+      state.queuePanelOpen = false;
+      scheduleRender();
+      return;
+    }
+    const btn = e.target.closest('[data-qact]');
+    if (!btn) return;
+    const tid = btn.dataset.qThread;
+    const t = tid ? state.threadsMap.get(tid) : null;
+    const qItem = t?.queue?.find((q) => q.id === btn.dataset.qid);
+    if (!t || !qItem) return;
+    const act = btn.dataset.qact;
+    void handleQueueAction(t.id, act === 'up' || act === 'down' ? 'reorder' : act, qItem, act === 'up' || act === 'down' ? { direction: act } : {});
+  });
+  document.getElementById('btn-quick-mode-assign')?.addEventListener('click', async () => {
+    closeModePopover();
+    state.topbarMoreOpen = false;
+    if (!state.bootstrapLoaded && state.bootstrapPromise) {
+      const epoch = state.conversationEpoch;
+      await state.bootstrapPromise.catch(() => {});
+      if (epoch !== state.conversationEpoch) return;
+    }
+    openModeAssignShortcut();
   });
 
-  // 4. 顶栏主题 / 刷新 / Token Popover / 派发抽屉
+  // 4. 顶栏主题 / 刷新 / Token Popover
   // 按当前已生效的 data-theme 直接翻转（暗 → 亮 / 亮 → 暗），写入 localStorage，图标与 title 即时切换
   document.getElementById('btn-theme-toggle')?.addEventListener('click', () => {
     toggleStudioTheme();
@@ -94,13 +168,31 @@ export function bindGlobalEvents() {
   });
   document.getElementById('topbar-update-badge')?.addEventListener('click', gotoSystemUpdateSection);
 
-  document.getElementById('btn-open-dispatch')?.addEventListener('click', () => openDispatchDrawer('single'));
-  document.getElementById('btn-board-dispatch')?.addEventListener('click', () => openDispatchDrawer('single'));
 
+  document.getElementById('btn-topbar-more')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.modePopoverOpen) closeModePopover();
+    state.topbarMoreOpen = !state.topbarMoreOpen;
+    const morePop = document.getElementById('topbar-more-popover');
+    if (morePop) morePop.hidden = !state.topbarMoreOpen;
+    document.getElementById('btn-topbar-more')?.setAttribute('aria-expanded', String(state.topbarMoreOpen));
+    scheduleRender();
+  });
   document.getElementById('btn-token-breakdown')?.addEventListener('click', (e) => {
     e.stopPropagation();
     const pop = document.getElementById('token-popover');
-    if (pop) pop.hidden = !pop.hidden;
+    if (pop) {
+      pop.hidden = !pop.hidden;
+      document.getElementById('btn-token-breakdown')?.setAttribute('aria-expanded', String(!pop.hidden));
+    }
+  });
+  document.getElementById('btn-more-version')?.addEventListener('click', () => gotoSystemUpdateSection());
+  document.getElementById('btn-unbound-goto-global')?.addEventListener('click', () => {
+    setSettingsPane('global_defaults');
+  });
+  document.getElementById('btn-copy-project-path')?.addEventListener('click', () => {
+    const ws = getEffectiveCwd() || '';
+    if (ws) void copyPlainText(ws).then((ok) => showToast(ok ? '已复制项目目录路径' : '复制失败，请手动复制路径', ok ? 'success' : 'error'));
   });
 
   document.getElementById('btn-copy-studio-url')?.addEventListener('click', () => {
@@ -146,16 +238,12 @@ export function bindGlobalEvents() {
     if (!item) return;
     if (item.hasAttribute('data-mode-goto-config')) {
       closeModePopover();
-      setActiveView('global');
-      setSettingsPane('general');
+      setSettingsPane('global_defaults');
       return;
     }
     if (item.dataset.modeGotoRoster) {
       closeModePopover();
-      state.editingModeProfile = item.dataset.modeGotoRoster === 'complex' ? 'complex' : 'relay';
-      state.openMemberKey = '';
-      setActiveView('settings');
-      setSettingsPane('roles');
+      openModeAssignShortcut(item.dataset.modeGotoRoster === 'complex' ? 'complex' : 'relay');
       return;
     }
     const mode = item.dataset.modeOption;
@@ -192,10 +280,52 @@ export function bindGlobalEvents() {
       closeModePopover();
     }
   });
-  window.addEventListener('resize', () => positionModePopover());
-  // 鼠标展开后焦点不在浮层内时，Esc 同样关闭并回焦胶囊
+  document.getElementById('topbar-mode-seg')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-topbar-mode]');
+    if (!btn || blockUnboundModePill()) return;
+    const mode = btn.dataset.topbarMode;
+    const projEnabled = isProjectEnabled();
+    const needsEnable = !projEnabled && mode !== 'passthrough';
+    if (!projEnabled && mode === 'passthrough') {
+      showToast('当前已是原生透传模式', 'info');
+      return;
+    }
+    if (mode !== currentOrchestrationMode() || needsEnable) {
+      void handleSetOrchestrationMode(mode, needsEnable ? { projectEnabled: true } : undefined);
+    }
+  });
+  document.getElementById('btn-mode-guide-menu')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (blockUnboundModePill()) return;
+    state.topbarMoreOpen = false;
+    const morePop = document.getElementById('topbar-more-popover');
+    if (morePop) morePop.hidden = true;
+    document.getElementById('btn-topbar-more')?.setAttribute('aria-expanded', 'false');
+    openModePopover(true);
+  });
+  window.addEventListener('resize', () => {
+    positionModePopover();
+    if (!state.pendingCenterOpen || state.taskDetailThreadId || state.currentWorktreeDetailId) return;
+    const page = window.matchMedia('(max-width: 900px)').matches;
+    if (state.pendingCenterPage !== page) {
+      state.pendingCenterPage = page;
+      scheduleRender();
+    }
+  });
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.queuePanelOpen) {
+      state.queuePanelOpen = false;
+      const qPanel = document.getElementById('collab-queue-panel');
+      if (qPanel) qPanel.hidden = true;
+      document.getElementById('btn-collab-queue')?.setAttribute('aria-expanded', 'false');
+    }
     if (e.key === 'Escape' && state.modePopoverOpen && !modePop?.contains(e.target) && e.target !== modePill) closeModePopover(true);
+    if (e.key === 'Escape' && state.topbarMoreOpen) {
+      state.topbarMoreOpen = false;
+      const morePop = document.getElementById('topbar-more-popover');
+      if (morePop) morePop.hidden = true;
+      document.getElementById('btn-topbar-more')?.setAttribute('aria-expanded', 'false');
+    }
   });
   document.getElementById('btn-project-enabled')?.addEventListener('click', () => {
     void toggleProjectEnabled();
@@ -223,7 +353,7 @@ export function bindGlobalEvents() {
       void handleSetOrchestrationMode(currentOrchestrationMode() === 'passthrough' ? 'passthrough' : 'direct', { cancelRunning: true });
     }
   });
-  document.getElementById('watchdog-incidents-banner')?.addEventListener('click', (e) => {
+  const handleIncidentActionClick = (e) => {
     const btn = e.target.closest('[data-inc-action]');
     if (!btn) return;
     const act = btn.dataset.incAction;
@@ -232,15 +362,17 @@ export function bindGlobalEvents() {
     } else if (act === 'nudge' && btn.dataset.incThread) {
       void handleNudgeHealthThread(btn.dataset.incThread, btn.dataset.incRun);
     } else if (act === 'stop' && btn.dataset.incThread) {
-      if (!state.interruptTracker.has(btn.dataset.incThread)) void handleTwoStageCancel(btn.dataset.incThread, btn.dataset.incRun);
+      void handleTwoStageCancel(btn.dataset.incThread, btn.dataset.incRun);
     } else if (act === 'locate' && btn.dataset.incThread) {
-      openMemberDrawer(btn.dataset.incThread);
+      openTaskDetail(btn.dataset.incThread);
+      void hydrateThreadDetails(btn.dataset.incThread);
     } else if (act === 'dismiss' && btn.dataset.incId) {
       void handleDismissHealthIncident(btn.dataset.incId, false);
     } else if (act === 'dismiss_all') {
       void handleDismissHealthIncident('', true);
     }
-  });
+  };
+  document.getElementById('watchdog-incidents-banner')?.addEventListener('click', handleIncidentActionClick);
 
   // 5. 看板 (Board) 控制区 & Feed 交互委托
   document.getElementById('board-search-input')?.addEventListener('input', (e) => {
@@ -257,9 +389,20 @@ export function bindGlobalEvents() {
     state.boardFollow = Boolean(e.target.checked);
     if (state.boardFollow) { state.boardUserScrolledUp = false; scrollMainToBottom(); }
   });
+  document.getElementById('btn-board-conclusions')?.addEventListener('click', () => {
+    state.boardConclusionsOnly = !state.boardConclusionsOnly;
+    renderBoardView();
+    scheduleRender();
+  });
+  document.getElementById('chk-board-conclusions')?.addEventListener('change', (e) => {
+    state.boardConclusionsOnly = Boolean(e.target.checked);
+    renderBoardView();
+    scheduleRender();
+  });
 
   document.getElementById('btn-board-clear-filters')?.addEventListener('click', () => {
     state.boardSearch = '';
+    state.boardConclusionsOnly = false;
     state.boardMemberFilters.clear();
     const sInput = document.getElementById('board-search-input');
     if (sInput) sInput.value = '';
@@ -292,8 +435,6 @@ export function bindGlobalEvents() {
     scheduleRender();
   });
 
-  document.getElementById('btn-summon-council')?.addEventListener('click', openCouncilModal);
-  document.getElementById('btn-astra-review')?.addEventListener('click', () => void triggerAstraCodeReview());
 
   document.getElementById('btn-jump-latest')?.addEventListener('click', () => {
     resetBoardFollow();
@@ -302,7 +443,7 @@ export function bindGlobalEvents() {
   });
 
   document.getElementById('studio-main')?.addEventListener('scroll', ({ currentTarget: area }) => {
-    if (state.activeView !== 'board') return;
+    if (state.activeView !== 'board' || state.collabTab !== 'record') return;
     const dist = area.scrollHeight - area.scrollTop - area.clientHeight;
     if (dist > 100) state.boardUserScrolledUp = true;
     if (dist <= 36) { state.boardUserScrolledUp = false; state.boardFollow = true; }
@@ -461,6 +602,143 @@ export function bindGlobalEvents() {
     }
   };
   document.getElementById('global-requests-banner')?.addEventListener('click', handleRequestCardClick);
+
+  const openCurrentTask = (tid) => {
+    if (!tid || !state.threadsMap.has(tid)) return;
+    const area = document.getElementById('studio-main');
+    if (!state.taskDetailThreadId && area) state.currentListScrollTop = area.scrollTop || 0;
+    openTaskDetail(tid);
+    void hydrateThreadDetails(tid);
+  };
+  const currentWorkbenchRoot = document.getElementById('current-workbench-root');
+  document.addEventListener('input', rememberPendingAnswer);
+  currentWorkbenchRoot?.addEventListener('click', (e) => {
+    const hit = (sel) => e.target.closest?.(sel);
+    let el;
+    if ((el = hit('[data-goto-spec-proposal]'))) { gotoSpecCurationProposal(); return; }
+    if (hit('[data-req-action]')) { handleRequestCardClick(e); return; }
+    if (hit('[data-inc-action]')) { handleIncidentActionClick(e); return; }
+    if ((el = hit('[data-wt-diff-toggle]'))) {
+      void toggleWorktreeFileDiff(el.dataset.wtDiffToggle, el.dataset.wtDiffFile);
+      return;
+    }
+    if (hit('[data-task-back]')) {
+      state.taskDetailThreadId = '';
+      state.currentWorktreeDetailId = '';
+      state.pendingCenterPage = false;
+      state.pendingCenterOpen = false;
+      scheduleRender();
+      requestAnimationFrame(() => {
+        const area = document.getElementById('studio-main');
+        if (area) area.scrollTop = Number(state.currentListScrollTop || 0);
+      });
+      return;
+    }
+    if (hit('[data-pending-center-open]')) {
+      const narrow = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 900px)').matches : Number(window.innerWidth || 1024) <= 900;
+      if (narrow) {
+        state.currentListScrollTop = document.getElementById('studio-main')?.scrollTop || 0;
+        state.mainScrollResetPending = true;
+      }
+      state.pendingCenterOpen = narrow ? true : !state.pendingCenterOpen;
+      state.pendingCenterPage = narrow;
+      state.queuePanelOpen = false;
+      scheduleRender();
+      return;
+    }
+    if (hit('[data-pending-center-close]')) {
+      state.pendingCenterOpen = false;
+      state.pendingCenterPage = false;
+      scheduleRender();
+      return;
+    }
+    if ((el = hit('[data-task-composer]'))) {
+      focusThreadInComposer(el.dataset.taskComposer, false, el.dataset.composerIntent || '');
+      return;
+    }
+    if ((el = hit('[data-quick-stop]'))) { void handleTwoStageCancel(el.dataset.quickStop); return; }
+    if ((el = hit('[data-retry-thread]'))) { void executeRetry(el.dataset.retryThread); return; }
+    if ((el = hit('[data-switch-retry]'))) { openRetryModal(el.dataset.switchRetry); return; }
+    if ((el = hit('[data-wt-cleanup]'))) { void handleCleanupWorktree(el.dataset.wtCleanup); return; }
+    if ((el = hit('[data-wt-goto-activity]'))) {
+      state.boardMemberFilters.clear();
+      openRecordTab('activity');
+      return;
+    }
+    if ((el = hit('[data-wt-open-task]'))) { openCurrentTask(el.dataset.wtOpenTask); return; }
+    if ((el = hit('[data-wt-open-detail], [data-open-worktree]'))) {
+      state.currentListScrollTop = document.getElementById('studio-main')?.scrollTop || 0;
+      openWorktreeTaskDetail(el.dataset.wtOpenDetail || el.dataset.openWorktree);
+      return;
+    }
+    if ((el = hit('[data-toggle-tool-out]'))) {
+      const key = el.dataset.toggleToolOut;
+      const tid = el.dataset.toolThread || key.split(':')[0];
+      if (state.expandedToolIds.has(key)) state.expandedToolIds.delete(key);
+      else {
+        state.expandedToolIds.add(key);
+        const thread = state.threadsMap.get(tid);
+        const item = thread?.items?.find((it) => `${thread.id}:${it.id}` === key || String(it.id) === String(el.dataset.itemId || ''));
+        if (thread && item) void hydrateNativeDetails(thread.id, [item]);
+      }
+      scheduleRender();
+      return;
+    }
+    if ((el = hit('[data-open-file]'))) { openFileInHostOrInspector(el.dataset.openFile, el.dataset.baseDir); return; }
+    if ((el = hit('[data-swarm-finish]'))) { void requestSwarmMemberFinish(el.dataset.swarmFinish); return; }
+    if ((el = hit('[data-swarm-kill]'))) { void requestSwarmMemberKill(el.dataset.swarmKill); return; }
+    if ((el = hit('[data-jump-host]'))) {
+      const t = state.threadsMap.get(el.dataset.jumpHost);
+      if (t) jumpToNativeHostConversation(t);
+      return;
+    }
+    if ((el = hit('[data-del-thread]'))) { void handleDeleteThread(el.dataset.delThread, `del:${el.dataset.delThread}`); return; }
+    if ((el = hit('[data-open-task]'))) {
+      if (e.target.closest('[data-no-open]')) return;
+      openCurrentTask(el.dataset.openTask);
+    }
+  });
+  currentWorkbenchRoot?.addEventListener('keydown', (e) => {
+    const card = e.target.closest?.('article[data-open-task], article[data-open-worktree]');
+    if (card && e.target === card && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      card.click();
+    }
+  });
+  currentWorkbenchRoot?.addEventListener('toggle', (e) => {
+    const det = e.target;
+    if (!det?.getAttribute) return;
+    if (det.hasAttribute('data-task-fold-group')) {
+      state.completedTasksOpen = Boolean(det.open);
+      return;
+    }
+    const traceKey = det.getAttribute('data-task-trace-key');
+    if (traceKey) {
+      const had = state.expandedTraces.has(traceKey);
+      if (det.open) state.expandedTraces.add(traceKey);
+      else state.expandedTraces.delete(traceKey);
+      if (det.open && det.getAttribute('data-task-trace-tid')) {
+        const tid = det.getAttribute('data-task-trace-tid');
+        const t = state.threadsMap.get(tid);
+        const ord = t ? groupThreadWorkOrders(t).at(-1) : null;
+        if (t && ord?.processItems?.length) void hydrateNativeDetails(tid, ord.processItems);
+      }
+      if (had !== Boolean(det.open)) scheduleRender();
+      return;
+    }
+    const orderKey = det.getAttribute('data-task-order-trace');
+    if (orderKey) {
+      const had = state.expandedTraces.has(orderKey);
+      if (det.open) state.expandedTraces.add(orderKey);
+      else state.expandedTraces.delete(orderKey);
+      const tid = det.getAttribute('data-task-order-tid');
+      if (det.open && tid && det.getAttribute('data-hist-empty') === '1') {
+        const runIds = String(det.getAttribute('data-hist-run') || '').split(',').filter(Boolean);
+        for (const rid of runIds) void hydrateOrderRunItems(tid, rid);
+      }
+      if (had !== Boolean(det.open)) scheduleRender();
+    }
+  }, true);
   document.getElementById('md-timeline-body')?.addEventListener('click', (e) => {
     const specBtn = e.target.closest('[data-spec-toggle]');
     if (specBtn) {
@@ -501,8 +779,7 @@ export function bindGlobalEvents() {
     const roster = e.target.closest('[data-rail-goto-roster]');
     if (roster) {
       state.editingModeProfile = roster.dataset.railGotoRoster === 'complex' ? 'complex' : 'relay';
-      setActiveView('settings');
-      setSettingsPane('roles');
+      openRosterModeSubpage(roster.dataset.railGotoRoster === 'complex' ? 'complex' : 'relay', 'project');
     }
   });
 
@@ -521,6 +798,12 @@ export function bindGlobalEvents() {
     if (delBtn) {
       e.stopPropagation();
       void handleDeleteThread(delBtn.dataset.delThread, `del:${delBtn.dataset.delThread}`);
+      return;
+    }
+    const ordersBtn = e.target.closest('[data-view-member-orders]');
+    if (ordersBtn) {
+      e.stopPropagation();
+      openCurrentTask(ordersBtn.dataset.viewMemberOrders);
       return;
     }
     const branchTag = e.target.closest('[data-goto-worktree]');
@@ -577,8 +860,6 @@ export function bindGlobalEvents() {
       void executeRetry(t.id);
     } else if (action === 'switch-model') {
       openRetryModal(t.id);
-    } else if (action === 'astra-review') {
-      triggerAstraCodeReview(t.worktreePath || t.cwd || getEffectiveCwd(), shortMemberName(t), t.id);
     }
   });
   // <details> 的 toggle 不冒泡：在容器上以捕获阶段委托一次，记录轨迹分组展开态
@@ -626,11 +907,16 @@ export function bindGlobalEvents() {
     if (diffBtn) { void toggleWorktreeFileDiff(diffBtn.dataset.wtDiffToggle, diffBtn.dataset.wtDiffFile); return; }
     const cleanBtn = e.target.closest('[data-wt-cleanup]');
     if (cleanBtn) { void handleCleanupWorktree(cleanBtn.dataset.wtCleanup); return; }
+    const openTaskBtn = e.target.closest('[data-wt-open-task]');
+    if (openTaskBtn) {
+      openCurrentTask(openTaskBtn.dataset.wtOpenTask);
+      return;
+    }
     const member = e.target.closest('[data-open-member]');
     if (member) openMemberDrawer(member.dataset.openMember);
   });
 
-  // 10. 配置 (扩展中心 & 角色预设) 视图事件
+  // 10. 设置中心与引擎扩展事件
   // 分段控件（role=radiogroup）方向键：移动并选中相邻选项
   const segArrowTarget = (e) => {
     const btn = e.target.closest?.('.seg [role="radio"]');
@@ -643,7 +929,7 @@ export function bindGlobalEvents() {
     return radios[next];
   };
 
-  // 10.1 二级子页面卡片导航（项目配置 3 子页 + 全局配置 4 子页）：点击切换；左右方向键 / Home / End 移动焦点
+  // 10.1 左侧设置分类目录：点击推进详情（窄栏），方向键 / Home / End 移动焦点
   const bindSubnav = (subnav) => {
     subnav?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-settings-pane]');
@@ -651,10 +937,11 @@ export function bindGlobalEvents() {
     });
     subnav?.addEventListener('keydown', (e) => {
       const btn = e.target.closest('[data-settings-pane]');
-      if (!btn || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+      if (!btn || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
       const tabs = [...subnav.querySelectorAll('[data-settings-pane]')].filter((b) => !b.hidden);
       const i = tabs.indexOf(btn);
-      const next = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+      const forward = e.key === 'ArrowRight' || e.key === 'ArrowDown';
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : (i + (forward ? 1 : -1) + tabs.length) % tabs.length;
       e.preventDefault();
       tabs[next].focus();
     });
@@ -667,11 +954,9 @@ export function bindGlobalEvents() {
     const isGlobal = scope === 'global';
     const edit = isGlobal ? editGlobalRolePreset : editRolePreset;
     const curMode = isGlobal ? editingGlobalModeProfile : editingModeProfile;
-    const setScope = isGlobal ? setGlobalEditingModeProfile : setEditingModeProfile;
     const toggleStage = isGlobal ? toggleGlobalModeStage : toggleModeStage;
     const toggleMember = isGlobal ? toggleGlobalModeMember : toggleModeMember;
     const setPreferred = isGlobal ? setGlobalModePreferred : setModePreferred;
-    const toggleDrawer = isGlobal ? toggleGlobalMemberDrawer : toggleMemberDrawer;
     const toggleGroup = isGlobal ? toggleGlobalPoolGroup : togglePoolGroup;
     const startAdd = isGlobal ? startAddGlobalMember : startAddMember;
     const deleteMember = isGlobal ? deleteGlobalCustomMember : deleteCustomMember;
@@ -682,23 +967,41 @@ export function bindGlobalEvents() {
     const setLabel = isGlobal ? setGlobalMemberLabel : setMemberLabel;
 
     grid?.addEventListener('click', (e) => {
+      const ae = document.activeElement;
+      if (ae && e.target !== ae && /^(INPUT|TEXTAREA)$/.test(String(ae.tagName || '')) && grid.contains(ae)) ae.blur();
       const hit = (sel) => e.target.closest(sel);
       let el;
-      if (!isGlobal) {
-        if (hit('[data-curation-auto-toggle]')) { void toggleSpecCurationAuto(); return; }
-        if (hit('[data-goto-spec-proposal]')) { gotoSpecCurationProposal(); return; }
-        if (hit('[data-goto-project-pane]')) { gotoProjectSpecsSection(); return; }
+      if (hit('[data-goto-spec-proposal]')) { gotoSpecCurationProposal(); return; }
+      if (hit('[data-goto-project-pane]')) { gotoProjectSpecsSection(); return; }
+      if ((el = hit('[data-roster-back]'))) { closeRosterSubpage(scope, el.dataset.rosterBack || 'overview'); return; }
+      if ((el = hit('[data-roster-add]'))) {
+        startAdd('executor', scope);
+        state.rosterView = 'draft';
+        state.settingsMobileDetail = true;
+        scheduleRender();
+        return;
       }
+      if ((el = hit('[data-mode-editor-switch]'))) { openRosterModeSubpage(el.dataset.modeEditorSwitch, scope); return; }
+      if ((el = hit('[data-roster-mode-open]'))) { openRosterModeSubpage(el.dataset.rosterModeOpen, scope); return; }
+      if ((el = hit('[data-roster-member]'))) { openRosterMember(el.dataset.rosterMember, scope); return; }
       if ((el = hit('[data-ps-seg]'))) {
         if (el.getAttribute('aria-checked') !== 'true') edit(el.dataset.psSeg, 'isolation', el.dataset.value);
       } else if ((el = hit('[data-pool-toggle]'))) toggleGroup(el.dataset.poolToggle);
-      else if ((el = hit('[data-pool-add]'))) startAdd(el.dataset.poolAdd);
-      else if ((el = hit('[data-mode-scope]'))) setScope(el.dataset.modeScope);
-      else if ((el = hit('[data-mode-stage-toggle]'))) toggleStage(curMode(), el.dataset.modeStageToggle);
-      else if ((el = hit('[data-mode-member-check]'))) toggleMember(curMode(), el.dataset.modeGroup, el.dataset.modeMemberCheck);
-      else if ((el = hit('[data-mode-member-star]'))) setPreferred(curMode(), el.dataset.modeGroup, el.dataset.modeMemberStar);
-      else if ((el = hit('[data-member-more]'))) toggleDrawer(el.dataset.memberMore);
-      else if ((el = hit('[data-member-delete]'))) deleteMember(el.dataset.memberDelete);
+      else if ((el = hit('[data-pool-add]'))) { startAdd(el.dataset.poolAdd, scope); state.rosterView = 'draft'; state.settingsMobileDetail = true; scheduleRender(); }
+      else if ((el = hit('[data-mode-scope]'))) openRosterModeSubpage(el.dataset.modeScope, scope);
+      else if ((el = hit('[data-mode-stage-toggle]'))) toggleStage(el.dataset.mode || curMode(), el.dataset.modeStageToggle, scope);
+      else if ((el = hit('[data-mode-member-check]'))) toggleMember(el.dataset.mode || curMode(), el.dataset.modeGroup, el.dataset.modeMemberCheck, scope);
+      else if ((el = hit('[data-mode-member-star]'))) setPreferred(el.dataset.mode || curMode(), el.dataset.modeGroup, el.dataset.modeMemberStar, scope);
+      else if ((el = hit('[data-member-more]'))) openRosterMember(el.dataset.memberMore, scope);
+      else if ((el = hit('[data-member-delete]'))) {
+        deleteMember(el.dataset.memberDelete);
+        const pending = isGlobal ? state.globalPendingDeletes : state.pendingDeletes;
+        if (pending.has(el.dataset.memberDelete)) {
+          state.rosterView = 'overview';
+          state.rosterMemberKey = '';
+          scheduleRender();
+        }
+      }
       else if ((el = hit('[data-member-draft-group]'))) setDraftGroup(el.dataset.memberDraftGroup);
       else if (hit('[data-member-draft-cancel]')) cancelAdd();
       else if (hit('[data-member-draft-save]')) confirmAdd();
@@ -706,6 +1009,8 @@ export function bindGlobalEvents() {
     grid?.addEventListener('input', (e) => {
       const field = e.target.dataset?.memberDraftField;
       if (field) updateDraft(field, e.target.value);
+      const descKey = e.target.dataset?.memberDescription;
+      if (descKey) setMemberDescription(descKey, e.target.value, scope);
     });
     grid?.addEventListener('change', (e) => {
       const key = e.target.dataset?.memberLabel;
@@ -716,7 +1021,7 @@ export function bindGlobalEvents() {
     });
     grid?.addEventListener('focusout', (e) => {
       // 输入框失焦后补一次渲染，追上聚焦期间被延后的数据更新
-      if (e.target.matches?.('input')) scheduleRender();
+      if (e.target.matches?.('input, select')) scheduleRender();
     });
     grid?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && e.target.matches?.('[data-member-label], [data-member-draft-field]')) {
@@ -737,15 +1042,67 @@ export function bindGlobalEvents() {
   bindRolesGrid(document.getElementById('role-presets-grid'), 'project');
   bindRolesGrid(document.getElementById('global-role-presets-grid'), 'global');
 
-  // 10.3 引擎目录：手风琴 / 复制模型 ID / 反链跳转角色；搜索框直接 DOM 过滤
-  document.getElementById('catalog-providers-container')?.addEventListener('click', (e) => {
+  // 10.3 合并后的引擎与模型主从页：统一委托引擎选择、复制模型、跳转成员与扩展操作
+  document.getElementById('engine-workbench')?.addEventListener('click', (e) => {
     const copyBtn = e.target.closest('[data-copy-model]');
     if (copyBtn) { void copyText(copyBtn.dataset.copyModel, copyBtn); return; }
     const roleBtn = e.target.closest('[data-goto-role]');
     if (roleBtn) { gotoRolePreset(roleBtn.dataset.gotoRole); return; }
-    const head = e.target.closest('[data-cat-toggle]');
-    if (head) toggleCatalogProvider(head.dataset.catToggle);
+    const envBtn = e.target.closest('[data-ext-env-policy]');
+    if (envBtn) { void toggleExtensionEnvPolicy(envBtn.dataset.extEnvPolicy); return; }
+    const editBtn = e.target.closest('[data-ext-edit]');
+    if (editBtn) { void ensureExtensionProvidersLoaded(); openExtensionWizard(editBtn.dataset.extEdit); return; }
+    const enBtn = e.target.closest('[data-ext-enable]');
+    if (enBtn) { void setExtensionEnabledState(enBtn.dataset.extEnable, true); return; }
+    const disBtn = e.target.closest('[data-ext-disable]');
+    if (disBtn) { void setExtensionEnabledState(disBtn.dataset.extDisable, false); return; }
+    const rmBtn = e.target.closest('[data-ext-remove]');
+    if (rmBtn) { confirmRemoveExtension(rmBtn.dataset.extRemove); return; }
+    if (e.target.closest('[data-ext-lib-toggle]')) {
+      state.extLibOpen = !state.extLibOpen;
+      applyExtLibState();
+      return;
+    }
+    const item = e.target.closest('[data-engine-select]');
+    if (item) {
+      state.enginesSelectedId = item.dataset.engineSelect;
+      applyCatalogFilter();
+    }
   });
+  const settingsSearch = document.getElementById('settings-search-input');
+  settingsSearch?.addEventListener('input', () => {
+    state.settingsQuery = settingsSearch.value;
+    applySettingsSearchFilter();
+  });
+  settingsSearch?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && settingsSearch.value) {
+      e.preventDefault();
+      settingsSearch.value = '';
+      state.settingsQuery = '';
+      applySettingsSearchFilter();
+    } else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+      const first = [...document.querySelectorAll('#settings-subnav [data-settings-pane]')].find((b) => !b.hidden && !b.closest('[hidden]'));
+      if (first) {
+        e.preventDefault();
+        setSettingsPane(first.dataset.settingsPane);
+      }
+    }
+  });
+  settingsSearch?.addEventListener('blur', () => scheduleRender());
+  document.getElementById('btn-settings-mobile-back')?.addEventListener('click', () => {
+    if (state.rosterReturnToCollab) {
+      closeRosterSubpage(state.rosterReturnToCollab.scope || 'project', 'collab');
+      return;
+    }
+    state.settingsMobileDetail = false;
+    state.rosterView = 'overview';
+    renderSettingsMobileBackNow();
+    scheduleRender();
+  });
+  function renderSettingsMobileBackNow() {
+    document.getElementById('settings-center')?.classList.remove('is-mobile-detail');
+    document.getElementById('settings-search-input')?.focus({ preventScroll: true });
+  }
   const catalogSearch = document.getElementById('catalog-search-input');
   const applyCatalogQuery = (value) => {
     state.catalogQuery = value;
@@ -802,6 +1159,7 @@ export function bindGlobalEvents() {
   });
 
   document.getElementById('btn-default-external-session-visible')?.addEventListener('click', () => void toggleDefaultExternalSessionVisible());
+  document.getElementById('btn-background-external-wait')?.addEventListener('click', () => void toggleBackgroundExternalWait());
   document.getElementById('btn-auto-check-updates')?.addEventListener('click', () => void toggleAutoCheckUpdates());
   document.getElementById('btn-check-updates-now')?.addEventListener('click', () => void checkSystemUpdates());
   document.getElementById('btn-apply-system-update')?.addEventListener('click', () => void applySystemUpdate());
@@ -912,28 +1270,11 @@ export function bindGlobalEvents() {
     void ensureExtensionProvidersLoaded();
     openExtensionWizard('');
   });
-  document.getElementById('extension-hub-grid')?.addEventListener('click', (e) => {
-    if (e.target.closest('[data-ext-lib-toggle]')) {
-      state.extLibOpen = !state.extLibOpen;
-      applyExtLibState();
-      return;
-    }
-    const editBtn = e.target.closest('[data-ext-edit]');
-    if (editBtn) {
-      void ensureExtensionProvidersLoaded();
-      openExtensionWizard(editBtn.dataset.extEdit);
-      return;
-    }
-    const enBtn = e.target.closest('[data-ext-enable]');
-    if (enBtn) {
-      void quickEnableTemplateProvider(enBtn.dataset.extEnable);
-      return;
-    }
-    const disBtn = e.target.closest('[data-ext-disable]');
-    if (disBtn) {
-      void removeOrDisableExtension(disBtn.dataset.extDisable);
-    }
-  });
+  rcList?.addEventListener('toggle', (e) => {
+    const det = e.target;
+    if (!det?.hasAttribute?.('data-rc-fold')) return;
+    state.rcFoldOpen = { ...state.rcFoldOpen, [det.getAttribute('data-rc-fold')]: Boolean(det.open) };
+  }, true);
 
   document.getElementById('btn-save-presets')?.addEventListener('click', () => void saveAllRolePresets(true));
   document.getElementById('btn-save-global-presets')?.addEventListener('click', () => void saveAllGlobalRolePresets(true));
@@ -965,19 +1306,27 @@ export function bindGlobalEvents() {
           showToast(`已重新探测并同步 ${state.providers.length} 个引擎共 ${totalModels} 款模型`, 'success');
         }
       } else {
-        showToast('引擎目录探测完成');
+        showToast('引擎与模型探测完成');
       }
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
       if (btn) {
         btn.disabled = false;
-        btn.textContent = '↻ 重新探测';
+        btn.textContent = '重新探测模型';
       }
     }
   }
 
-  // 11. 底部紧凑 Composer & 配置 Popover 交互
+  // 11. 底部 Composer：展开 / 收起与参数 Popover
+  document.getElementById('btn-composer-expand')?.addEventListener('click', () => {
+    state.composerExpanded = true;
+    renderComposerState();
+    scheduleRender();
+    document.getElementById('comp-prompt-input')?.focus();
+  });
+  document.getElementById('btn-composer-collapse')?.addEventListener('click', closeComposerPanel);
+  document.getElementById('btn-composer-close')?.addEventListener('click', closeComposerPanel);
   document.getElementById('btn-composer-cfg-pill')?.addEventListener('click', (e) => {
     e.stopPropagation();
     state.composerPopoverOpen = !state.composerPopoverOpen;
@@ -990,9 +1339,12 @@ export function bindGlobalEvents() {
   document.getElementById('comp-target-thread')?.addEventListener('change', (e) => {
     state.manualTarget = true;
     const val = e.target.value;
+    state.composerTargetThreadId = val === '__NEW__' ? '' : val;
+    state.composerIntent = '';
     if (val === '__NEW__') {
       state.selectedThreadId = '';
     } else {
+      document.getElementById('comp-ephemeral-chk').checked = false;
       state.selectedThreadId = val;
       const t = state.threadsMap.get(val);
       if (t) applyThreadToComposerConfig(t);
@@ -1003,6 +1355,7 @@ export function bindGlobalEvents() {
 
   const syncIdleThreadConfigIfNeeded = async () => {
     renderComposerState();
+    if (document.getElementById('comp-ephemeral-chk')?.checked) return;
     const t = state.selectedThreadId ? state.threadsMap.get(state.selectedThreadId) : null;
     if (t && !isStatusActive(t.status)) {
       const prev = {
@@ -1045,7 +1398,7 @@ export function bindGlobalEvents() {
         state.composer.permissionMode = normalizePermissionForProvider(cfg.provider, cfg.permissionMode || cfg.runtimeMode);
         state.composer.interactionMode = deriveInteractionMode(state.composer.permissionMode);
       }
-      if (!state.selectedThreadId) state.composer.isolation = cfg.isolation || 'shared';
+      if (!state.selectedThreadId || document.getElementById('comp-ephemeral-chk')?.checked) state.composer.isolation = cfg.isolation || 'shared';
     }
     syncComposerSelects();
     void syncIdleThreadConfigIfNeeded();
@@ -1093,7 +1446,12 @@ export function bindGlobalEvents() {
   });
 
   document.getElementById('btn-comp-send')?.addEventListener('click', () => void handleComposerSubmit('auto'));
-  document.getElementById('comp-ephemeral-chk')?.addEventListener('change', scheduleRender);
+  document.getElementById('comp-ephemeral-chk')?.addEventListener('change', (e) => {
+    const t = state.threadsMap.get(state.selectedThreadId);
+    if (!e.target.checked && t) applyThreadToComposerConfig(t);
+    syncComposerSelects();
+    scheduleRender();
+  });
   document.getElementById('btn-comp-steer')?.addEventListener('click', () => void handleComposerSubmit('steer'));
   document.getElementById('btn-comp-queue')?.addEventListener('click', () => void handleComposerSubmit('queue'));
   document.getElementById('btn-comp-stop')?.addEventListener('click', () => void handleTwoStageCancel(state.selectedThreadId));
@@ -1106,7 +1464,7 @@ export function bindGlobalEvents() {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       const t = state.selectedThreadId ? state.threadsMap.get(state.selectedThreadId) : null;
-      const isRun = Boolean(t && isStatusActive(t.status));
+      const isRun = Boolean(t && isStatusActive(t.status) && !document.getElementById('comp-ephemeral-chk')?.checked);
       void handleComposerSubmit(isRun ? 'steer' : 'auto');
     }
   });
@@ -1125,212 +1483,7 @@ export function bindGlobalEvents() {
     }
   });
 
-  // 12. 派发抽屉与弹窗事件
-  const closeDispatch = () => {
-    const el = document.getElementById('dispatch-drawer-backdrop');
-    if (el) el.hidden = true;
-  };
-  document.getElementById('btn-close-dispatch')?.addEventListener('click', closeDispatch);
-  document.getElementById('btn-cancel-dispatch')?.addEventListener('click', closeDispatch);
-  document.getElementById('dispatch-drawer-backdrop')?.addEventListener('click', (e) => {
-    if (e.target.id === 'dispatch-drawer-backdrop') closeDispatch();
-  });
-
-  document.getElementById('dispatch-mode-tabs')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-dmode]');
-    if (!btn) return;
-    state.dispatchMode = btn.dataset.dmode;
-    renderDispatchDrawerMode();
-  });
-
-  document.getElementById('dispatch-preset-chips')?.addEventListener('click', (e) => {
-    const chip = e.target.closest('[data-preset-chip]');
-    if (chip) applyPresetToDispatchForm(chip.dataset.presetChip);
-  });
-
-  document.getElementById('disp-provider')?.addEventListener('change', (e) => {
-    state.dispatchPresetDetached = true;
-    const previousProvider = state.dispatchSelection.provider;
-    state.dispatchSelection.provider = e.target.value;
-    populateLinkedSelectTrio(
-      document.getElementById('disp-provider'),
-      document.getElementById('disp-model'),
-      document.getElementById('disp-effort'),
-      state.dispatchSelection
-    );
-    remapPermissionOnProviderChange(state.dispatchSelection, previousProvider);
-    renderDispatchPermSelect();
-  });
-  document.getElementById('disp-perm')?.addEventListener('change', (e) => {
-    state.dispatchPresetDetached = true;
-    state.dispatchSelection.permissionMode = normalizePermissionForProvider(state.dispatchSelection.provider, e.target.value);
-    renderDispatchPermSelect();
-  });
-  document.getElementById('disp-model')?.addEventListener('change', (e) => {
-    handleModelSelectChange(
-      e.target,
-      state.dispatchSelection,
-      () => {
-        state.dispatchPresetDetached = true;
-        populateLinkedSelectTrio(
-          document.getElementById('disp-provider'),
-          document.getElementById('disp-model'),
-          document.getElementById('disp-effort'),
-          state.dispatchSelection
-        );
-      },
-      () => {
-        populateLinkedSelectTrio(
-          document.getElementById('disp-provider'),
-          document.getElementById('disp-model'),
-          document.getElementById('disp-effort'),
-          state.dispatchSelection
-        );
-      }
-    );
-  });
-  document.getElementById('disp-isolation')?.addEventListener('change', () => { state.dispatchSelection.isolationCustomized = true; });
-  document.getElementById('disp-effort')?.addEventListener('change', (e) => {
-    state.dispatchPresetDetached = true;
-    state.dispatchSelection.effort = e.target.value;
-  });
-
-  document.getElementById('btn-tpl-council')?.addEventListener('click', () => fillBatchTemplate('council'));
-  document.getElementById('btn-tpl-tri-exec')?.addEventListener('click', () => fillBatchTemplate('tri_exec'));
-  document.getElementById('btn-add-batch-row')?.addEventListener('click', () => {
-    // 删光默认成员后不再假设固定键存在：阵容 ★ → 执行组首个成员 → 任意成员 → 空占位路由
-    const base = preferredGroupPreset('executor') || fallbackGroupPreset('executor') || EMPTY_MEMBER_FALLBACK;
-    state.batchDrafts.push(batchRowFromPreset(base, { title: `子任务 #${state.batchDrafts.length + 1}` }));
-    renderBatchDraftRows();
-  });
-
-  document.getElementById('batch-rows-container')?.addEventListener('click', (e) => {
-    const rmBtn = e.target.closest('[data-batch-remove]');
-    if (rmBtn) {
-      state.batchDrafts.splice(Number(rmBtn.dataset.batchRemove), 1);
-      renderBatchDraftRows();
-    }
-  });
-  document.getElementById('batch-rows-container')?.addEventListener('input', (e) => {
-    const el = e.target;
-    const idx = el.dataset?.bIdx;
-    const field = el.dataset?.bField;
-    const row = state.batchDrafts[idx];
-    if (!row || !field) return;
-    row[field] = el.value;
-    if (field === 'prompt' && row.council) {
-      for (const input of e.currentTarget.querySelectorAll('[data-b-field="prompt"]')) {
-        const peer = state.batchDrafts[input.dataset.bIdx];
-        if (peer?.council && input !== el) input.value = peer.prompt = el.value;
-      }
-    }
-  });
-  document.getElementById('batch-rows-container')?.addEventListener('change', (e) => {
-    const el = e.target;
-    const idx = el.dataset?.bIdx;
-    const field = el.dataset?.bField;
-    if (idx === undefined || !field || !state.batchDrafts[idx]) return;
-    const row = state.batchDrafts[idx];
-    row.customizedFields ||= {};
-    if (field === 'provider') {
-      row.customizedFields.provider = true;
-      row.customizedFields.model = true;
-      row.customizedFields.effort = true;
-      row.customizedFields.permissionMode = true;
-      const previousProvider = row.provider;
-      row.provider = el.value;
-      reconcileModelSelection(row);
-      remapPermissionOnProviderChange(row, previousProvider);
-      renderBatchDraftRows();
-    } else if (field === 'model') {
-      handleModelSelectChange(
-        el,
-        row,
-        () => {
-          row.customizedFields.model = true;
-          row.customizedFields.effort = true;
-          reconcileModelSelection(row);
-          renderBatchDraftRows();
-        },
-        () => {
-          renderBatchDraftRows();
-        }
-      );
-    } else {
-      row.customizedFields[field] = true;
-      row[field] = el.value;
-    }
-  });
-
-  document.getElementById('btn-submit-dispatch')?.addEventListener('click', () => void submitDispatchDrawer());
-
-  // 军师团 / 双模代码终审 / 重试 / 扩展向导 弹窗事件
-  document.getElementById('btn-close-council')?.addEventListener('click', closeCouncilModal);
-  document.getElementById('btn-cancel-council')?.addEventListener('click', closeCouncilModal);
-  document.getElementById('btn-confirm-council')?.addEventListener('click', () => void submitCouncilSummon());
-
-  document.getElementById('btn-close-review')?.addEventListener('click', closeCodeReviewModal);
-  document.getElementById('btn-cancel-review')?.addEventListener('click', closeCodeReviewModal);
-  document.getElementById('review-modal-backdrop')?.addEventListener('click', (e) => {
-    if (e.target.id === 'review-modal-backdrop') closeCodeReviewModal();
-  });
-  document.getElementById('review-mode-pair')?.addEventListener('click', (e) => {
-    const mode = e.target.closest('[data-review-mode]')?.dataset.reviewMode;
-    if (!mode) return;
-    state.reviewDraft.reviewMode = mode;
-    renderReviewModalState();
-  });
-  document.getElementById('review-scope-select')?.addEventListener('change', (e) => {
-    state.reviewDraft.scope = e.target.value === 'branch' ? 'branch' : 'uncommitted';
-    renderReviewModalState();
-  });
-  document.getElementById('review-provider')?.addEventListener('change', (e) => {
-    state.reviewDraftCustomized = true;
-    state.reviewDraft.provider = e.target.value;
-    populateLinkedSelectTrio(
-      document.getElementById('review-provider'),
-      document.getElementById('review-model'),
-      document.getElementById('review-effort'),
-      state.reviewDraft
-    );
-  });
-  document.getElementById('review-model')?.addEventListener('change', (e) => {
-    handleModelSelectChange(
-      e.target,
-      state.reviewDraft,
-      () => {
-        state.reviewDraftCustomized = true;
-        populateLinkedSelectTrio(
-          document.getElementById('review-provider'),
-          document.getElementById('review-model'),
-          document.getElementById('review-effort'),
-          state.reviewDraft
-        );
-      },
-      () => {
-        populateLinkedSelectTrio(
-          document.getElementById('review-provider'),
-          document.getElementById('review-model'),
-          document.getElementById('review-effort'),
-          state.reviewDraft
-        );
-      }
-    );
-  });
-  document.getElementById('review-effort')?.addEventListener('change', (e) => {
-    state.reviewDraftCustomized = true;
-    state.reviewDraft.effort = e.target.value;
-  });
-  document.getElementById('btn-confirm-review')?.addEventListener('click', () => void submitCodeReviewModal());
-  document.getElementById('review-pool-hint')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-review-pool]');
-    if (btn) handleReviewPoolAction(btn.dataset.reviewPool);
-  });
-  document.getElementById('review-member-chips')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-review-member]');
-    if (btn) selectReviewMember(btn.dataset.reviewMember);
-  });
-
+  // 12. 重试与扩展向导弹窗事件
   const closeRetry = () => (document.getElementById('retry-modal-backdrop').hidden = true);
   document.getElementById('btn-close-retry')?.addEventListener('click', closeRetry);
   document.getElementById('btn-cancel-retry')?.addEventListener('click', closeRetry);
@@ -1408,6 +1561,7 @@ export function bindGlobalEvents() {
     const tokBtn = document.getElementById('btn-token-breakdown');
     if (tokPop && !tokPop.hidden && !tokPop.contains(e.target) && !tokBtn?.contains(e.target)) {
       tokPop.hidden = true;
+      tokBtn?.setAttribute('aria-expanded', 'false');
     }
     const cfgPop = document.getElementById('composer-config-popover');
     const cfgBtn = document.getElementById('btn-composer-cfg-pill');
@@ -1416,5 +1570,26 @@ export function bindGlobalEvents() {
       cfgPop.hidden = true;
     }
     if (state.modePopoverOpen && !modePop?.contains(e.target) && !modePill?.contains(e.target)) closeModePopover();
+    if (state.queuePanelOpen) {
+      const qPanel = document.getElementById('collab-queue-panel');
+      const qBtn = document.getElementById('btn-collab-queue');
+      if (qPanel && !qPanel.contains(e.target) && !qBtn?.contains(e.target)) {
+        state.queuePanelOpen = false;
+        qPanel.hidden = true;
+        qBtn?.setAttribute('aria-expanded', 'false');
+      }
+    }
+    if (!e.target?.closest?.('.task-more-menu')) {
+      document.querySelectorAll?.('.task-more-menu[open]').forEach((d) => { d.open = false; });
+    }
+    const morePop = document.getElementById('topbar-more-popover');
+    const moreBtn = document.getElementById('btn-topbar-more');
+    if (state.topbarMoreOpen && morePop && !morePop.contains(e.target) && !moreBtn?.contains(e.target)) {
+      state.topbarMoreOpen = false;
+      morePop.hidden = true;
+      moreBtn?.setAttribute('aria-expanded', 'false');
+    }
+    const rosterMenu = document.getElementById('roster-template-menu');
+    if (rosterMenu?.open && !rosterMenu.contains(e.target)) rosterMenu.open = false;
   });
 }

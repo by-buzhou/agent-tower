@@ -771,6 +771,7 @@ export function createScopePolicyModule(ctx) {
     const globalSettingsStamp = ctx.dataDir ? fileStamp(path.join(ctx.dataDir, "global-settings.json")) : null;
     const fastSig = JSON.stringify([orchestrationMode, policy.policyRevision, MODE_PLAYBOOK_REVISION,
       settings.presetRevision || 0, specEnabled, globalSettingsStamp, workspace,
+      settings.backgroundExternalWait === true,
       specEnabled ? projectSpecFileStamps(workspace) : [],
       workspace ? docPaths.map(rel => fileStamp(path.join(workspace, rel))) : []]);
     if (!compacted && previous?.fastSig === fastSig) {
@@ -789,6 +790,7 @@ export function createScopePolicyModule(ctx) {
       relayTargetPresetKey: settings.relayTargetPresetKey,
       customPipelines: settings.customPipelines,
       specEnabled,
+      backgroundExternalWait: settings.backgroundExternalWait === true,
     });
     // Hash the rendered playbook so wording or roster model changes re-inject even without a preset revision bump.
     const candidateModeBlock = direct ? "" : renderPlaybook();

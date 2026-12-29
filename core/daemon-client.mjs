@@ -744,6 +744,7 @@ export async function daemonGet(pathAndQuery, opts = {}) {
  */
 export async function openDaemonStream({
   sinceSeq = 0,
+  liveOnly = false,
   workspace = '',
   conversationId = '',
   appDataDir = '',
@@ -755,6 +756,7 @@ export async function openDaemonStream({
   const daemon = await ensureDaemon(dataDir ? { dataDir } : {});
   const qs = new URLSearchParams();
   qs.set('sinceSeq', String(Math.max(0, Math.floor(Number(sinceSeq) || 0))));
+  if (liveOnly) qs.set('liveOnly', '1');
   if (workspace) qs.set('workspace', String(workspace));
   if (conversationId) qs.set('conversationId', String(conversationId));
   if (appDataDir) qs.set('appDataDir', String(appDataDir));
@@ -765,6 +767,7 @@ export async function openDaemonStream({
   function close() {
     if (closed) return;
     closed = true;
+    signal?.removeEventListener('abort', close);
     if (req) {
       try {
         req.destroy();

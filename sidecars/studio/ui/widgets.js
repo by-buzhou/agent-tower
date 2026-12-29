@@ -26,13 +26,13 @@ export function renderThreadHealthBadgeHtml(t) {
     return `<span class="health-mini-badge info" title="${escapeHtml(h.detail || '瞬时限流退避自愈中')}">↻ 限流自愈</span>`;
   }
   if (healthState === 'doom_loop') {
-    return `<span class="health-mini-badge err" title="${escapeHtml(h.detail || '连续同指纹失败已熔断')}">⛔ 死循环熔断</span>`;
+    return `<span class="health-mini-badge err" title="${escapeHtml(h.detail || '连续同指纹失败已熔断')}">循环熔断</span>`;
   }
   if (healthState === 'stall_terminated') {
-    return `<span class="health-mini-badge err" title="${escapeHtml(h.detail || '无响应超时已自动终止')}">⛔ 超时终止</span>`;
+    return `<span class="health-mini-badge err" title="${escapeHtml(h.detail || '无响应超时已自动终止')}">超时终止</span>`;
   }
   if (healthState === 'quota_exhausted') {
-    return `<span class="health-mini-badge err" title="${escapeHtml(h.detail || '引擎额度已耗尽')}">⛔ 额度耗尽</span>`;
+    return `<span class="health-mini-badge err" title="${escapeHtml(h.detail || '引擎额度已耗尽')}">额度耗尽</span>`;
   }
   return '';
 }
@@ -107,7 +107,7 @@ export function cancelButtonLabel(t, { long = false } = {}) {
   if (capability === 'reconcilable_orphan') return long ? '⟲ 收割失联运行态' : '⟲ 收割失联';
   if (state.cancelInFlight.has(t.id)) return '中断中...';
   const trk = state.interruptTracker.get(t.id);
-  if (trk?.escalated) return '⚡ 强制终止';
+  if (trk?.escalated) return '强制终止';
   if (trk) return '中断中...';
   return long ? '■ 中断执行' : '■ 中断';
 }
@@ -135,7 +135,7 @@ export function formatCtx(tokens) {
   return `${Math.round(n / 1000)}K`;
 }
 export function roleTitle(key) {
-  return ROLE_ROW_TITLES[key] || state.presets[key]?.label || ROLE_SLOT_META.find((s) => s.key === key)?.label || key;
+  return state.presets[key]?.label || ROLE_ROW_TITLES[key] || ROLE_SLOT_META.find((s) => s.key === key)?.label || key;
 }
 
 /** 线程最新一轮运行（优先当前 activeRunId，其次最新创建时间）。 */
@@ -319,14 +319,6 @@ export function formatProviderBadge(pid) {
   return found ? found.name.replace(/\s*\(.*\)$/, '') : pid;
 }
 
-export function getRoleIcon(role, presetKey = '') {
-  const group = state.presets[presetKey]?.group;
-  if (group === 'advisor' || presetKey.startsWith('advisor') || role === 'design' || role === 'research') return '🧠';
-  if (group === 'reviewer' || presetKey === 'reviewer' || role === 'review') return '🔍';
-  if (role === 'test') return '🧪';
-  return '⚡';
-}
-
 export function formatModelDisplay(modelId, effectiveModel = '', modelDisplayName = '') {
   const rawId = String(modelId || '');
   if (rawId === ROUTER_DEFAULT_MODEL) {
@@ -367,7 +359,7 @@ export function renderRunTimingsBarHtml(run, { live = false, hasText = false, ha
   if (!t || typeof t !== 'object') return '';
   const pills = [];
   if (t.warmHit === 1 || t.warmHit === true) {
-    pills.push('<span class="md-timing-pill is-warm" title="使用已完成握手的单次备机">⚡ 预热命中</span>');
+    pills.push('<span class="md-timing-pill is-warm" title="使用已完成握手的单次备机">预热命中</span>');
   }
   if (isFiniteTimingMs(t.worktreeMs)) {
     pills.push(`<span class="md-timing-pill" title="Git Worktree 隔离工作树创建耗时">🌿 Worktree ${escapeHtml(formatTimingMs(t.worktreeMs))}</span>`);

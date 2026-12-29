@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { normalizePermissionModeForProvider, sanitizeExtensionProviderConfig } from "../catalog.mjs";
 import { canonicalFsPath, inside } from "../storage-paths.mjs";
 import { PLUGIN_VERSION as VERSION } from "../daemon-client.mjs";
+import { buildWaitCommand } from "../wait-tasks.mjs";
 
 // Recorded on every run this daemon starts so another daemon (or a later restart) can tell live owners from orphans.
 const OWNER_STARTED_AT = Math.round(Date.now() - process.uptime() * 1000);
@@ -182,6 +183,23 @@ export const RELAY_READ_INTENT_TAG = '<agent_tower_intent mode="relay" intent="r
 export function buildDynamicPrompt({ prompt, orchestrationMode, executionIntent } = {}) {
   const text = String(prompt || "").trim();
   return orchestrationMode === "relay" && executionIntent === "read" ? `${RELAY_READ_INTENT_TAG}${text}` : text;
+}
+
+export function buildExternalWaitHint(taskIds, { enabled, dataDir, scriptPath, hasHostActions } = {}) {
+  if (enabled !== true) return {};
+  const waitCommand = buildWaitCommand(taskIds, { scriptPath, dataDir });
+  if (!waitCommand) return {};
+  return {
+    waitMode: "background",
+    waitCommand,
+    next: `${hasHostActions ? "请先执行所有 hostActions，再" : "请"}调用 run_command({ CommandLine: ${JSON.stringify(waitCommand)}, WaitMsBeforeAsync: 500, IsDaemon: false }) 后台等待外部子任务，随后结束本轮休眠，不要循环调用 task_status。`,
+  };
+}
+
+export function isExternalTaskRunning(result) {
+  if (!result || typeof result !== "object" || result.bypassed || result.code === "HOST_DISPATCH_REQUIRED") return false;
+  if (result.isNativeHost || result.nativeKind || result.workState === "result_available") return false;
+  return !["completed", "failed", "interrupted"].includes(result.status);
 }
 
 // Standalone prompt helper kept for callers that do not have a session ledger.

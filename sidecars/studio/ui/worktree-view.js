@@ -4,7 +4,7 @@
  * 进页与刷新只拉无补丁的轻量文件统计；单文件补丁点「▸Diff」才按需加载，并以递增序号防乱序。
  */
 import { escapeHtml, formatDurationMs, formatTimeShort, renderUnifiedDiffHtml, shortenPath } from './format.js';
-import { getEffectiveConversationId, getEffectiveCwd, getScopedWorktreeHistory, getScopedWorktrees, isStatusActive, state } from './state.js';
+import { getEffectiveConversationId, getEffectiveCwd, getScopedWorktreeHistory, getScopedWorktrees, isStatusActive, isStatusPendingIntervention, state } from './state.js';
 import { scheduleRender } from './render.js';
 import { armOrConfirm, rpcCall, showToast } from './net.js';
 import { normalizeWorktree, normalizeWorktreeHistory, shortMemberName } from './normalize.js';
@@ -82,11 +82,12 @@ export async function toggleWorktreeFileDiff(wtId, filePath) {
 }
 
 const cleanupConfirmKey = (wt) => `wt:${state.conversationEpoch}:${wt.id}:${wt.dirty ? 'force' : 'clean'}`;
+export const worktreeCleanupConfirmKey = cleanupConfirmKey;
 
 /** 非运行态残留分支兜底：二次确认后丢弃清理（未合入改动随目录一并丢弃）。 */
 export async function handleCleanupWorktree(wtId) {
   const wt = getScopedWorktrees().find((w) => w.id === wtId);
-  if (!wt || isStatusActive(state.threadsMap.get(wt.threadId)?.status || wt.threadStatus)) return;
+  if (!wt || classifyLiveWorktrees([wt]).active.length) return;
   const force = Boolean(wt.dirty);
   if (!armOrConfirm(cleanupConfirmKey(wt), `${force ? '该分支仍有未合入改动，清理后将永久丢弃！' : ''}请再次点击确认丢弃清理「${wt.branch}」`)) return;
   const cwd = wt.projectRoot || getEffectiveCwd();
@@ -105,10 +106,44 @@ export async function handleCleanupWorktree(wtId) {
     if (res?.historyError) showToast(`工区已清理，${res.historyError}`, 'error');
     else showToast('🗑 工区分支已丢弃清理', 'success');
     state.worktrees = state.worktrees.filter((w) => w.id !== wt.id);
+    if (state.currentWorktreeDetailId === wt.id) state.currentWorktreeDetailId = '';
     await refreshWorktreesList();
   } catch (err) {
     if (epoch === state.conversationEpoch) showToast(err.message, 'error');
   }
+}
+
+export function worktreeOwnerLabel(wt) {
+  const t = wt?.threadId ? state.threadsMap.get(wt.threadId) : null;
+  return t ? shortMemberName(t) : (String(wt?.memberLabel || '').trim() || '已归档成员');
+}
+
+export function worktreeStats(wt) {
+  const files = Array.isArray(wt?.files) ? wt.files : [];
+  const sum = (key) => files.reduce((acc, f) => acc + (Number(f?.[key]) || 0), 0);
+  return {
+    filesCount: Math.max(Number(wt?.filesCount) || 0, files.length),
+    additions: Number(wt?.additions) || sum('additions'),
+    deletions: Number(wt?.deletions) || sum('deletions'),
+  };
+}
+
+export function classifyLiveWorktrees(live = getScopedWorktrees()) {
+  const active = [];
+  const pending = [];
+  for (const wt of live || []) {
+    const t = wt.threadId ? state.threadsMap.get(wt.threadId) : null;
+    const archived = Boolean(t?.archived || (wt.threadId && state.archivedThreadIds.has(wt.threadId)));
+    const ownerActive = !archived && (isStatusActive(t?.status || wt.threadStatus) || (t && isStatusPendingIntervention(t)));
+    if (ownerActive) active.push(wt);
+    else pending.push(wt);
+  }
+  return { active, pending };
+}
+
+export function renderWorktreeFilesAndDiffsHtml(wt, baseDirOverride = '') {
+  const files = Array.isArray(wt?.files) ? wt.files : [];
+  return filePillsHtml(files, Math.max(worktreeStats(wt).filesCount, files.length), baseDirOverride || wt?.path || wt?.cwd || '', wt?.id || '') + expandedDiffsHtml(wt);
 }
 
 /* ---------- 渲染 ---------- */
@@ -151,51 +186,49 @@ function expandedDiffsHtml(wt) {
   return blocks.join('');
 }
 
-function liveCardHtml(wt, now) {
+function liveCardHtml(wt, now, group = 'pending') {
   const thread = wt.threadId ? state.threadsMap.get(wt.threadId) : null;
   const status = thread?.status || wt.threadStatus || '';
   const running = isStatusActive(status);
-  const stopped = ['failed', 'interrupted', 'cancelled', 'canceled', 'error'].includes(String(status).toLowerCase());
-  const stateLabel = running ? '施工中' : wt.integratedAt ? '已合入 · 待清理' : stopped ? '已中断 · 未合入残留' : '待收尾 · 未合入残留';
+  const protectedBranch = group === 'active';
+  const stateLabel = protectedBranch ? '进行中 · 分支受保护' : wt.integratedAt ? '已合入 · 待清理' : (!thread ? '孤立改动 · 待收尾' : '待收尾 · 未合入改动');
   const createdAt = Number(thread?.createdAt || wt.threadCreatedAt) || 0;
   const endAt = running ? now : Number(thread?.updatedAt || wt.threadUpdatedAt) || 0;
   const elapsed = createdAt && endAt > createdAt ? coarseElapsed(endAt - createdAt) : '';
-  const step = running && thread?.activeRunId && thread.items?.findLast(item => item.runId === thread.activeRunId &&
-    ['tool_call', 'command_execution', 'file_change'].includes(item.type) && (item.command || item.title || item.filePath));
-  const latestStep = step && (step.command ? `$ ${step.command}` : [step.title, step.filePath].filter(Boolean).join(' '));
-  const progress = running ? (latestStep || wt.liveStep || '正在推进，暂无工具步骤').replace(/\s+/g, ' ').slice(0, 80)
-    : wt.integratedAt ? '改动已合入主工作区，可清理分支目录' : '已停笔，改动仍留在隔离分支';
-  const member = thread ? shortMemberName(thread) : wt.memberLabel;
+  const progress = String(wt.integratedAt ? '改动已合入主工作区，隔离目录待清理' : wt.liveStep || (protectedBranch ? '正在推进代码改动' : '改动保留在隔离分支，待合入或清理')).replace(/\s+/g, ' ').slice(0, 100);
+  const member = worktreeOwnerLabel(wt);
   const armed = (state.pendingConfirms.get(cleanupConfirmKey(wt)) || 0) > Date.now();
+  const stats = worktreeStats(wt);
   const actions = [
-    wt.threadId && state.threadsMap.has(wt.threadId) ? `<button type="button" class="ghost-xs-btn" data-open-member="${escapeHtml(wt.threadId)}">查看成员 ↗</button>` : '',
-    running ? '' : `<button type="button" class="ghost-xs-btn danger-txt" data-wt-cleanup="${escapeHtml(wt.id)}">${armed ? '确认丢弃?' : '🗑 丢弃清理'}</button>`,
-  ].join('');
-  const files = Array.isArray(wt.files) ? wt.files : [];
+    wt.threadId && state.threadsMap.has(wt.threadId) ? `<button type="button" class="ghost-xs-btn" data-wt-open-task="${escapeHtml(wt.threadId)}">查看任务 ↗</button>` : '',
+    protectedBranch ? '' : `<button type="button" class="ghost-xs-btn danger-txt" data-wt-cleanup="${escapeHtml(wt.id)}">${armed ? '确认丢弃?' : '丢弃清理'}</button>`,
+  ].filter(Boolean).join('');
   return `<article class="wt-card${state.worktreeFocusId === wt.id ? ' is-focused' : ''}" data-wt-card="${escapeHtml(wt.id)}">
     <div class="wt-card-head">
-      <span class="wt-dot ${running ? 'is-running' : wt.integratedAt ? 'is-done' : 'is-idle'}" aria-hidden="true"></span>
+      <span class="wt-dot ${protectedBranch ? 'is-running' : 'is-idle'}" aria-hidden="true"></span>
       <span class="wt-card-title">${escapeHtml(wt.threadTitle || wt.branch)}</span>
       ${memberPillHtml(member)}
       <span class="wt-card-state">${escapeHtml(stateLabel)}${elapsed ? ` · ${escapeHtml(elapsed)}` : ''}</span>
     </div>
-    <div class="wt-card-sub"><span class="wt-card-progress">实时进展：${escapeHtml(progress)}</span><span class="wt-card-branch">分支：${escapeHtml(wt.branch)}</span></div>
-    ${filePillsHtml(files, Math.max(wt.filesCount || 0, files.length), wt.path || wt.cwd || '', wt.id)}
+    <div class="wt-card-sub"><span class="wt-card-progress">${escapeHtml(progress)}</span><span class="wt-card-branch">分支：${escapeHtml(wt.branch)}</span></div>
+    <div class="wt-card-stats">${stats.filesCount} 个文件改动 <span class="stat-add">+${stats.additions}</span> <span class="stat-del">-${stats.deletions}</span></div>
+    ${renderWorktreeFilesAndDiffsHtml(wt)}
     ${actions ? `<div class="wt-card-actions">${actions}</div>` : ''}
-    ${expandedDiffsHtml(wt)}
   </article>`;
 }
 
 const OUTCOME_BADGES = {
   integrated: ['✓ 已合入并清理', 'is-done'],
+  merged: ['✓ 已合入', 'is-done'],
   no_changes: ['✓ 无改动回收', 'is-done'],
-  cleaned: ['🗑 已丢弃清理', 'is-idle'],
+  cleaned: ['已清理', 'is-idle'],
+  discarded: ['已丢弃', 'is-idle'],
   cache_cleaned: ['🧹 缓存清理回收', 'is-idle'],
   removed: ['已移除', 'is-idle'],
 };
 
 function historyCardHtml(h) {
-  const [badge, tone] = OUTCOME_BADGES[h.outcome] || OUTCOME_BADGES.removed;
+  const [badge, tone] = Object.hasOwn(OUTCOME_BADGES, h.outcome) ? OUTCOME_BADGES[h.outcome] : ['已归档', 'is-idle'];
   const thread = h.threadId && !h.threadArchived ? state.threadsMap.get(h.threadId) : null;
   const when = [h.completedAt ? formatTimeShort(h.completedAt) : '', h.durationMs ? `耗时 ${formatDurationMs(h.durationMs)}` : ''].filter(Boolean).join(' · ');
   return `<article class="wt-card wt-card--history${state.worktreeFocusId === h.id ? ' is-focused' : ''}" data-wt-card="${escapeHtml(h.id)}">
@@ -207,29 +240,61 @@ function historyCardHtml(h) {
     </div>
     ${h.summary ? `<p class="wt-card-summary">${escapeHtml(h.summary)}</p>` : ''}
     ${filePillsHtml(h.files, Math.max(h.filesCount || 0, h.files.length), h.repoRoot)}
-    ${thread ? `<div class="wt-card-actions"><button type="button" class="ghost-xs-btn" data-open-member="${escapeHtml(h.threadId)}">查看详情 ↗</button></div>` : ''}
+    ${thread ? `<div class="wt-card-actions"><button type="button" class="ghost-xs-btn" data-wt-open-task="${escapeHtml(h.threadId)}">查看任务 ↗</button></div>` : ''}
   </article>`;
 }
 
-/* ---------- Tab 3: 工区 ---------- */
+export function renderWorktreeDetailPageHtml(wt) {
+  const thread = wt.threadId ? state.threadsMap.get(wt.threadId) : null;
+  const active = classifyLiveWorktrees([wt]).active.length > 0;
+  const stats = worktreeStats(wt);
+  const armed = (state.pendingConfirms.get(cleanupConfirmKey(wt)) || 0) > Date.now();
+  return `<section class="task-worktree-detail" data-wt-detail="${escapeHtml(wt.id)}">
+    <div class="task-detail-topbar">
+      <button type="button" class="task-back-btn" data-task-back="1">‹ 当前任务</button>
+      <span class="task-detail-topbar-title">待收尾改动详情</span>
+    </div>
+    <div class="task-hero-card">
+      <div class="task-hero-kicker">代码改动 · ${escapeHtml(worktreeOwnerLabel(wt))}</div>
+      <h3 class="task-hero-title">${escapeHtml(wt.threadTitle || wt.branch)}</h3>
+      <p class="task-hero-summary">分支 ${escapeHtml(wt.branch)} · ${stats.filesCount} 个文件改动（+${stats.additions} / -${stats.deletions}）${active ? ' · 进行中，分支受保护' : ''}</p>
+      <div class="task-inline-actions">
+        ${wt.threadId && thread ? `<button type="button" class="ghost-xs-btn" data-wt-open-task="${escapeHtml(wt.threadId)}">查看负责人任务</button>` : ''}
+        ${wt.threadId && thread ? `<button type="button" class="ghost-xs-btn" data-wt-goto-activity="${escapeHtml(wt.threadId)}">去协作动态看对话</button>` : '<button type="button" class="ghost-xs-btn" data-wt-goto-activity="">去协作动态看历史</button>'}
+        ${active ? '' : `<button type="button" class="ghost-xs-btn danger-txt" data-wt-cleanup="${escapeHtml(wt.id)}">${armed ? '确认丢弃?' : '丢弃清理'}</button>`}
+      </div>
+    </div>
+    <section class="task-detail-section"><h4 class="task-section-title">文件列表（点击 Diff 按需展开）</h4>${renderWorktreeFilesAndDiffsHtml(wt) || '<p class="sub-note">暂无文件改动统计。</p>'}</section>
+  </section>`;
+}
+
+/* ---------- 记录 · 代码改动 ---------- */
 export function renderDiffView() {
   const viewer = document.getElementById('wt-diff-viewer');
   if (!viewer) return;
-  const live = getScopedWorktrees();
-  const history = getScopedWorktreeHistory();
+  const q = String(state.boardSearch || '').trim().toLowerCase();
+  const matches = (w, isHistory = false) => !q || `${w.branch || ''} ${w.title || w.threadTitle || ''} ${w.memberLabel || ''} ${worktreeOwnerLabel(w)} ${(w.files || []).map(f => f.path).join(' ')}`.toLowerCase().includes(q);
+  const liveGroups = classifyLiveWorktrees(getScopedWorktrees());
+  const pending = liveGroups.pending.filter(w => matches(w));
+  const active = liveGroups.active.filter(w => matches(w));
+  const history = getScopedWorktreeHistory().filter(h => matches(h, true));
   if (state.worktreeFocusPending && state.worktreeFocusThreadId) {
     state.worktreeFocusId = worktreeCardIdForThread(state.worktreeFocusThreadId);
   }
   const now = Date.now();
-  const html = !live.length && !history.length
-    ? '<div class="empty-stage-box"><p>这个对话还没有独立工区的活。派发任务选择「独立 Worktree」后，进展与结果会汇总在这里。</p></div>'
-    : `<section class="wt-section" data-wt-section="live">
-        <h3 class="wt-section-title">正在干 / 待收尾 <span class="num">(${live.length})</span></h3>
-        ${live.length ? live.map((wt) => liveCardHtml(wt, now)).join('') : '<p class="wt-section-empty">没有未收尾的工区分支。</p>'}
+  const html = !pending.length && !active.length && !history.length
+    ? `<div class="empty-stage-box"><p>${q ? '当前搜索条件下没有匹配的代码改动。' : '这个对话还没有代码改动记录。选择「独立 Worktree」派发后，改动会按状态汇总在这里。'}</p></div>`
+    : `<section class="wt-section" data-wt-section="pending">
+        <h3 class="wt-section-title">待收尾改动 <span class="num">(${pending.length})</span></h3>
+        ${pending.length ? pending.map((wt) => liveCardHtml(wt, now, 'pending')).join('') : '<p class="wt-section-empty">暂无待收尾或孤立改动。</p>'}
+      </section>
+      <section class="wt-section" data-wt-section="active">
+        <h3 class="wt-section-title">进行中改动 <span class="num">(${active.length})</span></h3>
+        ${active.length ? active.map((wt) => liveCardHtml(wt, now, 'active')).join('') : '<p class="wt-section-empty">暂无进行中的受保护分支。</p>'}
       </section>
       <section class="wt-section" data-wt-section="history">
-        <h3 class="wt-section-title">本对话做过的活 <span class="num">(${history.length})</span></h3>
-        ${history.length ? history.map(historyCardHtml).join('') : '<p class="wt-section-empty">合入或清理后的工区会留档在这里。</p>'}
+        <h3 class="wt-section-title">已完成改动 <span class="num">(${history.length})</span></h3>
+        ${history.length ? history.map(historyCardHtml).join('') : '<p class="wt-section-empty">合入或清理后的改动会留档在这里，点击文件回主仓打开。</p>'}
       </section>`;
   if (html !== state.worktreeViewHtml) {
     viewer.innerHTML = html;
@@ -241,6 +306,7 @@ export function renderDiffView() {
     card.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
     state.worktreeFocusPending = false;
   } else if (state.worktreeFocusReady) {
+    state.worktreeFocusReady = false;
     state.worktreeFocusPending = false;
   }
 }

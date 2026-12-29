@@ -2,43 +2,125 @@
  * AgentTower Studio — 主视图切换与文件定位 (`ui/nav.js`)
 
  */
+
+
+
+
+
+
+
 import { pathToFileUri, projectPathKey, shortenPath } from './format.js';
-import { GLOBAL_SETTINGS_PANES, PROJECT_SETTINGS_PANES, state } from './state.js';
+import { GLOBAL_SETTINGS_PANES, PROJECT_SETTINGS_PANES, state, SETTINGS_PANES } from './state.js';
 import { resetBoardFollow, scheduleRender } from './render.js';
 import { copyPlainText, showToast } from './net.js';
 import { refreshWorktreesList } from './worktree-view.js';
 import { ensureExtensionProvidersLoaded } from './config-view.js';
-
-export function setActiveView(viewName) {
-  const nextView = ['board', 'members', 'diff', 'settings', 'global'].includes(viewName) ? viewName : 'board';
+function applyCollaborationRoute(nextView, collabTab, recordTab) {
   state.activeView = nextView;
+  state.collabView = nextView;
+  state.collabTab = collabTab;
+  state.recordTab = recordTab;
+  state.topbarMoreOpen = false;
+  state.modePopoverOpen = false;
+  state.queuePanelOpen = false;
   const appEl = document.getElementById('studio-app');
   if (appEl) appEl.dataset.view = nextView;
-  if (nextView === 'board') resetBoardFollow();
-  if (nextView === 'settings') {
-    state.settingsScope = 'project';
-    const remembered = state.settingsScopePanes.project;
-    state.settingsPane = PROJECT_SETTINGS_PANES.includes(remembered) ? remembered : 'roles';
-    state.settingsScopePanes.project = state.settingsPane;
-  } else if (nextView === 'global') {
-    state.settingsScope = 'global';
-    const remembered = state.settingsScopePanes.global;
-    state.settingsPane = GLOBAL_SETTINGS_PANES.includes(remembered) ? remembered : 'general';
-    state.settingsScopePanes.global = state.settingsPane;
+  scheduleRender();
+}
+
+export function openCollabTab(tab, recordTab = '') {
+  state.mainScrollResetPending = false;
+  const area = document.getElementById('studio-main');
+  if (area) area.scrollTop = 0;
+  const isRecord = tab === 'record' || tab === 'members' || tab === 'diff';
+  if (!isRecord) {
+    state.taskDetailThreadId = '';
+    state.currentWorktreeDetailId = '';
+    state.pendingCenterPage = false;
+    state.pendingCenterOpen = false;
+    state.collabTab = 'current';
+    applyCollaborationRoute('board', 'current', state.recordTab || 'activity');
+    void refreshWorktreesList();
+    return;
   }
-  if (nextView === 'members' || nextView === 'settings' || nextView === 'global') {
-    const area = document.getElementById('studio-main');
-    if (area) area.scrollTop = 0;
-    requestAnimationFrame(() => { if (area && state.activeView === nextView) area.scrollTop = 0; });
+  const sub = tab === 'members' ? 'members' : tab === 'diff' ? 'changes' : (['activity', 'members', 'changes'].includes(recordTab) ? recordTab : (['activity', 'members', 'changes'].includes(state.recordTab) ? state.recordTab : 'activity'));
+  const nextView = sub === 'members' ? 'members' : sub === 'changes' ? 'diff' : 'board';
+  state.taskDetailThreadId = '';
+  state.currentWorktreeDetailId = '';
+  state.pendingCenterPage = false;
+  state.pendingCenterOpen = false;
+  if (sub === 'activity') resetBoardFollow();
+  applyCollaborationRoute(nextView, 'record', sub);
+  if (sub === 'changes') void refreshWorktreesList();
+}
+
+export function openRecordTab(recordTab) {
+  openCollabTab('record', recordTab);
+}
+
+export function openTaskDetail(threadId) {
+  if (!threadId || !state.threadsMap.has(threadId)) return;
+  state.taskDetailThreadId = threadId;
+  state.currentWorktreeDetailId = '';
+  state.pendingCenterPage = false;
+  if (state.activeView !== 'board' || state.collabTab !== 'current') {
+    state.activeView = 'board';
+    state.collabTab = 'current';
+    state.collabView = 'board';
   }
-  if (nextView === 'settings' || nextView === 'global') {
-    // 配置页不需要聊天底栏：关闭参数浮层，并在本帧渲染后再次置顶（防止从看板底部切来落在中段）
-    state.composerPopoverOpen = false;
-    state.mainScrollResetPending = true;
+  state.queuePanelOpen = false;
+  state.mainScrollResetPending = true;
+  scheduleRender();
+}
+
+export function openWorktreeTaskDetail(worktreeId) {
+  if (!worktreeId) return;
+  state.currentWorktreeDetailId = String(worktreeId);
+  state.taskDetailThreadId = '';
+  state.pendingCenterPage = false;
+  state.activeView = 'board';
+  state.collabTab = 'current';
+  state.collabView = 'board';
+  state.queuePanelOpen = false;
+  state.mainScrollResetPending = true;
+  scheduleRender();
+}
+
+export function setActiveView(viewName) {
+  const requested = String(viewName || 'board');
+  const isLegacyGlobal = requested === 'global';
+  const isSettings = requested === 'settings' || isLegacyGlobal;
+  if (!isSettings) {
+    if (requested === 'members') openCollabTab('record', 'members');
+    else if (requested === 'diff') openCollabTab('record', 'changes');
+    else if (requested === 'record' || requested === 'activity') openCollabTab('record', 'activity');
+    else openCollabTab('current');
+    return;
   }
-  if (nextView === 'diff') void refreshWorktreesList();
-  else if (nextView === 'global' && state.settingsPane === 'extensions') void ensureExtensionProvidersLoaded();
-  document.querySelector(`#main-view-tabs .sw-tab[data-view="${nextView}"]`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  state.activeView = 'settings';
+  if (isLegacyGlobal) {
+    const rememberedGlobal = state.settingsScopePanes.global;
+    state.settingsPane = GLOBAL_SETTINGS_PANES.includes(rememberedGlobal) ? rememberedGlobal : 'global_defaults';
+    state.settingsMobileDetail = true;
+  } else {
+    const remembered = SETTINGS_PANES.includes(state.settingsPane) ? state.settingsPane : state.lastSettingsPane;
+    state.settingsPane = SETTINGS_PANES.includes(remembered) ? remembered : 'project_collab';
+    state.settingsMobileDetail = false;
+  }
+  state.settingsScope = state.settingsPane.startsWith('project_') ? 'project' : state.settingsPane.startsWith('app_') ? 'app' : 'global';
+  state.settingsScopePanes[state.settingsScope] = state.settingsPane;
+  state.lastSettingsPane = state.settingsPane;
+  state.composerPopoverOpen = false;
+  state.queuePanelOpen = false;
+  state.mainScrollResetPending = true;
+  const appEl = document.getElementById('studio-app');
+  if (appEl) appEl.dataset.view = 'settings';
+  state.topbarMoreOpen = false;
+  state.modePopoverOpen = false;
+  const area = document.getElementById('studio-main');
+  if (area) area.scrollTop = 0;
+  if (state.settingsPane === 'app_engines') void ensureExtensionProvidersLoaded({ auto: true });
+  document.querySelector('#main-view-tabs .sw-tab[data-view="settings"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   scheduleRender();
 }
 

@@ -89,7 +89,14 @@ export function createWorktreesModule(ctx) {
     return ctx.scopePolicy.executionRoot(params);
   }
 
-  const memberLabelOf = t => String(t?.memberName || t?.meta?.memberName || t?.meta?.presetLabel || (t ? deriveCleanMemberName(t) : "") || "");
+  function memberLabelOf(t) {
+    if (!t) return "";
+    const name = t.memberName || t.meta?.memberName || deriveCleanMemberName(t);
+    const label = t.meta?.memberLabel || t.meta?.presetLabel;
+    if (!label) return name;
+    const suffix = String(name).match(/^(.+)-(\d+)$/);
+    return suffix && suffix[1] === (t.meta?.baseMemberName || t.presetKey) ? `${label} #${suffix[2]}` : label;
+  }
   const snapshotKey = snap => String(snap?.id || "") || projectPathKey(snap?.worktreePath || "");
 
   // Most recent non-chat tool / command / file step of a thread's in-flight run, for the "实时进展" line.

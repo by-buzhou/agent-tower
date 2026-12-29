@@ -224,66 +224,66 @@ export const BUILTIN_EXTENSION_TEMPLATES_UI = [
 export const ROLE_SLOT_META = [
   {
     key: 'commander',
-    label: '总指挥 (Commander · 宿主原生)',
+    label: '主会话',
     role: 'general',
     desc: '运行于 Antigravity 宿主主会话，负责拆解需求、调度外部军师/执行器与最终把关。',
     defaults: { provider: 'antigravity', model: 'gemini-4-carbon', effort: 'high', permissionMode: 'always-proceed', interactionMode: 'default', isolation: 'shared' },
   },
   {
     key: 'advisor_kimi',
-    label: '军师 A · 全景架构 (Kimi)',
+    label: '军师 · Kimi',
     role: 'design',
     desc: '依托 K3.1 Pro 1M 超长上下文通读全仓，输出全局架构方案与模块边界。',
     defaults: { provider: 'kimi-code', model: 'kimi-code/k3.1-pro', effort: 'max', permissionMode: 'plan', interactionMode: 'plan', isolation: 'shared' },
   },
   {
     key: 'advisor_codex',
-    label: '军师 B · GPT-6.2 Astra',
+    label: '军师 · Codex',
     role: 'research',
     desc: '依托 GPT-6.2 Astra 深度推理，交叉审视状态机漏洞、并发竞态与算法边界。',
     defaults: { provider: 'codex', model: 'gpt-6.2-astra', effort: 'xhigh', permissionMode: 'read-only', interactionMode: 'plan', isolation: 'shared' },
   },
   {
-    key: 'advisor_claude', label: '军师 C · Claude Opus 5.5', role: 'design',
+    key: 'advisor_claude', label: '军师 · Claude', role: 'design',
     desc: '全栈与产品架构军师。',
     defaults: { provider: 'claude-code', model: 'claude-opus-5-5', effort: 'xhigh', permissionMode: 'plan', interactionMode: 'plan', isolation: 'shared' },
   },
   {
     key: 'executor_kimi',
-    label: '执行主力 · 跨文件贯通 (Kimi)',
+    label: '执行 · Kimi',
     role: 'implementation',
     desc: '擅长多文件联动修改、协议适配、脚本工程与高质量中文文档落地。',
     defaults: { provider: 'kimi-code', model: 'kimi-code/k3.1-pro', effort: 'high', permissionMode: 'auto', interactionMode: 'default', isolation: 'shared' },
   },
   {
     key: 'executor_codex',
-    label: '执行攻坚 · GPT-6.2 Sol',
+    label: '执行 · Codex',
     role: 'implementation',
     desc: '擅长复杂系统核心状态机、数据库存储、后端服务构建与严密单测闭环。',
     defaults: { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', permissionMode: 'full-access', interactionMode: 'default', isolation: 'shared' },
   },
   {
-    key: 'executor_claude', label: '全能执行 · Claude Opus 5.5', role: 'implementation',
+    key: 'executor_claude', label: '执行 · Claude', role: 'implementation',
     desc: '前后端小全能执行官。',
     defaults: { provider: 'claude-code', model: 'claude-opus-5-5', effort: 'xhigh', permissionMode: 'bypassPermissions', interactionMode: 'default', isolation: 'shared' },
   },
   {
     key: 'executor_hydrogen',
-    label: '执行王牌 · 前端与推演 (宿主 Hydrogen)',
+    label: '执行 · Antigravity',
     role: 'implementation',
     desc: '通过宿主原生 invoke_subagent / agentapi 调度 Gemini 4 Hydrogen，免外部 CLI 套娃。',
     defaults: { provider: 'antigravity', model: 'gemini-4-hydrogen', effort: 'high', permissionMode: 'accept-edits', interactionMode: 'default', isolation: 'shared' },
   },
   {
     key: 'reviewer',
-    label: '审改终审官 · GPT-6.2 Astra',
+    label: '评审 · Codex',
     role: 'review',
     desc: '严查缺陷，当场修复、自测并汇报主会话。',
     defaults: { provider: 'codex', model: 'gpt-6.2-astra', effort: 'xhigh', permissionMode: 'full-access', interactionMode: 'default', isolation: 'shared' },
   },
   {
     key: 'curator_codex',
-    label: '规范维护官 · GPT-6.2 Astra',
+    label: '规范维护 · Codex',
     role: 'curator',
     desc: '只读梳理对话拍板结论，提案新增 / 合并 / 删除项目规范，经用户整组确认后才落盘。',
     defaults: { provider: 'codex', model: 'gpt-6.2-astra', effort: 'high', permissionMode: 'read-only', interactionMode: 'plan', isolation: 'shared' },
@@ -294,10 +294,10 @@ export const ROLE_SLOT_META = [
    ROLE_SLOT_META 只作离线种子；keys 仅列出离线种子成员，用于排序与离线兜底（远端成员表到达后以远端为准）。
    v0.1.1：选人改由 modeProfiles 分模式单层勾选决定（不再有组选人策略 / ⇄ 单目标）。 */
 export const MEMBER_GROUPS = [
-  { id: 'advisor', title: '军师组', stageTitle: '军师阶段', hint: '只读规划 · 方案对撞', starrable: false, keys: ['advisor_kimi', 'advisor_codex', 'advisor_claude'] },
-  { id: 'executor', title: '执行组', stageTitle: '执行阶段', hint: '改码落地', starrable: true, required: true, keys: ['executor_kimi', 'executor_codex', 'executor_claude', 'executor_hydrogen'] },
-  { id: 'reviewer', title: '评审组', stageTitle: '审核阶段', hint: '独立终审', starrable: true, keys: ['reviewer'] },
-  { id: 'curator', title: '规范维护组', stageTitle: '规范维护', hint: '只读提案 · 确认落盘', starrable: true, keys: ['curator_codex'] },
+  { id: 'advisor', title: '军师', stageTitle: '军师阶段', hint: '只读规划 · 方案对撞', starrable: false, keys: ['advisor_kimi', 'advisor_codex', 'advisor_claude'] },
+  { id: 'executor', title: '执行', stageTitle: '执行阶段', hint: '改码落地', starrable: true, required: true, keys: ['executor_kimi', 'executor_codex', 'executor_claude', 'executor_hydrogen'] },
+  { id: 'reviewer', title: '评审', stageTitle: '审核阶段', hint: '独立终审', starrable: true, keys: ['reviewer'] },
+  { id: 'curator', title: '规范维护', stageTitle: '规范维护', hint: '只读提案 · 确认落盘', starrable: true, keys: ['curator_codex'] },
 ];
 export const MEMBER_GROUP_IDS = ['advisor', 'executor', 'reviewer', 'curator'];
 /** v0.2.11 可派发三组：规范维护组不是派发阶段（仅由「✨ 维护规范」/ 项目级自动维护拉起），不进入派发勾选池。 */
@@ -323,16 +323,16 @@ export const RESERVED_PRESET_KEYS = new Set(['commander', 'coordinator', 'adviso
 /** 配置页「+ 添加」的本地草稿成员占位键（不入存储、不入派发列表，确认后改为正式成员键）。 */
 export const MEMBER_DRAFT_KEY = '__new_member__';
 /** 预设可编辑字段（草稿与保存只提交被改动的字段）；新建成员时提交完整对象。 */
-export const PRESET_EDIT_FIELDS = ['label', 'title', 'enabled', 'provider', 'model', 'effort', 'permissionMode', 'interactionMode', 'isolation'];
+export const PRESET_EDIT_FIELDS = ['label', 'title', 'enabled', 'provider', 'model', 'effort', 'permissionMode', 'interactionMode', 'isolation', 'description'];
 export const PRESET_CREATE_FIELDS = ['key', 'label', 'title', 'group', 'role', 'enabled', 'builtin', 'provider', 'model', 'effort', 'permissionMode', 'interactionMode', 'isolation', 'description'];
 export const PRESET_ROUTE_FIELDS = ['provider', 'model', 'effort', 'permissionMode', 'interactionMode', 'isolation'];
 
 /* v0.3.8 会话级四档编排模式（顶栏胶囊 + 单列浮层 + 配置页「新对话默认」共用同一份元数据；顺序固定） */
 export const ORCHESTRATION_MODE_META = [
-  { id: 'passthrough', icon: '🍃', short: '原生', name: '原生透传', option: '原生透传（零注入）', desc: '当前对话零注入 · 放行宿主全部原生子 Agent', cls: 'mode-passthrough dispatch-off' },
-  { id: 'direct', icon: '⚡', short: '直出', name: '直出模式', option: '直出（默认关闭派发）', desc: '主会话独立直答 · 冻结并关闭子 Agent', cls: 'mode-direct dispatch-off' },
-  { id: 'relay', icon: '⚡', short: '简单', name: '简单模式', option: '简单模式', desc: '确认意图 · 自选执行官单派/并派 · 主会话合并汇报', cls: 'mode-relay dispatch-on' },
-  { id: 'complex', icon: '⚡', short: '复杂', name: '复杂自定义', option: '复杂自定义', desc: '军师/审核阶段可开关 · 三组角色自由勾选', cls: 'mode-complex dispatch-on' },
+  { id: 'passthrough', icon: '', short: '原生', name: '原生透传', option: '原生透传（零注入）', desc: '当前对话零注入 · 放行宿主全部原生子 Agent', cls: 'mode-passthrough dispatch-off' },
+  { id: 'direct', icon: '', short: '直出', name: '直出模式', option: '直出（默认关闭派发）', desc: '主会话独立直答 · 冻结并关闭子 Agent', cls: 'mode-direct dispatch-off' },
+  { id: 'relay', icon: '', short: '简单', name: '简单模式', option: '简单模式', desc: '确认意图 · 自选执行官单派/并派 · 主会话合并汇报', cls: 'mode-relay dispatch-on' },
+  { id: 'complex', icon: '', short: '复杂', name: '复杂模式', option: '复杂模式', desc: '军师/审核阶段可开关 · 三组角色自由勾选', cls: 'mode-complex dispatch-on' },
 ];
 /** 非派发模式（原生透传 / 直出）：关闭 AgentTower 子 Agent 派发。 */
 export function isNonDispatchMode(mode) {
@@ -367,12 +367,6 @@ export const DEFAULT_MODE_PROFILES = {
     curator: { enabledKeys: ['curator_codex'], preferredKey: 'curator_codex' },
   },
 };
-/** 阵容微摘要里的成员短名（内置成员取引擎 / 模型代号，自定义成员截断显示名）。 */
-export const ROLE_CHIP_NAMES = {
-  advisor_kimi: 'Kimi', advisor_codex: 'Astra', advisor_claude: 'Claude',
-  executor_kimi: 'Kimi', executor_codex: 'Sol', executor_claude: 'Claude', executor_hydrogen: 'Hydrogen',
-  reviewer: 'Astra', curator_codex: 'Astra',
-};
 function uniqueStrings(list) {
   return [...new Set((Array.isArray(list) ? list : []).map((k) => String(k || '').trim()).filter(Boolean))];
 }
@@ -385,7 +379,7 @@ function groupMembersInOrder(group, presets) {
  * modeProfiles 离线 / 存量兜底归一化：
  * - 远端结构优先；缺失时由 v0.1.0 旧版成员池（启停 enabled + 锁定 ★ + 翻译目标 ⇄）无感迁移；
  * - enabledKeys 去重、只保留当前成员池中真实属于该组的成员（成员池尚未加载时按内置种子组归属放行）；
- * - 执行组至少保留 1 名；preferredKey 必须在 enabledKeys 内，否则回落首位；stageEnabled 缺省 true。
+ * - 执行组至少保留 1 名；preferredKey 须在 enabledKeys 内，显式 null 或未命中时为 null（不强制首选）；stageEnabled 缺省 true。
  */
 export function normalizeClientModeProfiles(rawProfiles, presets, legacyMemberPool, legacyRelayTarget) {
   const raw = rawProfiles && typeof rawProfiles === 'object' ? rawProfiles : null;
@@ -410,7 +404,11 @@ export function normalizeClientModeProfiles(rawProfiles, presets, legacyMemberPo
       let stageEnabled = true;
       if (src) {
         enabledKeys = uniqueStrings(src.enabledKeys);
-        preferredKey = src.preferredKey;
+        if (Object.hasOwn(src, 'preferredKey')) preferredKey = src.preferredKey;
+        else {
+          const legacyStar = pool?.[group]?.defaultPresetKey;
+          preferredKey = mode === 'relay' && legacyRelayTarget ? legacyRelayTarget : legacyStar || base.preferredKey;
+        }
         if (typeof src.stageEnabled === 'boolean') stageEnabled = src.stageEnabled;
       } else {
         // 旧版迁移：仍启用的成员即本模式勾选池；锁定 ★ / 翻译目标 ⇄ 迁为首选
@@ -428,22 +426,22 @@ export function normalizeClientModeProfiles(rawProfiles, presets, legacyMemberPo
       const entry = {};
       if (group === 'advisor' || group === 'reviewer') entry.stageEnabled = stageEnabled;
       entry.enabledKeys = enabledKeys;
-      if (group !== 'advisor') entry.preferredKey = enabledKeys.includes(preferredKey) ? preferredKey : enabledKeys[0] || null;
+      if (group !== 'advisor') entry.preferredKey = enabledKeys.includes(preferredKey) ? preferredKey : null;
       out[mode][group] = entry;
     }
   }
   return out;
 }
 export const ROLE_ROW_TITLES = {
-  advisor_kimi: '军师 A · 全景架构',
-  advisor_codex: '军师 B · 严密推演',
-  advisor_claude: '军师 C · 产品架构',
-  executor_kimi: '执行 · 跨文件贯通',
-  executor_codex: '执行 · 系统攻坚',
-  executor_claude: '执行 · 全栈全能',
-  executor_hydrogen: '执行 · 前端推演（宿主）',
-  reviewer: '终审官 · 审改一体',
-  curator_codex: '规范维护官 · 只读提案',
+  advisor_kimi: '军师 · Kimi',
+  advisor_codex: '军师 · Codex',
+  advisor_claude: '军师 · Claude',
+  executor_kimi: '执行 · Kimi',
+  executor_codex: '执行 · Codex',
+  executor_claude: '执行 · Claude',
+  executor_hydrogen: '执行 · Antigravity',
+  reviewer: '评审 · Codex',
+  curator_codex: '规范维护 · Codex',
 };
 export const ROLE_ROW_DESCS = {
   advisor_kimi: '超长上下文通读全仓，输出全局架构方案与模块边界',
@@ -457,36 +455,78 @@ export const ROLE_ROW_DESCS = {
   curator_codex: '只读梳理拍板结论，提案增删合并项目规范，确认后落盘',
 };
 export const ROLE_SHORT_TITLES = {
-  advisor_kimi: '军师 A',
-  advisor_codex: '军师 B',
-  advisor_claude: '军师 C',
-  executor_kimi: '跨文件执行',
-  executor_codex: '攻坚执行',
-  executor_claude: '全能执行',
-  executor_hydrogen: '前端执行',
-  reviewer: '终审官',
-  curator_codex: '维护官',
+  advisor_kimi: '军师 · Kimi',
+  advisor_codex: '军师 · Codex',
+  advisor_claude: '军师 · Claude',
+  executor_kimi: '执行 · Kimi',
+  executor_codex: '执行 · Codex',
+  executor_claude: '执行 · Claude',
+  executor_hydrogen: '执行 · Antigravity',
+  reviewer: '评审 · Codex',
+  curator_codex: '规范维护 · Codex',
 };
-export const PRESET_FIELD_LABELS = { provider: '执行引擎', model: '指派模型', effort: '思考强度', permissionMode: '权限策略', isolation: '目录隔离' };
-/**
- * v0.3.2 双顶层配置拆分：项目配置（roles / project / cache）与全局配置（general / global-roles / extensions / catalog）。
- */
-export const PROJECT_SETTINGS_PANES = ['roles', 'project', 'cache'];
-export const GLOBAL_SETTINGS_PANES = ['general', 'global-roles', 'extensions', 'catalog'];
-export const SETTINGS_PANES = [...PROJECT_SETTINGS_PANES, ...GLOBAL_SETTINGS_PANES];
-export const SETTINGS_SCOPES = ['project', 'global'];
+export const PRESET_FIELD_LABELS = { provider: '引擎', model: '模型', effort: '思考强度', permissionMode: '权限策略', isolation: '目录隔离', description: '备注' };
+/** 版本 A 统一分层设置中心：当前项目 4 项 + 全局默认 2 项 + 应用设置 4 项。 */
+export const PROJECT_SETTINGS_PANES = ['project_collab', 'project_members', 'project_spec', 'project_storage'];
+export const GLOBAL_SETTINGS_PANES = ['global_defaults', 'global_members'];
+export const APP_SETTINGS_PANES = ['app_engines', 'app_runtime', 'app_appearance', 'app_updates'];
+export const SETTINGS_PANES = [...PROJECT_SETTINGS_PANES, ...GLOBAL_SETTINGS_PANES, ...APP_SETTINGS_PANES];
+export const SETTINGS_SCOPES = ['project', 'global', 'app'];
 export const SETTINGS_PANE_SCOPE = {
-  roles: 'project',
-  project: 'project',
-  cache: 'project',
-  general: 'global',
-  'global-roles': 'global',
-  extensions: 'global',
-  catalog: 'global',
+  project_collab: 'project',
+  project_members: 'project',
+  project_spec: 'project',
+  project_storage: 'project',
+  global_defaults: 'global',
+  global_members: 'global',
+  app_engines: 'app',
+  app_runtime: 'app',
+  app_appearance: 'app',
+  app_updates: 'app',
 };
-export const SETTINGS_SCOPE_DEFAULT_PANE = { project: 'roles', global: 'general' };
+export const SETTINGS_SCOPE_DEFAULT_PANE = { project: 'project_collab', global: 'global_defaults', app: 'app_engines' };
+export const SETTINGS_PANE_ALIASES = {
+  roles: 'project_members',
+  project: 'project_spec',
+  cache: 'project_storage',
+  general: 'global_defaults',
+  'global-roles': 'global_members',
+  extensions: 'app_engines',
+  catalog: 'app_engines',
+  collab: 'project_collab',
+  members: 'project_members',
+  spec: 'project_spec',
+  storage: 'project_storage',
+  defaults: 'global_defaults',
+  updates: 'app_updates',
+  appearance: 'app_appearance',
+  runtime: 'app_runtime',
+  engines: 'app_engines',
+};
+export const SETTINGS_NAV_GROUPS = [
+  { id: 'project', title: '当前项目', panes: PROJECT_SETTINGS_PANES },
+  { id: 'global', title: '全局默认', panes: GLOBAL_SETTINGS_PANES },
+  { id: 'app', title: '应用设置', panes: APP_SETTINGS_PANES },
+];
+export const SETTINGS_PANE_META = {
+  project_collab: { title: '项目协作', scopeText: '仅对当前项目生效', keywords: '项目目录 路径 启用 接管 外部客户端 会话可见性 暂停 恢复 派发' },
+  project_members: { title: '成员与分工', scopeText: '仅当前项目的成员参数与模式分工', keywords: '成员 阵容 分工 简单 复杂 角色 路由 执行官 军师 评审 模板' },
+  project_spec: { title: '项目规范', scopeText: '仅当前项目的规范文档与维护提案', keywords: '规范 spec 提案 预检 自动维护 容量 上限 模板 归档' },
+  project_storage: { title: '存储与清理', scopeText: '仅当前项目的运行缓存与工作树', keywords: '缓存 清理 存储 工作树 数据库 空间 归档明细' },
+  global_defaults: { title: '默认规则', scopeText: '全局默认 · 适用于之后新开的对话与新接入的项目', keywords: '默认模式 新项目 接管 规范 外部会话 模板 全局' },
+  global_members: { title: '默认成员与分工', scopeText: '全局默认模板 · 供新项目首次继承，不影响已独立定制的项目', keywords: '全局 默认 成员 分工 阵容 模板' },
+  app_engines: { title: '引擎与模型', scopeText: '应用设置 · 本机引擎目录、扩展接入与可用模型', keywords: '引擎 模型 扩展 平台 目录 自定义 acp cli 探测 环境变量' },
+  app_runtime: { title: '任务运行', scopeText: '应用设置 · 外部子任务运行方式', keywords: '后台等待 外部子任务 运行 休眠 轮询' },
+  app_appearance: { title: '外观', scopeText: '应用设置 · 界面亮暗主题偏好', keywords: '主题 外观 暗色 亮色 跟随宿主 颜色' },
+  app_updates: { title: '版本与更新', scopeText: '应用设置 · 插件版本检测、热更新与回滚', keywords: '版本 更新 升级 回滚 热更新 构建' },
+};
+export function normalizeSettingsPane(pane) {
+  const raw = String(pane || '').trim();
+  if (SETTINGS_PANES.includes(raw)) return raw;
+  return SETTINGS_PANE_ALIASES[raw] || '';
+}
 export function settingsScopeOf(pane) {
-  return SETTINGS_PANE_SCOPE[pane] || 'project';
+  return SETTINGS_PANE_SCOPE[normalizeSettingsPane(pane)] || 'project';
 }
 export function settingsPaneKey() {
   return 'at-settings-pane:' + location.pathname;
@@ -494,10 +534,10 @@ export function settingsPaneKey() {
 export const RESET_ALL_PRESETS_CONFIRM = 'presets:reset-all';
 export function readStoredSettingsPane() {
   try {
-    const pane = sessionStorage.getItem(settingsPaneKey());
-    return SETTINGS_PANES.includes(pane) ? pane : 'roles';
+    const pane = normalizeSettingsPane(sessionStorage.getItem(settingsPaneKey()));
+    return pane || 'project_collab';
   } catch {
-    return 'roles';
+    return 'project_collab';
   }
 }
 
@@ -594,6 +634,8 @@ export const state = {
   defaultExternalSessionSaving: null,
   autoCheckUpdates: true,
   autoCheckUpdatesSaving: null,
+  backgroundExternalWait: false,
+  backgroundExternalWaitSaving: null,
   systemUpdate: null,
   systemUpdateBusy: '',
   systemUpdateCancelPending: false,
@@ -628,22 +670,11 @@ export const state = {
   relayTargetPresetKey: DEFAULT_RELAY_TARGET,
   deletedPresets: [],
   extensionTemplates: [...BUILTIN_EXTENSION_TEMPLATES_UI],
-  // 扩展模板按需懒加载：首屏不拉取，首次进入「扩展平台」子页或打开扩展向导时静默拉取一次（pending 为在途 Promise）
+  // 扩展模板按需懒加载：首屏不拉取，首次进入「引擎与模型」或打开扩展向导时静默拉取一次（pending 为在途 Promise）
   catalogEpoch: 0,
   extensionTemplatesLoad: { scanToken: 0, loaded: false, failed: false, pending: null },
   customProviders: [],
   editingExtId: '',
-  reviewDraft: {
-    reviewMode: 'review_and_fix',
-    scope: 'uncommitted',
-    baseBranch: 'main',
-    provider: 'codex',
-    model: 'gpt-6.2-astra',
-    effort: 'xhigh',
-    cwd: '',
-    labelSuffix: '当前项目改动',
-    parentThreadId: '',
-  },
   customModelPrompt: null,
 
   threadsMap: new Map(),
@@ -673,8 +704,26 @@ export const state = {
   pollInFlight: false,
   sseReconnectTimer: null,
 
-  // Swarm 5 大核心视图状态
-  activeView: 'board', // 'board' | 'members' | 'diff' | 'settings' | 'global'
+  // 双区导航状态：activeView 兼容 board | members | diff | settings；协作区内部为 当前 | 记录
+  activeView: 'board',
+  collabView: 'current',
+  collabTab: 'current', // 'current' | 'record'
+  recordTab: 'activity', // 'activity' | 'members' | 'changes'
+  taskDetailThreadId: '',
+  currentWorktreeDetailId: '',
+  pendingCenterOpen: false,
+  pendingCenterPage: false,
+  pendingFormDrafts: new Map(),
+  currentListScrollTop: 0,
+  completedTasksOpen: false,
+  queuePanelOpen: false,
+  searchOpen: false,
+  boardConclusionsOnly: false,
+  rosterReturnToCollab: null,
+  composerIntent: '',
+  composerTargetThreadId: '',
+  topbarMoreOpen: false,
+  composerExpanded: false,
   selectedThreadId: '',
   manualTarget: false,
   detailDrawerThreadId: '',
@@ -728,20 +777,23 @@ export const state = {
   pendingConfirms: new Map(), // Inline 2-click safety confirm map: key -> expiryTs
   hydratingThreadIds: new Set(),
 
-  dispatchMode: 'single',
-  selectedPresetChip: 'executor_codex',
-  dispatchPresetDetached: false,
-  reviewDraftCustomized: false,
-  batchDrafts: [],
   retryContext: null,
 
   renderScheduled: false,
   boardNeedsAutoScroll: false,
 
   // 配置页纯 UI 态（不入存储结构、不入 RPC）
-  settingsPane: 'roles', // app.js initState(): readStoredSettingsPane()；'roles' | 'project' | 'cache' | 'general' | 'global-roles' | 'extensions' | 'catalog'
-  settingsScope: 'project', // 配置作用域（由 settingsPane 派生）：'project' | 'global'
-  settingsScopePanes: { project: 'roles', global: 'general' }, // 各配置视图上次停留的子页面
+  settingsPane: 'project_collab', // app.js initState(): readStoredSettingsPane()，取值见 SETTINGS_PANES
+  lastSettingsPane: 'project_collab',
+  settingsScope: 'project', // 配置作用域（由 settingsPane 派生）：'project' | 'global' | 'app'
+  settingsScopePanes: { project: 'project_collab', global: 'global_defaults', app: 'app_engines' },
+  settingsQuery: '',
+  settingsMobileDetail: false, // 380px 窄侧栏：false 显示整页分类目录，true 推进至当前分区详情
+  rosterView: 'overview', // 成员与分工子页：'overview' | 'member' | 'mode' | 'draft'
+  rosterMemberKey: '',
+  rosterMode: 'complex',
+  enginesSelectedId: '',
+  rcFoldOpen: { recommend: false, danger: false },
   // v0.3.2 全局默认成员池独立编辑状态（全部挂在 state 单例上，零 export let，与项目成员池物理隔离）
   globalPresets: {},
   globalModeProfiles: structuredClone(DEFAULT_MODE_PROFILES),
@@ -761,7 +813,7 @@ export const state = {
   globalPresetSavePromise: null,
   globalPresetSaveIdleTimer: 0,
   globalMemberDraftKeyTouched: false,
-  catalogOpen: new Set(), // 引擎目录手风琴展开集合
+  catalogOpen: new Set(), // 兼容保留的目录展开集合
   catalogQuery: '',
   catalogSearchCollapsed: new Set(), // 搜索期间被手动收起的引擎
   extLibOpen: false, // 扩展「可接入模板库」折叠态
@@ -777,6 +829,7 @@ export const state = {
 
   // ---- 原 app.js 顶层可变标量（v0.0.4 统一收归状态仓，禁止 export let） ----
   uiRenderFrozen: false, // 自绘下拉展开期间冻结整页重绘
+  closeCustomSelect: null,
   uiRenderDeferred: false, // 冻结期间有被延后的重绘
   worktreeDiffSeq: 0, // Diff 请求递增序号（防迟到响应乱序覆盖）
   // 角色预设：槽位编辑版本号保护在途修改；持久化 revision 为 bootstrap / SSE / RPC 回执排序
@@ -827,8 +880,6 @@ export const state = {
   pendingSettingsFocus: null, // { keys: string[], scroll?: boolean }
   catalogOpenInitialized: false,
   defaultDispatchSaving: null, // 「新开对话默认」保存中的乐观模式值
-  // 派发抽屉当前联动选择
-  dispatchSelection: { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', permissionMode: 'full-access' },
 };
 
 export function normalizeStatus(rawStatus) {
@@ -1000,6 +1051,7 @@ export function recomputeScopedStats() {
 }
 
 export function syncActiveTargetThread() {
+  if (state.composerExpanded) return;
   const scoped = getScopedThreads();
   const current = scoped.find(t => t.id === state.selectedThreadId);
   if (!state.selectedThreadId || current) {
@@ -1066,28 +1118,16 @@ export function listPoolMembers(group, scope = 'project') {
     .sort((a, b) => presetOrderIndex(a) - presetOrderIndex(b) || String(a.label || a.key).localeCompare(String(b.label || b.key), 'zh-CN'));
 }
 
-/** 删光默认成员后的空安全回退：对应组首个成员 → 任意三组成员 → 成员池中任意成员 → null（不再假设固定键必定存在）。 */
-export function fallbackGroupPreset(group) {
-  const live = (p) => p && p.key && p.key !== MEMBER_DRAFT_KEY && !state.pendingDeletes.has(p.key);
-  return (isPoolGroup(group) ? listPoolMembers(group)[0] : null)
-    || DISPATCH_GROUP_IDS.flatMap((g) => listPoolMembers(g))[0]
-    || Object.values(state.presets).find(live)
-    || null;
-}
-/** 成员池完全为空时供派发表单 / 批量行使用的最小占位路由（不携带 presetKey）。 */
-export const EMPTY_MEMBER_FALLBACK = Object.freeze({ key: '', label: '', role: 'implementation', provider: 'codex', model: '', effort: 'high', permissionMode: 'default', interactionMode: 'default', isolation: 'shared' });
-
 export function presetDisplayLabel(key, scope = 'project') {
   const presets = scope === 'global' ? state.globalPresets : state.presets;
   const p = presets[key];
   return String(p?.label || ROLE_SLOT_META.find((s) => s.key === key)?.label || key || '');
 }
 
-/** 阵容微摘要短名：离线种子键取模型代号，其余成员截断显示名。 */
+/** 阵容微摘要短名：统一取当前成员真实显示名，过长截断。 */
 export function memberChipName(key) {
-  if (ROLE_CHIP_NAMES[key]) return ROLE_CHIP_NAMES[key];
   const label = presetDisplayLabel(key);
-  return label.length > 8 ? `${label.slice(0, 7)}…` : label;
+  return label.length > 12 ? `${label.slice(0, 11)}…` : label;
 }
 
 /** 某模式某组的阵容条目（缺失时按默认结构兜底，不返回 undefined）。 */
@@ -1362,7 +1402,8 @@ export function currentSpecCuration() {
 /** 手动触发 / 自动维护默认拉起的维护官：复杂阵容规范维护组 ★ 优先，其次首个勾选成员。 */
 export function preferredCuratorMember() {
   const members = modeEnabledMembers('complex', 'curator');
-  const key = modeGroupProfile('complex', 'curator').preferredKey;
+  const { preferredKey, enabledKeys } = modeGroupProfile('complex', 'curator');
+  const key = preferredKey ?? enabledKeys[0];
   return members.find((p) => p.key === key) || members[0] || null;
 }
 
@@ -1437,6 +1478,10 @@ export function currentProjectConfig() {
 export function currentProjectWorkspace() {
   if (state.conversationUnbound) return '';
   return getEffectiveCwd() || normalizeProjectPath(currentProjectConfig()?.workspace || '') || '';
+}
+/** 当前是否已绑定本地项目目录（未绑定时项目级设置页只读空态，禁止暗写全局默认）。 */
+export function hasBoundProject() {
+  return !state.conversationUnbound && Boolean(currentProjectWorkspace());
 }
 /** 当前项目键：优先采用服务端 projectConfig.projectKey（规范化主仓路径），否则按有效工作区现算。 */
 export function currentProjectKey() {

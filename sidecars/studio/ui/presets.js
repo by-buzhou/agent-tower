@@ -6,15 +6,10 @@
 import { normalizePermissionForProvider } from './permissions.js';
 import { setText } from './dom-guards.js';
 import { projectPathKey } from './format.js';
-import { DEFAULT_MEMBER_POOL, MEMBER_DRAFT_KEY, MEMBER_GROUPS, MEMBER_GROUP_IDS, MODE_PROFILE_GROUPS, MODE_PROFILE_IDS, MODE_PROFILE_LABELS, PRESET_CREATE_FIELDS, PRESET_KEY_PATTERN, PRESET_ROUTE_FIELDS, RESERVED_PRESET_KEYS, applySpecCurationPayload, currentProjectConfig, currentProjectKey, currentProjectWorkspace, currentSpecCuration, isCuratorBlockedProvider, normalizeGlobalTemplate, normalizeProjectConfig, isPoolGroup, isStatusActive, normalizeClientModeProfiles, presetDisplayLabel, listPoolMembers, preferredGroupPreset, preferredModeMember, seedPreset, state } from './state.js';
+import { DEFAULT_MEMBER_POOL, MEMBER_DRAFT_KEY, MEMBER_GROUPS, MEMBER_GROUP_IDS, MODE_PROFILE_GROUPS, MODE_PROFILE_IDS, MODE_PROFILE_LABELS, PRESET_CREATE_FIELDS, PRESET_KEY_PATTERN, PRESET_ROUTE_FIELDS, RESERVED_PRESET_KEYS, applySpecCurationPayload, currentProjectConfig, currentProjectKey, currentProjectWorkspace, currentSpecCuration, isCuratorBlockedProvider, normalizeGlobalTemplate, normalizeProjectConfig, isPoolGroup, isStatusActive, normalizeClientModeProfiles, presetDisplayLabel, listPoolMembers, preferredGroupPreset, seedPreset, settingsScopeOf, state } from './state.js';
 import { scheduleRender } from './render.js';
 import { checkAssetUpdate, describeRpcError, rpcCall, showToast } from './net.js';
 import { normalizeProviderId } from './normalize.js';
-
-/** 代码终审默认评审官：复杂阵容审核阶段的首选 ★ 优先，其次首个勾选评审成员，最后兜底评审组首个成员（组为空时 null）。 */
-export function defaultReviewerPreset() {
-  return preferredModeMember('complex', 'reviewer') || listPoolMembers('reviewer')[0] || null;
-}
 
 export function syncBoundDraftsWithPresets() {
   for (const t of state.threadsMap.values()) {
@@ -46,47 +41,19 @@ export function syncBoundDraftsWithPresets() {
       state.composer.isolation = cfg.isolation || 'shared';
     }
   }
-  if (!state.dispatchPresetDetached && state.selectedPresetChip && state.presets[state.selectedPresetChip]) {
-    const cfg = state.presets[state.selectedPresetChip];
-    const provider = normalizeProviderId(cfg.provider);
-    const isoSelect = document.getElementById('disp-isolation');
-    if (isoSelect && !state.dispatchSelection.isolationCustomized) isoSelect.value = cfg.isolation || 'shared';
-    state.dispatchSelection.provider = provider;
-    state.dispatchSelection.model = cfg.model;
-    state.dispatchSelection.effort = cfg.effort;
-    state.dispatchSelection.permissionMode = normalizePermissionForProvider(provider, cfg.permissionMode || cfg.runtimeMode);
-  }
-  if (Array.isArray(state.batchDrafts)) {
-    for (const row of state.batchDrafts) {
-      if (!row?.presetKey || !state.presets[row.presetKey]) continue;
-      const cfg = state.presets[row.presetKey];
-      const custom = row.customizedFields || {};
-      const provider = custom.provider ? normalizeProviderId(row.provider) : normalizeProviderId(cfg.provider);
-      row.provider = provider;
-      if (!custom.model) row.model = cfg.model;
-      if (!custom.effort) row.effort = cfg.effort;
-      if (!custom.isolation) row.isolation = cfg.isolation || 'shared';
-      if (!custom.permissionMode) {
-        row.permissionMode = normalizePermissionForProvider(provider, cfg.permissionMode || cfg.runtimeMode);
-        row.interactionMode = row.permissionMode === 'plan' ? 'plan' : cfg.interactionMode || 'default';
-      }
-    }
-  }
-  const rev = defaultReviewerPreset();
-  if (!state.reviewDraftCustomized && rev && state.reviewDraft) {
-    state.reviewDraft.presetKey = rev.key;
-    if (state.reviewDraft.reviewMode !== 'read_only' || normalizeProviderId(rev.provider) === 'codex') {
-      state.reviewDraft.provider = normalizeProviderId(rev.provider);
-      state.reviewDraft.model = rev.model || 'gpt-6.2-astra';
-    }
-    state.reviewDraft.effort = rev.effort || 'xhigh';
-  }
 }
 
 /* ---------- 新增成员：草稿基线与键名生成（v0.2.2 全成员平权，不再加 custom_ 前缀） ---------- */
 /** 成员组 → 默认职能 role（新增草稿 / 切换草稿所属组共用）。 */
 export function roleForMemberGroup(group) {
   return group === 'reviewer' ? 'review' : group === 'advisor' ? 'design' : group === 'curator' ? 'curator' : 'implementation';
+}
+export function suggestedMemberDraftLabel(group, provider) {
+  const groupShort = { advisor: '军师', executor: '执行', reviewer: '评审', curator: '规范维护' }[group] || '执行';
+  const id = normalizeProviderId(provider || 'codex') || 'codex';
+  const fallbackNames = { codex: 'Codex', 'kimi-code': 'Kimi Code', 'claude-code': 'Claude Code', antigravity: 'Antigravity' };
+  const engineName = (state.providers || []).find((x) => x.id === id)?.name || fallbackNames[id] || id;
+  return `${groupShort} · ${engineName}`;
 }
 /**
  * v0.2.11+ 规范维护组只读硬锁：支持外部 CLI 与宿主原生（antigravity），仅对空值或内部伪 ID 回落 codex；
@@ -204,8 +171,11 @@ function storePresetDrafts() {
   } catch { /* Storage is optional in restricted Webviews. */ }
 }
 export function restorePresetDrafts() {
+  // 项目编辑器只恢复带项目键的草稿。旧版无作用域草稿不能随首屏自动提交到全局或下一个项目。
+  const projectKey = currentProjectKey();
+  if (!projectKey) return;
   try {
-    const drafts = JSON.parse(sessionStorage.getItem(presetDraftKey()) || '{}');
+    const drafts = JSON.parse(sessionStorage.getItem(presetDraftKey(projectKey)) || '{}');
     for (const [key, patch] of Object.entries(drafts)) {
       if (key.startsWith('__') || !patch || typeof patch !== 'object') continue;
       if (!state.presets[key]) {
@@ -232,7 +202,11 @@ export function restorePresetDrafts() {
       }
     }
   } catch { /* Ignore malformed drafts. */ }
-  if (hasPendingPresetChanges()) setPresetSaveStatus('dirty', '已恢复待保存修改');
+  if (hasPendingPresetChanges()) {
+    state.presetProjectKey ??= projectKey;
+    capturePresetEditTarget();
+    setPresetSaveStatus('dirty', '已恢复待保存修改');
+  }
   syncBoundDraftsWithPresets();
 }
 
@@ -269,6 +243,15 @@ export function mergeRemotePresets(data, opts = {}) {
   if (!incoming && !remotePool && !remoteProfiles) return;
   const revision = data.presetRevision ?? settings.presetRevision;
   if ((revision ?? -1) < state.serverPresetRevision) return;
+  // 防抖或请求在途时，广播不能把本地草稿的 CAS 基线提前推进。
+  if (!opts.force && state.presetEditTarget && hasPendingPresetChanges() && revision > state.serverPresetRevision) {
+    const target = state.presetEditTarget;
+    if (revision >= (target.pendingRoster?.presetRevision ?? -1)) {
+      target.pendingRoster = { presets: incoming, modeProfiles: remoteProfiles, memberPool: remotePool,
+        deletedPresets: settings.deletedPresets ?? data.deletedPresets, presetRevision: revision };
+    }
+    return;
+  }
   state.serverPresetRevision = revision ?? -1;
   if (incoming && typeof incoming === 'object') {
     const deleted = settings.deletedPresets ?? data.deletedPresets;
@@ -303,8 +286,8 @@ export function mergeRemotePresets(data, opts = {}) {
       state.memberPool[g] = { ...DEFAULT_MEMBER_POOL[g], ...(remotePool[g] && typeof remotePool[g] === 'object' ? remotePool[g] : {}) };
     }
   }
-  const relay = data.relayTargetPresetKey ?? settings.relayTargetPresetKey;
-  if (typeof relay === 'string' && relay) {
+  const relay = Object.hasOwn(data, 'relayTargetPresetKey') ? data.relayTargetPresetKey : settings.relayTargetPresetKey;
+  if (relay === null || (typeof relay === 'string' && relay)) {
     state.committedRelayTarget = relay;
     state.relayTargetPresetKey = relay;
   }
@@ -351,6 +334,26 @@ function sameFieldValue(field, a, b) {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 const LINKED_PRESET_FIELDS = [['label', 'title'], ['provider', 'model', 'effort', 'permissionMode', 'interactionMode', 'runtimeMode']];
+// 勾选名单、阶段开关和星标可独立编辑。仅同一字段冲突时采用远端值，随后按合并后的成员池归一化。
+function rebaseModeProfiles(settings, dirty, baseline, local, conflicted) {
+  if (!settings.modeProfiles) return;
+  const remote = normalizeClientModeProfiles(settings.modeProfiles, settings.presets);
+  for (const id of dirty.keys()) {
+    const [mode, group] = splitProfileKey(id) || [];
+    const base = baseline?.[mode]?.[group];
+    if (!base) continue;
+    const ours = local[mode][group];
+    const theirs = remote[mode][group];
+    for (const field of Object.keys(theirs)) {
+      if (sameFieldValue(field, base[field], theirs[field])) continue;
+      if (!sameFieldValue(field, ours[field], base[field]) && !sameFieldValue(field, ours[field], theirs[field])) {
+        conflicted.add(`${MODE_PROFILE_LABELS[mode]}·${MEMBER_GROUPS.find(x => x.id === group)?.title || group}`);
+      }
+      ours[field] = theirs[field];
+    }
+    if (JSON.stringify(ours) === JSON.stringify(theirs)) dirty.delete(id);
+  }
+}
 /**
  * PRESET_REVISION_CONFLICT 无损合并：以 err.details.settings 为新基线；
  * 同一 presetKey 同一字段两端都改过 → 采用最新配置并提示；其余本地修改保留，随后自动重试保存。
@@ -378,26 +381,12 @@ function rebaseOnPresetConflict(details) {
     }
     if (!fields.size) state.dirtyPresets.delete(key);
   }
-  // 阵容：同一 "mode.group" 两端都改过 → 采用最新配置并提示；其余本地勾选保留，随后自动重试
-  const remoteProfiles = settings.modeProfiles && typeof settings.modeProfiles === 'object' ? settings.modeProfiles : null;
-  if (remoteProfiles) {
-    const theirs = normalizeClientModeProfiles(remoteProfiles, livePresetsForProfiles());
-    for (const id of [...state.dirtyModeProfiles.keys()]) {
-      const parts = splitProfileKey(id);
-      if (!parts) { state.dirtyModeProfiles.delete(id); continue; }
-      const [mode, group] = parts;
-      const base = state.committedModeProfiles?.[mode]?.[group];
-      if (base && JSON.stringify(base) !== JSON.stringify(theirs[mode][group])) {
-        state.dirtyModeProfiles.delete(id);
-        conflicted.add(`${MODE_PROFILE_LABELS[mode]}·${MEMBER_GROUPS.find((x) => x.id === group)?.title || group}`);
-      }
-    }
-  }
+  rebaseModeProfiles(settings, state.dirtyModeProfiles, state.committedModeProfiles, state.modeProfiles, conflicted);
   for (const key of [...state.pendingDeletes]) if (!remote[key]) state.pendingDeletes.delete(key);
   // 提示文案用最新（远端）显示名，用户看到的就是合并后的结果
   const labels = [...conflicted].map((k) => remote[k]?.label || (state.presets[k] ? presetDisplayLabel(k) : k));
   state.serverPresetRevision = -1;
-  mergeRemotePresets({ settings, presetRevision: details?.currentRevision ?? settings.presetRevision });
+  mergeRemotePresets({ settings, presetRevision: details?.currentRevision ?? settings.presetRevision }, { force: true });
   storePresetDrafts();
   if (labels.length) {
     showToast(`其他窗口已修改「${labels.join('、')}」，已采用最新配置；其余未冲突的修改已自动合并重试`, 'info');
@@ -431,7 +420,7 @@ export function markModeProfileDirty(mode, group) {
   for (const id of [`${mode}.${group}`, ...renormalizeModeProfiles()]) state.dirtyModeProfiles.set(id, ++state.presetVersion);
   schedulePresetSave();
 }
-/** 删除成员（全成员平权，任何成员均可删）：同步从全部阵容移除并修复 ★（执行组被清空时自动回落另一名执行官）。 */
+/** 删除成员（全成员平权，任何成员均可删）：同步从全部阵容移除，删除当前 ★ 时置空而不强推他人。 */
 export function queuePresetDelete(key) {
   if (!state.presets[key] || key === MEMBER_DRAFT_KEY) return;
   state.dirtyPresets.delete(key);
@@ -443,7 +432,7 @@ export function queuePresetDelete(key) {
       const entry = state.modeProfiles[mode][group];
       if (!entry.enabledKeys.includes(key) && entry.preferredKey !== key) continue;
       entry.enabledKeys = entry.enabledKeys.filter((k) => k !== key);
-      if (entry.preferredKey === key) entry.preferredKey = entry.enabledKeys[0] || null;
+      if (entry.preferredKey === key) entry.preferredKey = null;
       state.dirtyModeProfiles.set(`${mode}.${group}`, ++state.presetVersion);
     }
   }
@@ -458,8 +447,10 @@ export function commitMemberDraft(finalKey, mode = state.editingModeProfile) {
   const draft = state.presets[MEMBER_DRAFT_KEY];
   if (!draft) return false;
   delete state.presets[MEMBER_DRAFT_KEY];
-  const label = String(draft.label || '').trim();
-  state.presets[finalKey] = { ...draft, key: finalKey, label, title: label, builtin: false, enabled: true };
+  const label = String(draft.label || '').trim() || suggestedMemberDraftLabel(draft.group, draft.provider);
+  const preset = { ...draft, key: finalKey, label, title: label, builtin: false, enabled: true };
+  delete preset.draftKey;
+  state.presets[finalKey] = preset;
   state.memberDraftKeyTouched = false;
   state.openMemberKey = '';
   const scope = MODE_PROFILE_IDS.includes(mode) ? mode : 'relay';
@@ -632,7 +623,7 @@ async function runPresetSaveLoop() {
       }
       for (const [id, ver] of profileBatch) if (state.dirtyModeProfiles.get(id) === ver) state.dirtyModeProfiles.delete(id);
       for (const k of deletes) {
-        state.pendingDeletes.delete(k);
+        if (!state.pendingDeletes.delete(k)) continue; // 删除在途时已同键重建
         if (rawRevision != null && rawRevision < state.serverPresetRevision) continue;
         delete state.presets[k];
         state.committedPresets.delete(k);
@@ -649,13 +640,14 @@ async function runPresetSaveLoop() {
       } else if (rawRevision < state.serverPresetRevision) {
         // A newer settings event may already be hidden underneath the just-acknowledged local edit.
         mergeRemotePresets({ presets: Object.fromEntries(state.committedPresets), presetRevision: state.serverPresetRevision });
-      } else mergeRemotePresets(reply || {});
+      } else mergeRemotePresets(reply || {}, { force: true });
       setPresetSaveStatus(hasPendingPresetChanges() ? 'dirty' : 'saved');
     } catch (err) {
       if (epoch !== state.presetProjectEpoch) return lastRevision;
       if (err.code === 'PRESET_REVISION_CONFLICT' && rebases < 3) {
         rebases++;
         rebaseOnPresetConflict(err.details);
+        if (!hasPendingPresetChanges()) setPresetSaveStatus('saved');
         continue;
       }
       setPresetSaveStatus('error', '保存失败', describeRpcError(err));
@@ -666,7 +658,10 @@ async function runPresetSaveLoop() {
       checkAssetUpdate();
     }
   }
-  if (epoch === state.presetProjectEpoch && !hasPendingPresetChanges()) state.presetEditTarget = null;
+  if (epoch === state.presetProjectEpoch && !hasPendingPresetChanges()) {
+    state.presetEditTarget = null;
+    if (target.pendingRoster?.presetRevision > state.serverPresetRevision) mergeRemotePresets(target.pendingRoster);
+  }
   return lastRevision;
 }
 export async function saveAllRolePresets(manual = false) {
@@ -711,7 +706,7 @@ const PRESET_SAVE_LABELS = { idle: '自动保存', dirty: '待保存…', saving
 
 export function syncSavePillVisibility() {
   const pill = document.getElementById('preset-save-status');
-  if (pill) pill.hidden = state.settingsPane !== 'roles' && pill.dataset.state !== 'error' && pill.dataset.state !== 'blocked';
+  if (pill) pill.hidden = settingsScopeOf(state.settingsPane) !== 'project' && pill.dataset.state !== 'error' && pill.dataset.state !== 'blocked';
 }
 function setPresetSaveStatus(kind, text = '', detail = '') {
   const pill = document.getElementById('preset-save-status');
@@ -861,7 +856,7 @@ export function queueGlobalPresetDelete(key) {
       const entry = state.globalModeProfiles[mode][group];
       if (!entry.enabledKeys.includes(key) && entry.preferredKey !== key) continue;
       entry.enabledKeys = entry.enabledKeys.filter((k) => k !== key);
-      if (entry.preferredKey === key) entry.preferredKey = entry.enabledKeys[0] || null;
+      if (entry.preferredKey === key) entry.preferredKey = null;
       state.globalDirtyModeProfiles.set(`${mode}.${group}`, ++state.presetVersion);
     }
   }
@@ -873,8 +868,10 @@ export function commitGlobalMemberDraft(finalKey, mode = state.globalEditingMode
   const draft = state.globalPresets[MEMBER_DRAFT_KEY];
   if (!draft) return false;
   delete state.globalPresets[MEMBER_DRAFT_KEY];
-  const label = String(draft.label || '').trim();
-  state.globalPresets[finalKey] = { ...draft, key: finalKey, label, title: label, builtin: false, enabled: true };
+  const label = String(draft.label || '').trim() || suggestedMemberDraftLabel(draft.group, draft.provider);
+  const preset = { ...draft, key: finalKey, label, title: label, builtin: false, enabled: true };
+  delete preset.draftKey;
+  state.globalPresets[finalKey] = preset;
   state.globalMemberDraftKeyTouched = false;
   state.globalOpenMemberKey = '';
   const scope = MODE_PROFILE_IDS.includes(mode) ? mode : 'complex';
@@ -925,20 +922,7 @@ function rebaseOnGlobalPresetConflict(details) {
     }
     if (!fields.size) state.globalDirtyPresets.delete(key);
   }
-  const remoteProfiles = settings.modeProfiles && typeof settings.modeProfiles === 'object' ? settings.modeProfiles : null;
-  if (remoteProfiles) {
-    const theirs = normalizeClientModeProfiles(remoteProfiles, remote);
-    for (const id of [...state.globalDirtyModeProfiles.keys()]) {
-      const parts = splitProfileKey(id);
-      if (!parts) { state.globalDirtyModeProfiles.delete(id); continue; }
-      const [mode, group] = parts;
-      const base = state.globalCommittedModeProfiles?.[mode]?.[group];
-      if (base && JSON.stringify(base) !== JSON.stringify(theirs[mode][group])) {
-        state.globalDirtyModeProfiles.delete(id);
-        conflicted.add(`${MODE_PROFILE_LABELS[mode]}·${MEMBER_GROUPS.find((x) => x.id === group)?.title || group}`);
-      }
-    }
-  }
+  rebaseModeProfiles(settings, state.globalDirtyModeProfiles, state.globalCommittedModeProfiles, state.globalModeProfiles, conflicted);
   for (const key of [...state.globalPendingDeletes]) if (!remote[key]) state.globalPendingDeletes.delete(key);
   const labels = [...conflicted].map((k) => remote[k]?.label || (state.globalPresets[k] ? presetDisplayLabel(k, 'global') : k));
   mergeRemoteGlobalTemplate({ settings, presetRevision: details?.currentRevision ?? settings.presetRevision }, { force: true });
@@ -1031,7 +1015,7 @@ export async function saveAllGlobalRolePresets(manual = false) {
 
 export function syncGlobalSavePillVisibility() {
   const pill = document.getElementById('global-preset-save-status');
-  if (pill) pill.hidden = state.settingsPane !== 'global-roles' && pill.dataset.state !== 'error' && pill.dataset.state !== 'blocked';
+  if (pill) pill.hidden = settingsScopeOf(state.settingsPane) === 'project' && pill.dataset.state !== 'error' && pill.dataset.state !== 'blocked';
 }
 
 function setGlobalPresetSaveStatus(kind, text = '', detail = '') {

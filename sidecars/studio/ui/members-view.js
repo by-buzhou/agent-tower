@@ -117,7 +117,7 @@ export function renderSpecCurationReminder() {
   const p = cur.specEnabled === false ? null : actionableSpecProposal(cur);
   const suffix = !p ? '' : p.status === 'conflict' ? '（基线冲突）' : p.preflightOk ? '' : '（预检未通过）';
   const html = p
-    ? `<button type="button" class="spec-curation-reminder-btn" data-goto-spec-proposal>📝 规范维护提案待确认 · ${p.changes.length} 处变更${suffix} <span class="spec-curation-reminder-go">前往确认 →</span></button>`
+    ? `<button type="button" class="spec-curation-reminder-btn" data-goto-spec-proposal>规范维护提案待确认 · ${p.changes.length} 处变更${suffix} <span class="spec-curation-reminder-go">前往确认 →</span></button>`
     : '';
   if (el.innerHTML !== html) el.innerHTML = html;
   el.hidden = !html;
@@ -258,11 +258,11 @@ function swarmMemberControlsHtml(t, s) {
   if (!nativeSwarmMemberName(t)) return '';
   const id = escapeHtml(t.id);
   const finish = isStatusActive(s)
-    ? `<button type="button" class="ghost-xs-btn" data-swarm-finish="${id}" title="向主对话发送收尾指令，成员完成后 swarm_wait 待命">⏸ 请求收尾</button>`
+    ? `<button type="button" class="ghost-xs-btn" data-swarm-finish="${id}" title="向主对话发送收尾指令，成员完成后 swarm_wait 待命">请求收尾</button>`
     : '';
   if (s === 'interrupted' || s === 'cancelled') return finish;
   const armed = (state.pendingConfirms.get(`swarmkill:${t.id}`) || 0) > Date.now();
-  return `${finish}<button type="button" class="ghost-xs-btn danger-txt" data-swarm-kill="${id}" title="swarm kill 会删除成员独立工作副本，须先合入成果">${armed ? '确认永久移除?' : '✖ 永久移除'}</button>`;
+  return `${finish}<button type="button" class="ghost-xs-btn danger-txt" data-swarm-kill="${id}" title="swarm kill 会删除成员独立工作副本，须先合入成果">${armed ? '确认永久移除?' : '永久移除'}</button>`;
 }
 
 /** 成员行原生控制按钮：用 onclick 属性幂等绑定并阻止冒泡（不叠加监听、不误开详情抽屉）。 */
@@ -362,15 +362,18 @@ export function renderMembersView() {
   const pendingCount = scopedThreads.filter((t) => isStatusPendingIntervention(t)).length;
   setText('members-count-summary', `当前对话共 ${scopedThreads.length} 位成员 · ${activeCount} 工作中${pendingCount ? ` · ${pendingCount} 待介入` : ''}`);
   renderArchiveIdleButton(scopedThreads);
-  renderSpecCurationReminder();
+  const reminderEl = document.getElementById('spec-curation-reminder');
+  if (reminderEl) reminderEl.hidden = true;
 
   document.querySelectorAll('#members-status-filter .mini-filter-pill').forEach((b) => {
     b.classList.toggle('active', b.dataset.mstatus === state.membersStatusFilter);
   });
 
+  const searchQuery = String(state.boardSearch || '').trim().toLowerCase();
   const filtered = scopedThreads.filter((t) => {
-    if (state.membersStatusFilter === 'active') return isStatusActive(t.status) || isStatusPendingIntervention(t);
-    if (state.membersStatusFilter === 'completed') return !isStatusActive(t.status) && !isStatusPendingIntervention(t);
+    if (state.membersStatusFilter === 'active' && !(isStatusActive(t.status) || isStatusPendingIntervention(t))) return false;
+    if (state.membersStatusFilter === 'completed' && (isStatusActive(t.status) || isStatusPendingIntervention(t))) return false;
+    if (searchQuery && !`${shortMemberName(t)} ${t.title || ''} ${t.model || ''} ${t.branch || ''}`.toLowerCase().includes(searchQuery)) return false;
     return true;
   });
 
@@ -378,7 +381,8 @@ export function renderMembersView() {
   if (!listEl) return;
 
   if (filtered.length === 0) {
-    listEl.innerHTML = `<div class="empty-stage-box"><p>当前对话暂无成员。可点击顶栏「+ 派发」召唤子 Agent。</p></div>`;
+    const message = scopedThreads.length ? '当前搜索或筛选条件下没有匹配的成员。' : '当前对话暂无成员。在主对话交代需求后，参与协作的成员会显示在这里。';
+    listEl.innerHTML = `<div class="empty-stage-box"><p>${message}</p></div>`;
     return;
   }
 
@@ -398,7 +402,7 @@ export function renderMembersView() {
     const parent = t.parentThreadId ? state.threadsMap.get(t.parentThreadId) : null;
     const parentLabel = parent ? shortMemberName(parent) : '';
     const parentIsHostRoot = Boolean(parent?.isNativeHost && !parent.parentThreadId) ||
-      ['coordinator', 'commander'].includes(parentLabel.toLowerCase()) || ['coordinator', 'commander'].includes(String(parent?.role || '').toLowerCase());
+      ['coordinator', 'commander'].includes(String(parent?.memberName || parent?.meta?.memberName || '').toLowerCase()) || ['coordinator', 'commander'].includes(String(parent?.role || '').toLowerCase());
     const orders = groupThreadWorkOrders(t);
     const preview = getThreadPreviewLine(t, orders);
     const hasHostConv = Boolean(getThreadHostConvId(t));
@@ -407,7 +411,7 @@ export function renderMembersView() {
     const modelLabel = formatModelDisplay(t.model, t.effectiveModel || t.meta?.effectiveModel || '', t.modelDisplayName);
     const effortLabel = formatEffortDisplay(t.effort, t.effectiveEffort || t.meta?.effectiveEffort || '');
     const showBranch = Boolean((t.isolation === 'worktree' || t.worktreePath) && t.branch);
-    const deleteHtml = `<button type="button" class="ghost-xs-btn member-del-btn ${isArmed ? 'danger-txt' : ''}" data-del-thread="${escapeHtml(t.id)}" title="归档删除该成员会话">${isArmed ? '确认删除?' : '🗑'}</button>`;
+    const deleteHtml = `<button type="button" class="ghost-xs-btn member-del-btn ${isArmed ? 'danger-txt' : ''}" data-del-thread="${escapeHtml(t.id)}" title="归档删除该成员会话">${isArmed ? '确认删除?' : '删除'}</button>`;
 
     return {
       id: t.id,
@@ -419,22 +423,23 @@ export function renderMembersView() {
           <span class="member-status-txt ${dotCls}">${escapeHtml(statusLabel)}</span>
           ${renderThreadHealthBadgeHtml(t)}
           ${renderThreadModeBadgesHtml(t)}
-          ${t.isNativeHost ? '<span class="native-host-badge">🏠 宿主原生</span>' : ''}
+          ${t.isNativeHost ? '<span class="native-host-badge">宿主原生</span>' : ''}
           ${parentLabel && !parentIsHostRoot ? `<span class="branch-tag member-parent-tag">← ${escapeHtml(parentLabel)}</span>` : ''}
         </div>${memberElapsedSlotHtml(t)}`,
       metaHtml: `<span class="eng-tag ${engClass(t.provider)}">${escapeHtml(formatProviderBadge(t.provider))}</span>
         <span>${escapeHtml(modelLabel)} · ${escapeHtml(effortLabel)}</span>
-        ${showBranch ? `<button type="button" class="branch-tag member-branch-tag" data-goto-worktree="${escapeHtml(t.id)}" title="在工区页查看分支 ${escapeHtml(t.branch)}">${escapeHtml(t.branch)}</button>` : ''}`,
+        <span class="member-orders-count">共 ${Math.max(orders.length, Number(t.orderCount) || 0)} 单</span>
+        ${showBranch ? `<button type="button" class="branch-tag member-branch-tag" data-goto-worktree="${escapeHtml(t.id)}" title="在代码改动页查看分支 ${escapeHtml(t.branch)}">${escapeHtml(t.branch)}</button>` : ''}`,
       previewHtml: escapeHtml(preview),
-      actionsHtml: isRunning
-        ? `<button type="button" class="ghost-xs-btn" data-focus-composer="${escapeHtml(t.id)}">⚡ Steer</button>
+      actionsHtml: `${isRunning
+        ? `<button type="button" class="ghost-xs-btn is-accent" data-focus-composer="${escapeHtml(t.id)}">纠偏</button>
           ${memberCancelControlHtml(t)}
           ${swarmMemberControlsHtml(t, s)}`
-        : `<button type="button" class="ghost-xs-btn" data-focus-composer="${escapeHtml(t.id)}">💬 续聊</button>
-          ${s === 'failed' ? `<button type="button" class="ghost-xs-btn" data-retry-thread="${escapeHtml(t.id)}">🔄 重试</button>` : ''}
+        : `<button type="button" class="ghost-xs-btn is-accent" data-focus-composer="${escapeHtml(t.id)}">继续对话</button>
+          ${s === 'failed' ? `<button type="button" class="ghost-xs-btn" data-retry-thread="${escapeHtml(t.id)}">重试</button>` : ''}
           ${swarmMemberControlsHtml(t, s)}
-          ${hasHostConv ? `<button type="button" class="ghost-xs-btn host-jump-btn" data-jump-host="${escapeHtml(t.id)}">↗ 主窗口</button>` : ''}
-          ${deleteHtml}`,
+          ${hasHostConv ? `<button type="button" class="ghost-xs-btn host-jump-btn" data-jump-host="${escapeHtml(t.id)}">主窗口</button>` : ''}
+          ${deleteHtml}`}<button type="button" class="ghost-xs-btn" data-view-member-orders="${escapeHtml(t.id)}">查看工单</button>`,
     };
   });
   reconcileMemberRows(listEl, models, hiddenCount);
@@ -449,7 +454,7 @@ function memberUsageLabel(t) {
     : Boolean(t.usageReported || curUsage.totalTokens > 0);
   const elapsed = formatThreadElapsed(t);
   if (t.isNativeHost && !t.parentThreadId && !reported) return elapsed;
-  return `${elapsed} · 本轮 ${isStatusActive(t.status) && !reported ? '—' : formatCompactNumber(curUsage.totalTokens)}`;
+  return `${elapsed} · 本轮 ${isStatusActive(t.status) && !reported ? '—' : formatCompactNumber(curUsage.totalTokens)} Tok`;
 }
 
 /**
@@ -463,15 +468,11 @@ function memberElapsedSlotHtml(t) {
   return `<span class="member-ts-meta">${escapeHtml(memberUsageLabel(t))}</span>`;
 }
 
-function liveElapsedLabel(t) {
-  return memberUsageLabel(t);
-}
-
-function refreshLiveElapsedLabels(root = document) {
+export function refreshLiveElapsedLabels(root = document) {
   root.querySelectorAll?.('[data-elapsed-thread]').forEach((el) => {
     const t = state.threadsMap.get(el.getAttribute('data-elapsed-thread'));
     if (!t || !isStatusActive(t.status)) return;
-    const next = liveElapsedLabel(t);
+    const next = el.hasAttribute('data-task-elapsed') ? formatThreadElapsed(t) : memberUsageLabel(t);
     if (el.textContent !== next) el.textContent = next;
   });
 }
@@ -640,7 +641,7 @@ function renderOrderTraceHtml(t, order, history = false) {
     const label = item.type === 'command_execution'
       ? `$ ${item.command || item.title || '执行命令'}`
       : item.type === 'file_change'
-      ? `📝 ${item.filePath || item.title} (+${item.additions} / -${item.deletions})`
+      ? `${item.filePath || item.title} (+${item.additions} / -${item.deletions})`
       : `🔧 ${item.title || item.type}`;
     const out = stripAnsi(String(item.output || item.diff || ''));
     const fileBtn = item.filePath
@@ -662,7 +663,7 @@ function renderOrderMessagesHtml(t, order, mName, history = false, nextStartedAt
   const standaloneTimings = !order.promptItem ? renderOrderTimingsHtml(t, order, history) : '';
   const dispatches = renderCoordinatorDispatchesHtml(t, order, nextStartedAt, history);
   const trace = renderOrderTraceHtml(t, order, history);
-  const steer = order.steerItems.map((item) => `<div class="md-item-card md-steer-card"><div class="md-card-meta">⚡ Steer 纠偏 · ${formatTimeShort(item.createdAt)}</div><div class="markdown-prose">${renderMarkdownSafe(item.text || '')}</div></div>`).join('');
+  const steer = order.steerItems.map((item) => `<div class="md-item-card md-steer-card"><div class="md-card-meta">Steer 纠偏 · ${formatTimeShort(item.createdAt)}</div><div class="markdown-prose">${renderMarkdownSafe(item.text || '')}</div></div>`).join('');
   const conclusions = order.conclusionItems.map((item) => `<div class="md-item-card md-conclusion-card"><div class="md-card-meta">${escapeHtml(mName)} · ${formatTimeShort(item.createdAt)}</div><div class="markdown-prose">${renderMarkdownSafe(item.text || '')}</div></div>`).join('');
   const running = !history && !conclusions && order.isCurrent && isStatusActive(t.status)
     ? '<div class="md-item-card md-live-placeholder">⏳ 正在执行，实时输出将在到达后显示在这里。</div>'
@@ -728,7 +729,7 @@ export function renderMemberDrawer() {
   const delBtn = document.getElementById('btn-md-delete');
   if (delBtn) {
     const armed = (state.pendingConfirms.get(`del:${t.id}`) || 0) > Date.now();
-    delBtn.textContent = armed ? '确认删除?' : '🗑 删除';
+    delBtn.textContent = armed ? '确认删除?' : '删除';
   }
 
   // 按钮事件统一由 bindGlobalEvents() 中 #md-actions-bar 的一次性委托处理（data-md-action），重绘绝不叠加监听器
@@ -743,11 +744,10 @@ export function renderMemberDrawer() {
       : `<button type="button" class="ghost-xs-btn danger-txt" id="btn-md-stop" data-md-action="stop">${escapeHtml(cancelButtonLabel(t, { long: true }))}</button>`;
     actionsBar.innerHTML = `
         ${renderThreadModeBadgesHtml(t)}
-        <button type="button" class="ghost-xs-btn" id="btn-md-to-composer" data-md-action="to-composer">${isRun ? '⚡ 切入底部 Steer' : '💬 在底部续聊'}</button>
+        <button type="button" class="ghost-xs-btn" id="btn-md-to-composer" data-md-action="to-composer">${isRun ? '立即纠偏' : '继续对话'}</button>
         ${stopHtml}
-        ${t.status === 'failed' ? '<button type="button" class="ghost-xs-btn" id="btn-md-retry" data-md-action="retry">🔄 重试任务</button>' : ''}
-        <button type="button" class="ghost-xs-btn" id="btn-md-switch-model" data-md-action="switch-model">🎛 切换模型/思考</button>
-        <button type="button" class="ghost-xs-btn" id="btn-md-astra-review" data-md-action="astra-review">🔍 Astra 终审其改动</button>
+        ${t.status === 'failed' ? '<button type="button" class="ghost-xs-btn" id="btn-md-retry" data-md-action="retry">重试任务</button>' : ''}
+        <button type="button" class="ghost-xs-btn" id="btn-md-switch-model" data-md-action="switch-model">切换模型/思考</button>
       `;
   }
 
@@ -787,7 +787,7 @@ export function renderMemberDrawer() {
     if (currentOrder.steerItems.length) {
       blocks.push({
         key: `cur-steer:${currentOrder.key}`,
-        html: currentOrder.steerItems.map((item) => `<div class="md-item-card md-steer-card"><div class="md-card-meta">⚡ Steer 纠偏 · ${formatTimeShort(item.createdAt)}</div><div class="markdown-prose">${renderMarkdownSafe(item.text || '')}</div></div>`).join(''),
+        html: currentOrder.steerItems.map((item) => `<div class="md-item-card md-steer-card"><div class="md-card-meta">Steer 纠偏 · ${formatTimeShort(item.createdAt)}</div><div class="markdown-prose">${renderMarkdownSafe(item.text || '')}</div></div>`).join(''),
       });
     }
     const conclusionHtml = currentOrder.conclusionItems.map((item) => `<div class="md-item-card md-conclusion-card"><div class="md-card-meta">${escapeHtml(mName)} · ${formatTimeShort(item.createdAt)}</div><div class="markdown-prose">${renderMarkdownSafe(item.text || '')}</div></div>`).join('') ||
